@@ -9,14 +9,16 @@ stops for people and obstacles, and resumes on its own when the path is clear.
 
 - **Starts a run by itself** when the bin is heavy enough (load cell at 4 kg or more, confirmed
   twice) or the gas sensors read dangerous levels (confirmed three times), or when an operator
-  confirms **Manual disposal** on the monitor or Android app, even before the bin,
-  weight or gas thresholds are reached.
-- **Follows a calibrated route.** Turns are measured with an MPU6050 gyro and checked against the
-  hallway walls seen by the LiDAR. Long straights steer to the centre of the hallway, and before a
-  long run the robot stands still and centres itself between the walls first.
+  confirms **Manual disposal** on the monitor or **Go to the Collection area** in the Android app
+  (both only while GARBY is at the Base), even before the bin, weight or gas thresholds are reached.
+- **Follows a calibrated route.** Turns are measured with an MPU6050 gyro and end where the
+  hallway walls seen by the LiDAR say GARBY is square. The long hallway run steers itself onto the
+  centre line while it drives; before it starts, GARBY only checks, standing still, that it is
+  lined up with its hallway (if not, it stops with a route fault instead of driving).
 - **Stops for anything in its way** and waits instead of trying to steer around it: the LiDAR
   watches its path and predicts people or objects moving toward it, and a low ultrasonic sensor
-  on a sweeping servo watches for chairs, bins and other low objects. While held it beeps, drops
+  on a sweeping servo watches for chairs, bins and other low objects on the long hallway run.
+  Leaving a spot, turns and parking use the LiDAR without obstacle sonar. While held it beeps, drops
   to a low-power mode, and continues automatically once the path has been clear for a moment.
 - **Lets people know it is coming** with a short beep while driving.
 - **Reports its state** on the Raspberry Pi monitor, to an Android app through Firebase, and by
@@ -87,15 +89,19 @@ tests), then:
 
 ```bash
 python3 -m pip install -r RasPi/requirements-firebase.txt
+sudo python3 RasPi/install_startup.py      # start GARBY at every boot; phone may shut down/reboot the Pi
+# optional, only to change a default (paths, chassis settings):
 sudo install -m 600 RasPi/garby-bridge.env.example /etc/default/garby-bridge
-sudoedit /etc/default/garby-bridge                        # paths and chassis settings
+sudoedit /etc/default/garby-bridge
 ```
 
 Put the Firebase Admin key (a `.json` file) in `RasPi/Firebase/`, or point
 `GARBY_FIREBASE_CREDENTIALS` at it. The LiDAR and the sensor board are found automatically by
 the data they send. The chassis size and LiDAR mounting are set in the environment file; see
-[`RasPi/README.md`](RasPi/README.md) for every option. To start GARBY at boot, use
-`RasPi/install_startup.py` or `RasPi/garby-bridge.service.example`.
+[`RasPi/README.md`](RasPi/README.md) for every option. `install_startup.py` makes the Pi start
+GARBY headless at every boot (the phone app is then its monitor) and lets the robot account run
+`sudo systemctl poweroff` / `reboot` for the app's **Danger** tab; `--remove` undoes both. To use
+the monitor window instead: `sudo systemctl stop garby-bridge`, then `bash RasPi/run_bridge.sh`.
 
 ### 3. Check, then run
 
@@ -132,17 +138,20 @@ To look at the monitor without any robot hardware: `python3 tools/preview_ui.py`
   map fills the space beside it. Other tabs keep state/notices in their header. The *Log*
   tab shows the Pi's log. **EMERGENCY STOP** is always visible.
 - **Restart over ssh.** Ubuntu lets only the user at the Pi's own screen reboot it. To let the
-  monitor restart the Pi from an `ssh -Y` session, run once:
-  `sudo install -m 644 RasPi/49-garby-reboot.rules /etc/polkit-1/rules.d/`.
+  monitor restart the Pi from an `ssh -Y` session, run once `sudo python3 RasPi/install_startup.py`
+  (or, for the restart alone, `sudo install -m 644 RasPi/49-garby-reboot.rules /etc/polkit-1/rules.d/`).
 - **Developer tests.** The **Developer** button opens them in their own window, with its
   own EMERGENCY STOP; closing it stops a running test. Its *Remote control* tab has four
   arrows: hold one to drive forward, backward or spin left/right, let go to stop. Slow is
   about 30 cm/s and Fast about 60 cm/s at the wheel rim, using nominal wheel geometry.
+  The phone also supports holding an arrow at the selected speed and releasing it to stop.
+  A phone tap gives a short nudge.
   The arrows use no sensor checks, so watch GARBY while driving. The *RunStart* tab drives a
   list of steps you build (Forward, Backward, Turn left/right, Bump calibrate, each a number of
   steps; **+** adds a row, the bin deletes one) at the max speed and acceleration you set, with
-  no sensor checks. The minimum speed setting is 2351 steps/s (about 30 cm/s), also the
-  default; acceleration and turn braking can be slower, and short moves may never reach it.
+  no sensor checks. The list supports 20 entries of up to 650,000 steps each. Speed ranges from
+  2,351 to 10,000 steps/s and acceleration from 100 to 8,500 steps/s². Short moves may finish
+  before reaching the selected speed.
   The rows lock once it starts. After EMERGENCY STOP, **Continue run** finishes
   the list and **Reverse to start** takes it back. The bench tests can read the gyro and LiDAR wall
   angle separately (and the rear wall that parking squares up to), move forward or backward
@@ -166,6 +175,10 @@ To look at the monitor without any robot hardware: `python3 tools/preview_ui.py`
   saved log; `status`, `logs`, `stop` and `doctor` do what they say. The Android app is then the
   monitor and the controls: its **Controls** tab has the same actions as the monitor's, its
   **Map** tab shows the LiDAR map, and an **EMERGENCY STOP** button sits under every screen.
+  Its **Danger** section reboots or shuts down the Raspberry Pi (`sudo systemctl`), or restarts
+  the Pi and both controllers. Each needs the emergency stop on, confirmed by the controllers
+  while they are connected, and leaves it on. Shut down, then wait about 20 s before switching
+  the robot's power off.
   The phone's stop travels over the internet: keep a way to stop the robot at the robot.
   Setup: [`docs/phone-control-headless-2026-11-15.md`](docs/phone-control-headless-2026-11-15.md).
 - **Manual disposal after school.** With GARBY idle at base, press **Manual disposal** on
@@ -177,13 +190,23 @@ To look at the monitor without any robot hardware: `python3 tools/preview_ui.py`
   App setup and Windows build steps: [`docs/manual-disposal-2026-11-13.md`](docs/manual-disposal-2026-11-13.md).
 - **A run.** Once started, GARBY drives the outbound route and beeps every 1.2 s. If something
   blocks it, it stops, chirps twice every 2 s, and continues by itself when the path is clear; a
-  long wait switches to low power. It parks by reversing: at the end of each route it turns its
-  back to the parking spot and backs in slowly (about 25 cm/s), at the destination and at the
-  station. Before reversing it needs two fresh, agreeing scans of the wall behind it and
-  aligns square to that wall; without that wall it waits. Rear-wall loss or excess drift
-  holds the approach until it can be checked again. While backing only the LiDAR watches behind it, and nothing below the LiDAR's height
-  is seen there: keep the parking spots clear of low objects. At the destination it stays put
-  until a return is requested from the Android app.
+  long wait switches to low power. On the way out of a spot, in both turns and while parking only
+  moving objects (and, leaving, anything right in front) stop it; on the long hallway every check
+  applies. Leaving a spot it drives straight out and stops at the centre of the hallway, where
+  the LiDAR measures it midway between the wall ahead and the wall behind (it slows for the last
+  few centimetres; with no walls in view it drives its usual 8200 steps). The turns end where the
+  LiDAR walls say it is square; on the hallway it steers itself onto the centre line while it
+  drives. It parks by reversing: at the end of each route it turns
+  its back to the parking spot, squares to the wall behind it if it sees one, and backs in slowly
+  in one move (8200 steps), stopping at the wall if it gets there first. While backing only the
+  LiDAR watches behind it, and nothing below the LiDAR's height is seen there: keep the parking
+  spots clear of low objects. At the destination it stays put until a return is requested.
+  The Pi and database remember the last route-confirmed place across shutdowns: Base or
+  Collection area while parked, In transit after a route starts. On the app's **Home** tab, the
+  trip tracker uses wheel travel to estimate where GARBY is along the route. The bar completes
+  when GARBY reports arrival. Home offers **Go to the Collection area** at the Base and
+  **Return to Base** at the Collection area, also after a shutdown there (release the stop first).
+  After carrying GARBY, set its place in the app's Developer tab under **Where GARBY is**.
 - **Emergency stop** stops both controllers and stays latched through reconnects and restarts.
   **Release stop** returns GARBY to idle; it then needs a new Start. **Continue run** (with
   confirmation) instead lets GARBY finish the stopped route from where it stopped, once the

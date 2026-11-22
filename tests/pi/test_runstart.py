@@ -33,19 +33,19 @@ class RunStartControlTests(unittest.TestCase):
     def test_out_of_range_lists_say_why_and_send_nothing(self):
         cases = (([], 2351, 4800, "at least one step"),
                  ([("F", 0)], 2351, 4800, "Step 1"),
-                 ([("F", 100001)], 2351, 4800, "Step 1"),
+                 ([("F", 650001)], 2351, 4800, "Step 1"),
                  ([("X", 10)], 2351, 4800, "choose what it does"),
                  ([("F", 10)] * 21, 2000, 4800, "At most 20"),
-                 ([("F", 10)], 8001, 4800, "Max speed"),
+                 ([("F", 10)], 10001, 4800, "Max speed"),
                  ([("F", 10)], 9, 4800, "Max speed"),
                  ([("F", 10)], 2351, 99, "Acceleration"),
-                 ([("F", 10)], 2351, 20001, "Acceleration"))
+                 ([("F", 10)], 2351, 8501, "Acceleration"))
         for steps, speed, accel, words in cases:
             self.assertIsNone(self.control.request_run(steps, speed, accel, True, True))
             self.assertIn(words, self.run_status()["message"])
-        longest = [("F", 100000)] + [("C", 100000)] * 19
-        packet = self.control.request_run(longest, 8000, 20000, True, True)
-        self.assertTrue(packet.startswith(f"[TEST:{self.control._id}:P:8000:20000:"))  # owner: up to 8000
+        longest = [("F", 650000)] + [("C", 650000)] * 19
+        packet = self.control.request_run(longest, 10000, 8500, True, True)
+        self.assertTrue(packet.startswith(f"[TEST:{self.control._id}:P:10000:8500:"))
         self.assertLessEqual(len(packet), 244)
 
     def test_a_list_is_kept_alive_without_a_time_limit_and_reports_its_place(self):
@@ -128,6 +128,13 @@ class RunStartControlTests(unittest.TestCase):
                      "[RUN SAVED:1:0:0:2351:4800:F100,]"):
             self.control.receive(line)
             self.assertFalse(self.run_status()["known"], line)
+
+    def test_a_saved_list_at_the_new_limits_is_reported_and_resumable(self):
+        self.control.receive("[RUN SAVED:701:0:12000:10000:8500:F650000]")
+        saved = self.run_status()["saved"]
+        self.assertEqual((saved["speed"], saved["accel"], saved["steps"]),
+                         (10000, 8500, [("F", 650000)]))
+        self.assertTrue(self.control.request_run_resume("C", True, True).endswith(":C:701]"))
 
     def test_an_unanswered_list_names_the_firmware_it_needs(self):
         self.send(self.control.request_run([("F", 100)], 2351, 4800, True, True))

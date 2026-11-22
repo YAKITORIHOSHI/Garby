@@ -45,7 +45,10 @@ class ChassisGeometry:
     """
     width_cm: float = 60.0
     front_cm: float = 30.0          # LiDAR to the front edge
-    rear_cm: float = 30.0           # LiDAR to the rear edge
+    # LiDAR to the rear edge: 22 since 2026-11-21, the most the station recording allows (the
+    # robot sat with the wall 22.1-22.3 cm behind the LiDAR, 2026-11-14); with the executor's
+    # PARK_REAR_EDGE_CM (owner: "Park near the wall and not 1 foot away"). 30 until then.
+    rear_cm: float = 22.0
     lidar_y_cm: float = 0.0         # LiDAR lateral offset from the centerline, + = left
     rotation_x_cm: float = 0.0      # spin centre (wheel axle midpoint) ahead of the LiDAR
     corridor_margin_cm: float = 10.0
@@ -80,6 +83,97 @@ _GEOMETRY_ENV = (
     ("GARBY_LIDAR_Y_OFFSET_CM", "lidar_y_cm", -50.0, 50.0),
     ("GARBY_ROTATION_X_CM", "rotation_x_cm", -100.0, 100.0),
 )
+
+
+def path_nearest_cm(frame, geometry):
+    """Nearest range (cm from the LiDAR) of the returns ahead inside the corridor the
+    body sweeps driving forward (body width + corridor margin), by the
+    nearest valid return. A single return may be a thin obstacle; None with no hits.
+
+    The steering's front clearance (CF, 2026-11-19). A hallway wall beside the body
+    reads about 1.08 times its distance in a front diagonal sector, so the old CF
+    (nearest of FRONT and both diagonals) reached the bridge's 60 cm "no steering at
+    all" limit with the body 25 cm off a wall, and the robot could not steer away
+    from it. What is beside the path still vetoes steering toward its side (CL/CR).
+    """
+    if frame is None or not len(frame):
+        return None
+    # cos(+/-90 degrees) can leave a tiny positive residue. A return exactly
+    # beside the LiDAR belongs to CL/CR, not to clearance in front of the body.
+    ahead = (frame.xs > 1e-6) & (np.abs(frame.ys) <= geometry.corridor_half_width_cm)
+    ranges = frame.rs[ahead]
+    if not len(ranges):
+        return None
+    return float(np.min(ranges))
+
+
+def front_gap_cm(xs, ys, geometry):
+    """Nearest return in the corridor the body sweeps driving forward (body width + corridor
+    margin), measured from the front edge; None with nothing there (HallwayAnalysis.front_gap_cm).
+    final_w_serial also takes it from the scan before the station mask (2026-11-20): the
+    leaving contact guard must see a far wall that mask leaves out."""
+    ahead = (np.abs(ys) <= geometry.corridor_half_width_cm) & (xs > geometry.front_cm)
+    return round(float(xs[ahead].min() - geometry.front_cm), 1) if bool(np.any(ahead)) else None
+
+
+FRONT_SECTOR_HALF_DEG = 22.5     # bridge_core's FRONT sector: the 45 degrees around ahead
+
+
+def front_diagonal_lane_cm(frame, geometry):
+    """(FRONT_LEFT, FRONT_RIGHT): the nearest range, cm from the LiDAR, of each front
+    diagonal sector's returns (22.5-67.5 degrees off ahead) that lie in the lane the body
+    sweeps driving forward (body width + corridor margin), None for none that side; None
+    for no frame (2026-11-21: the diagonals' stop counts only these)."""
+    if np is None or frame is None:
+        return None
+    if not len(frame):
+        return None, None
+    bearing = np.degrees(np.arctan2(frame.ys - geometry.lidar_y_cm, frame.xs))
+    lane = (frame.xs > 1e-6) & (np.abs(frame.ys) <= geometry.corridor_half_width_cm)
+    nearest = []
+    for sign in (1.0, -1.0):
+        side = sign * bearing
+        pick = lane & (side > FRONT_SECTOR_HALF_DEG) & (side <= 3.0 * FRONT_SECTOR_HALF_DEG)
+        nearest.append(round(float(np.min(frame.rs[pick])), 1) if bool(np.any(pick)) else None)
+    return tuple(nearest)
+
+
+def front_sector_trip(frame, geometry, limit_cm):
+    """What a FRONT sector stop is made of, for the log (2026-11-21), or None.
+
+    (range cm, bearing deg + = left, rays within 5 cm and 10 deg of it, inside the assumed
+    body outline) of the nearest return within limit_cm in the FRONT sector. Diagnostic
+    only: the sector limit itself is bridge_core.partition_lidar_samples'."""
+    if np is None or frame is None or not len(frame):
+        return None
+    bearing = np.degrees(np.arctan2(frame.ys - geometry.lidar_y_cm, frame.xs))
+    near = (np.abs(bearing) <= FRONT_SECTOR_HALF_DEG) & (frame.rs <= limit_cm)
+    if not bool(np.any(near)):
+        return None
+    candidates = np.nonzero(near)[0]
+    k = int(candidates[np.argmin(frame.rs[candidates])])
+    rays = int(np.count_nonzero(near & (np.abs(frame.rs - frame.rs[k]) <= 5.0)
+                                & (np.abs(bearing - bearing[k]) <= 10.0)))
+    inside = bool(frame.xs[k] <= geometry.front_cm and abs(frame.ys[k]) <= geometry.half_width_cm)
+    return float(frame.rs[k]), float(bearing[k]), rays, inside
+
+
+def rear_box_hit(xs, ys, geometry):
+    """A return in the box a backing move sweeps: the corridor from the rear edge
+    to backing_stop_cm behind it (reverse parking, 2026-11-16)."""
+    corridor = np.abs(ys) <= geometry.corridor_half_width_cm
+    return bool(np.any(corridor & (xs < -geometry.rear_cm)
+                       & (xs >= -(geometry.rear_cm + geometry.backing_stop_cm))))
+
+
+def rear_band_hits(xs, ys, geometry):
+    """(left, right): a return within side_margin_cm beside the rear half of the body,
+    rear edge to the spin centre, which a backing move with heading drift sweeps."""
+    half = geometry.half_width_cm
+    behind = ((xs >= -geometry.rear_cm)
+              & (xs <= min(geometry.rotation_x_cm, geometry.front_cm)))
+    return (bool(np.any(behind & (ys > half) & (ys <= half + geometry.side_margin_cm))),
+            bool(np.any(behind & (ys < -half) & (ys >= -half - geometry.side_margin_cm))))
 
 
 def geometry_from_environment(environ=None, warn=None):
@@ -350,18 +444,12 @@ def analyze_hallway(ranges, *, angle_min, angle_increment, range_min, range_max,
     side_right = bool(np.any(alongside & (ys < -half) & (ys >= -half - geometry.side_margin_cm)))
     # Reverse parking (2026-11-16): backing sweeps what lies behind the rear edge and,
     # with heading drift, beside the rear half (rear edge to the spin centre).
-    rear_stop = bool(np.any(corridor & (xs < -geometry.rear_cm)
-                            & (xs >= -(geometry.rear_cm + geometry.backing_stop_cm))))
-    behind = ((xs >= -geometry.rear_cm)
-              & (xs <= min(geometry.rotation_x_cm, geometry.front_cm)))
-    rear_side_left = bool(np.any(behind & (ys > half) & (ys <= half + geometry.side_margin_cm)))
-    rear_side_right = bool(np.any(behind & (ys < -half) & (ys >= -half - geometry.side_margin_cm)))
+    rear_stop = rear_box_hit(xs, ys, geometry)
+    rear_side_left, rear_side_right = rear_band_hits(xs, ys, geometry)
     sweep = outside & (np.hypot(xs - geometry.rotation_x_cm, ys) <= geometry.turn_radius_cm)
     turn_front = bool(np.any(sweep & (xs >= geometry.rotation_x_cm)))
     turn_back = bool(np.any(sweep & (xs < geometry.rotation_x_cm)))
-    ahead = corridor & (xs > geometry.front_cm)
-    front_gap = (round(float(xs[ahead].min() - geometry.front_cm), 1)
-                 if bool(np.any(ahead)) else None)
+    front_gap = front_gap_cm(xs, ys, geometry)
     nearest_wall = max(WALL_MIN_LATERAL_CM, half + geometry.side_margin_cm)
     left, right, near_heading = combine_walls(fit_wall(xs, ys, "left", nearest_wall),
                                               fit_wall(xs, ys, "right", nearest_wall))

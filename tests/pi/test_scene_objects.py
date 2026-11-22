@@ -149,6 +149,8 @@ class RealRecordingTest(unittest.TestCase):
 
     def test_the_cluttered_bench_marks_nothing_and_asks_for_nothing(self):
         from test_motion_tracker import RECORDING
+        if not RECORDING.is_file():
+            self.skipTest("Bench recording is available in local artifacts")
         scans, marked, caution = self.replay(RECORDING, True)
         self.assertEqual(scans, 440)
         # Two of the 440 scans fit two "walls" in the clutter; none lasts three scans.

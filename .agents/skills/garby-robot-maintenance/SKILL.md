@@ -101,6 +101,7 @@ ROS_DOMAIN_ID=77 GARBY_BLE_SERVICE_UUID=11111111-2222-3333-4444-555555555555 \
 GARBY_BLE_DEVICE_NAME=GarbyNoMatchBench GARBY_FIREBASE_CREDENTIALS=/nonexistent \
 GARBY_SENSOR_SERIAL_PORT=/nonexistent GARBY_LIDAR_PORT=/nonexistent \
 GARBY_OPERATOR_STOP_FILE=/tmp/bench-operator-stop GARBY_RUNTIME_LOCK_FILE=/tmp/bench.lock \
+GARBY_LOG_DIR=/tmp/bench-logs GARBY_STATUS_FILE=/tmp/bench-status.json \
 bash RasPi/run_bridge.sh --headless
 ```
 

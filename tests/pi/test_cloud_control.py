@@ -367,3 +367,67 @@ class MapTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LogPublisherTests(unittest.TestCase):
+    """The phone's Logs tab (owner, 2026-11-19): leased, fixed slots, only new lines."""
+
+    def setUp(self):
+        self.records = []
+        self.clock = [0.0]
+        self.publisher = cc.LogPublisher(self.since, clock=lambda: self.clock[0])
+
+    def since(self, sequence):
+        return [record for record in self.records if record[0] > sequence]
+
+    def add(self, count, level=20):
+        start = self.records[-1][0] if self.records else 0
+        for sequence in range(start + 1, start + count + 1):
+            self.records.append((sequence, level, f"00:00:{sequence % 60:02d} [INFO] "
+                                                  f"combined_app: line {sequence}"))
+
+    def updates(self, leased=True):
+        self.clock[0] += cc.LOG_PERIOD_S
+        return self.publisher.updates(leased, now_ms=5)
+
+    def test_nothing_is_written_without_a_lease(self):
+        self.add(5)
+        self.assertEqual(self.publisher.updates(False), {})
+
+    def test_a_new_lease_fills_every_slot_then_only_new_lines_follow(self):
+        self.add(3)
+        first = self.updates()
+        self.assertEqual(len([path for path in first if path.startswith("lines/")]), cc.LOG_SLOTS)
+        self.assertEqual(first["lines/1"], {"seq": 1, "level": "I", "text": "00:00:01 [INFO] line 1"})
+        self.assertIsNone(first["lines/4"])      # an earlier run's line is deleted
+        self.assertEqual(first["updatedAt"], 5)
+        self.assertEqual(self.updates(), {})      # nothing new: nothing written
+        self.add(2, level=30)
+        second = self.updates()
+        self.assertEqual(sorted(second), ["lines/4", "lines/5", "updatedAt"])
+        self.assertEqual(second["lines/5"]["level"], "W")
+
+    def test_the_rate_is_bounded_and_a_lapsed_lease_refills(self):
+        self.add(1)
+        self.updates()
+        self.add(1)
+        self.assertEqual(self.publisher.updates(True, now=self.clock[0] + 0.5), {})
+        self.assertEqual(self.updates(leased=False), {})
+        self.add(1)
+        self.assertEqual(len(self.updates()), cc.LOG_SLOTS + 1)
+
+    def test_only_fixed_slot_paths_are_written_even_after_a_burst(self):
+        # The coalescing writer merges pending paths: a backlog must stay bounded and
+        # never hold a parent and its child at once.
+        self.add(3 * cc.LOG_SLOTS + 7, level=40)
+        allowed = {f"lines/{slot}" for slot in range(cc.LOG_SLOTS)} | {"updatedAt"}
+        first = self.updates()
+        self.assertLessEqual(set(first), allowed)
+        self.assertEqual(first[f"lines/{(3 * cc.LOG_SLOTS + 7) % cc.LOG_SLOTS}"]["level"], "E")
+        self.add(5 * cc.LOG_SLOTS)
+        burst = self.updates()
+        self.assertLessEqual(set(burst), allowed)
+        self.assertEqual(len(burst), cc.LOG_SLOTS + 1)
+        self.records.append((10 ** 6, 20, "x" * 500))
+        self.assertEqual(len(self.updates()[f"lines/{10 ** 6 % cc.LOG_SLOTS}"]["text"]),
+                         cc.LOG_TEXT_MAX)

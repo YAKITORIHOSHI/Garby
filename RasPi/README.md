@@ -50,6 +50,19 @@ The launcher uses `GARBY_ROS_SETUP`, `GARBY_LIDAR_WORKSPACE_SETUP`, and
 for full setup and systemd installation. Direct execution is also possible after
 sourcing the same environments: `python3 RasPi/final_w_serial.py --headless`.
 
+A LiDAR that is not plugged in or not powered is looked for every 2 s, for as long as it takes,
+and its driver starts as soon as it streams (2026-11-18): no restart is needed after plugging it
+in. An unplugged LiDAR is looked for again at once. The log says "LiDAR not found ... no restart
+needed" once and "Still looking" every 5 minutes; the map says the same.
+
+Every run keeps a daily log, `~/garby-logs/bridge.log` (14 days; `--log-dir` or
+`GARBY_LOG_DIR` to change it), headless runs too since 2026-11-18. Once a minute, and at once
+on heat or a new throttle state, it records the Pi's temperature, CPU clock, fan, load, input
+voltage and throttle state (`Pi health: ...`, `Pi hot: 75 C reached`, `Pi throttle state
+changed`; `pi_health_log.py`, `docs/pi-heat-resets-2026-11-18.md`). Throttle bits and the input
+voltage need the `video` group (the boot service has it; `install_startup.py` adds the robot
+account). Telemetry only.
+
 Omit `--headless` to open the monitor in a desktop session. If `DISPLAY` is
 missing, Tk is unavailable, or the display cannot be opened, the bridge logs
 the reason and runs headlessly. Display selection happens before ROS and
@@ -132,13 +145,17 @@ The map is display only; scans and their age alone decide STOP and GO.
 
 `motion_tracker.py` tracks small LiDAR segments (people's torsos at the LiDAR's chest-height
 plane, carts, doors opening) with ground velocity and predicts contact with the robot. It only
-adds evidence to the path packet: contact within 2 s is `F=O`, within 4 s or a mover closing
-within 2.5 m ahead is `F=W` (caution speed), a mover reaching the spin circle is `T=O`. The
-read-only front bypass bypasses it. The executor's `[DRIVE:S|F:<cm/s>|T:<deg/s>]` lines (kept
-out of the GUI log) tell it how the robot itself moves; without them only objects closing
-faster than 1 m/s count. The log shows
-`Moving-object prediction: STOP (moving object 3.2 m away, closing 2.0 m/s, contact in 1.6 s;
-robot 71 cm/s)` and `... clear`; the footer zones show `moving stop/slow/turn`. Executor
+adds evidence to the path packet, only for something on the robot's path and near it
+(2026-11-21): on course within 2 s and within 1 m of the body is `F=O`, within 4 s and 2 m is
+`F=W` (caution speed), reaching the spin circle within 2 s and 1 m of it is `T=O`. A person
+walking past beside the path, or still far away, does neither. The read-only front bypass
+bypasses it. The executor's `[DRIVE:S|F:<cm/s>|T:<deg/s>]` lines (kept out of the GUI log) tell
+it how the robot itself moves; the straight speed is converted to floor speed (the executor
+counts 78.4 steps/cm, the floor takes 147: `GARBY_FLOOR_STEPS_PER_CM`). Without them only
+objects closing faster than 1 m/s count. The log shows
+`Moving-object prediction: STOP (moving object 0.8 m from the robot, closing 1.8 m/s, contact in
+0.4 s; robot 42 cm/s)` and `... clear`; the footer zones show `moving stop/slow/turn`. A FRONT
+sector stop logs `Front stop: nearest return .. m at .. deg, N ray(s) there`. Executor
 `[POWER:LOW]`/`[POWER:NORMAL]` (low-power hold) and `[SONAR:SILENT]`/`[SONAR:FAULT]` are
 logged too. It cannot tell people from objects and sees nothing below its plane. Details and
 model results: `docs/obstacle-sweep-hold-2026-11-12.md`.
@@ -216,8 +233,20 @@ dialog. It restarts the motor executor and BLE bridge, then asks the Pi OS for
 an orderly reboot only after the matching controller acknowledgement. It does
 not reboot the separate bin/gas board, whose reset-capable firmware is absent.
 It does not use a forced OS reboot or change permissions. The desktop/service
-user must already have permission to run `systemctl --no-ask-password reboot`;
+user must already have permission: `sudo -n systemctl reboot` through the rule
+`install_startup.py` installs (`garby-power.sudoers`), else
+`systemctl --no-ask-password reboot` (the Pi's own screen, or `49-garby-reboot.rules`);
 if permission is denied, the monitor reports the failure and keeps STOP latched.
+
+**Reboot / Shut down Raspberry Pi** (the phone's Danger tab, owner 2026-11-18,
+`pi_power.py`) restart or power off the Pi alone with `sudo -n systemctl reboot|poweroff`.
+They need the emergency stop latched, confirmed by the controllers while they are connected;
+without a controller link the request latches the stop itself (nothing reaches the wheels
+without the Pi). The Pi first checks sudo's listing (`sudo -n -l`) for the password-free rule, answers
+the phone "accepted", then runs it 2 s later. Until it fails, no other operator action is
+taken; a failure is reported and STOP stays latched. The controllers and the bin/gas board are
+not restarted. The Pi tests set `GARBY_PI_POWER_DRY_RUN=1`, so they can never run the real
+command.
 A lost acknowledgement may leave only the controllers restarted; no Pi reboot
 is attempted without confirmation. After restart, release STOP explicitly and
 start a new route. Ensure the Pi runtime is configured to launch after boot.
@@ -318,6 +347,8 @@ sketches and the complete Pi directory together.
 - `GARBY_BLE_DEVICE_NAME` — default `GarbyESP32`
 - `GARBY_LIDAR_YAW_OFFSET_DEG` — physical LiDAR yaw correction; default `0`, must be hardware-verified
 - `GARBY_CHASSIS_WIDTH_CM` (60), `GARBY_CHASSIS_FRONT_CM` (30), `GARBY_CHASSIS_REAR_CM` (30), `GARBY_LIDAR_Y_OFFSET_CM` (0), `GARBY_ROTATION_X_CM` (0) — chassis outline relative to the LiDAR for the chassis zones and wall fits (`hallway_geometry.py`); unmeasured defaults except the width, see `docs/navigation-2026-11-11.md`
+- `GARBY_LEAVING_CONTACT_CM` — default `25`. Leaving a parking spot only moving objects and
+  anything this close ahead of the front edge hold GARBY (2026-11-19 evening); `0` = moving objects only
 - `GARBY_LIDAR_DTR` — YDLIDAR motor-DTR support; default `false` for the X3
 - `GARBY_LIDAR_FIXED_RESOLUTION` — default `0`. The YDLIDAR SDK's fixed resolution sizes
   every scan from a startup mean rounded to tens and drops the rest of each revolution
@@ -349,12 +380,30 @@ do not mix measurements from before a dropout or stream outage. The mounting
 yaw and the chassis left/right convention still require physical verification.
 
 Production steering also sends CF/CL/CR nearest safety distances for front, left
-and right groups, independent of wall medians. A group is omitted when any
+and right groups, independent of wall medians. CF covers the front sector and every
+valid return in the chassis-width corridor ahead; walls beside that corridor keep their
+CL/CR veto without vetoing steering away from them. A single thin return in the corridor
+is retained. A group is omitted when any
 constituent sector lacks current coverage. The S3 requires these fields and the
 uint32 acquisition ID A before nudging; repeated polls retain A. Its centering
 and correction confirmation cannot count the same scan several times. Deploy
 the Pi and S3 changes together. See [steering stability](../docs/nudging-2026-10-30.md)
 for the contract, gyro-rate early release and physical acceptance limits.
+
+The last route-confirmed place is saved in `~/.local/state/garby/route-place.json`
+(`GARBY_ROUTE_PLACE_FILE` overrides it). Preserve that file when replacing `RasPi/` and
+use the same runtime user for the monitor and boot service. Base/Collection point survives
+shutdown, reconnect, ordinary IDLE, tests and faults; a route start records In transit.
+On a first installation with no local record the Pi adopts the existing database location,
+retrying a failed read every 30 s without writing UNKNOWN over it. The same existing
+`status/location`, `isAtStation` and `lastArrival` fields serve the phone; no APK update is
+required. This is route history, not measured localization.
+
+Since the evening of 2026-11-19 `route_policy.py` starts routes from that place: Go (A -> B) only
+from the Base, Return to Base from the Collection area, also when the executor is IDLE there
+after an emergency stop, a release or a power cycle (`[RESET:<id>:B]`). The operator mirror's
+`route` object tells the phone what is offered and why not. After carrying GARBY, set the place
+in the app's Developer tab; the Developer route tests set it themselves.
 
 The production scan and BLE send paths do not print each sample or packet.
 Driver console output is suppressed unless `GARBY_LIDAR_DRIVER_LOGS=1` is set.
@@ -363,23 +412,33 @@ at the newest 250 lines. Fault and connection state messages remain available.
 
 ## Boot startup installation
 
-The system service runs headless without desktop login, sources ROS and the
-LiDAR overlay, checks dependencies/devices before launching, and retries every
-10 seconds if preflight or the process fails. Stopping the service stops its
-child driver processes too. See the [systemd service reference](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html).
+The system service runs `run_headless.sh run` without desktop login (daily log in
+`~/garby-logs`, status for `run_headless.sh status`), sources ROS and the LiDAR overlay,
+checks the Pi's own software before launching, and retries every 10 seconds if preflight or
+the process fails. The LiDAR, the sensor board and Bluetooth power are `WAIT` lines in that
+preflight, not failures (owner, 2026-11-18): GARBY starts without them, so the phone can reach
+the Pi, and the running bridge finds each one when it is plugged in and powered. Stopping the service stops its child driver processes too. It never starts
+a route. See the [systemd service reference](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html).
 
-From the repository root:
+From the repository root (2026-11-18: one command; the environment file is optional):
 
 ```bash
-sudo install -m 600 RasPi/garby-bridge.env.example /etc/default/garby-bridge
-sudoedit /etc/default/garby-bridge
-sudo python3 RasPi/install_startup.py --user garby
-sudo systemctl start garby-bridge
+sudo python3 RasPi/install_startup.py          # boot service + phone power permission
+sudo systemctl start garby-bridge              # now, instead of at the next boot
 systemctl status garby-bridge --no-pager
-journalctl -u garby-bridge -b -f
+tail -F ~/garby-logs/bridge.log
+sudo python3 RasPi/install_startup.py --remove # undo both
 ```
 
-Do not overwrite an existing configured environment file. Set the actual ROS
+It also installs `/etc/sudoers.d/garby-power` (from `garby-power.sudoers`, checked with
+`visudo -cf`): the robot account may run exactly `sudo systemctl poweroff` and
+`sudo systemctl reboot` without a password. `--no-power` leaves that out. A monitor started
+in a terminal while the service runs says so; stop the service first
+(`sudo systemctl stop garby-bridge`), it starts again at the next boot.
+
+Without `/etc/default/garby-bridge` the defaults apply. To change one, copy
+`garby-bridge.env.example` there (`sudo install -m 600 ...`, then `sudoedit`) and do not
+overwrite an existing configured file. Set the actual ROS
 setup (this machine has `/opt/ros/jazzy/setup.bash`), built YDLIDAR overlay,
 Python interpreter with the requirements installed, and distinct accessible
 LiDAR/sensor serial ports. If the driver is installed in the ROS underlay,
@@ -397,9 +456,11 @@ python3 RasPi/install_startup.py --output /tmp/garby-bridge.service
 systemd-analyze verify /tmp/garby-bridge.service
 ```
 
-Disable startup with `sudo systemctl disable --now garby-bridge`.
+Disable startup with `sudo systemctl disable --now garby-bridge` (or `--remove` above).
 Preflight can be run manually with the configured environment exported:
-`bash RasPi/run_bridge.sh --check-runtime`.
+`bash RasPi/run_bridge.sh --check-runtime`. Add `--require-devices` to make a missing LiDAR,
+sensor board or Bluetooth adapter a failure for a bench check. While the service runs, a
+manual preflight cannot probe the ports it owns and says so (`UNVERIFIED`).
 
 On 2026-10-29, this machine's preflight found missing `bleak`, no discoverable
 `ydlidar_ros2_driver`, and no configured accessible LiDAR/sensor serial devices.

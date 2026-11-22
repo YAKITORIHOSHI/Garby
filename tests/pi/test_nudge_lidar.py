@@ -101,25 +101,79 @@ class NudgeLidarTests(unittest.TestCase):
             with self.subTest(post_forward_cm=forward_cm):
                 self.assertIn("F=C|B=C", path)
 
-    def test_wall_too_close_to_a_front_diagonal_still_stops(self):
+    def test_a_wall_beside_the_body_does_not_stop_it(self):
+        # Owner, 2026-11-21: "if the person was not on its pathway make still run". Walls
+        # 20 cm beside the body are not on its path (the front box is the body width plus
+        # 10 cm each side); until then the front diagonals' 60 cm limit stopped the robot
+        # here, and with no stand-still centring since 2026-11-19 it could not get away.
         for left, right in ((0.50, 0.50), (0.50, 1.40), (1.40, 0.50)):
             with self.subTest(left=left, right=right):
                 path, fields = self.status_for(self.corridor_scan(left, right))
-                self.assertIn("F=O", path)
-                self.assertLessEqual(float(fields["CF"]),
-                                     self.runtime.FRONT_DIAGONAL_THRESHOLD_CM)
+                self.assertIn("F=C", path)
+                # 2026-11-19: the wall beside the body is not ahead of it. CF stays
+                # above the bridge's 60 cm "no steering at all" limit, so the robot
+                # may still steer away from the wall; CL/CR carry the near wall.
+                self.assertGreater(float(fields["CF"]), 60.0)
+                near = min(left, right) * 100
+                self.assertLessEqual(min(float(fields["CL"]), float(fields["CR"])), near * 1.1)
 
-    def test_front_diagonal_limit_is_inclusive_and_reports_nearest_clearance(self):
-        limit_cm = self.runtime.FRONT_DIAGONAL_THRESHOLD_CM
+    def test_a_front_diagonal_return_beside_the_path_only_vetoes_steering(self):
+        # 45 degrees left/right at 60 cm is 42 cm from the centreline, outside the 40 cm
+        # corridor: no stop (2026-11-21), and CL/CR still veto steering toward it.
         for index in (225, 135):  # FRONT_LEFT, FRONT_RIGHT
-            for distance_cm, expected in ((limit_cm, "F=O"), (limit_cm + 1, "F=C")):
+            for distance_cm in (60.0, 61.0, 80.0):
                 with self.subTest(index=index, distance_cm=distance_cm):
                     scan = fixtures.RuntimeTests.scan()
                     scan.ranges[index] = distance_cm / 100
                     path, fields = self.status_for(scan)
-                    self.assertIn(expected, path)
-                    # A return left clear for PATH must still veto steering taps.
-                    self.assertEqual(float(fields["CF"]), distance_cm)
+                    self.assertIn("F=C", path)
+                    side = "CL" if index == 225 else "CR"
+                    self.assertEqual(float(fields[side]), distance_cm)
+                    self.assertEqual(float(fields["CF"]), 200.0)
+
+    def test_an_unknown_diagonal_lane_holds_on_the_whole_sector_as_before(self):
+        scan = fixtures.RuntimeTests.scan()
+        scan.ranges[225] = 0.60   # 42 cm left: beside the lane
+        for failure in (RuntimeError("lane"), None):
+            with self.subTest(failure=failure):
+                with patch.object(self.runtime, "front_diagonal_lane_cm",
+                                  side_effect=failure, return_value=None):
+                    path, _ = self.status_for(scan)
+                self.assertIn("F=O", path)
+
+    def test_a_front_sector_stop_says_what_tripped_it_once_per_hold(self):
+        node = self.runtime.LidarDistanceReader(None, None)
+        scan = fixtures.RuntimeTests.scan()
+        for index in (179, 180, 181):
+            scan.ranges[index] = 0.80
+        with self.assertLogs("combined_app", level="INFO") as logs:
+            for _ in range(3):
+                node.scan_callback(scan)
+            node.scan_callback(fixtures.RuntimeTests.scan())
+            self.runtime.logger.info("end")
+        trips = [line for line in logs.output if "Front stop:" in line]
+        self.assertEqual(len(trips), 1, trips)
+        self.assertRegex(trips[0], r"nearest return 0\.80 m at [-+][01] deg")
+        self.assertIn("3 ray(s)", trips[0])
+        self.assertNotIn("inside the assumed body outline", trips[0])
+
+    def test_a_person_standing_beside_the_front_corner_does_not_stop_it(self):
+        # A 40 cm torso centred 64 cm left and 40 cm ahead of the LiDAR: its near side is
+        # 14 cm off the robot's side, level with the front edge.
+        for sign in (1, -1):
+            with self.subTest(side="left" if sign > 0 else "right"):
+                scan = fixtures.RuntimeTests.scan()
+                for index in range(len(scan.ranges)):
+                    angle = scan.angle_min + index * scan.angle_increment
+                    c, s = math.cos(angle), math.sin(angle)
+                    px, py = 0.40, sign * 0.64
+                    along = px * c + py * s
+                    closest2 = px * px + py * py - along * along
+                    if closest2 <= 0.20 ** 2 and along > 0:
+                        scan.ranges[index] = along - math.sqrt(0.20 ** 2 - closest2)
+                path, fields = self.status_for(scan)
+                self.assertIn("F=C", path)
+                self.assertLess(float(fields["CL" if sign > 0 else "CR"]), 60.0)
 
     def test_straight_ahead_stop_distance_is_not_shortened(self):
         # Past the 95 cm stop, the chassis-width corridor to 160 cm is the
@@ -154,11 +208,49 @@ class NudgeLidarTests(unittest.TestCase):
         self.assertEqual(fields["F"], "200.0")
         self.assertEqual(fields["CF"], "80.0")
 
-    def test_front_diagonal_object_participates_in_both_clearance_groups(self):
+    def test_front_diagonal_object_beside_the_path_vetoes_only_its_side(self):
+        # 45 degrees left at 80 cm is 57 cm left of the centreline, outside the
+        # 40 cm corridor the body sweeps forward (2026-11-19).
         _, fields = self.deliver(index=225, distance=0.80)
-        self.assertEqual(fields["CF"], "80.0")
+        self.assertEqual(fields["CF"], "200.0")
         self.assertEqual(fields["CL"], "80.0")
         self.assertEqual(fields["CR"], "200.0")
+
+    def test_front_diagonal_object_in_the_swept_path_sets_front_clearance(self):
+        # About 27 degrees left at 67 cm: 30 cm left of the centreline, inside the
+        # corridor, in the FRONT_LEFT sector. Three returns make it an object.
+        scan = fixtures.RuntimeTests.scan()
+        for index in (206, 207, 208):
+            scan.ranges[index] = 0.67
+        self.node.scan_callback(scan)
+        path, sides = self.node.build_status_packets()
+        self.assertIn("F=O", path)   # on the path: the front box stops it (2026-11-21)
+        fields = self.fields(sides)
+        self.assertAlmostEqual(float(fields["CF"]), 67.0, delta=0.6)
+        self.assertAlmostEqual(float(fields["CL"]), 67.0, delta=0.6)
+        self.assertEqual(fields["CR"], "200.0")
+
+    def test_lone_return_in_the_path_keeps_nearest_front_clearance(self):
+        scan = fixtures.RuntimeTests.scan()
+        scan.ranges[207] = 0.67
+        self.node.scan_callback(scan)
+        _, sides = self.node.build_status_packets()
+        self.assertAlmostEqual(float(self.fields(sides)["CF"]), 67.0, delta=0.1)
+        for _ in range(2):
+            self.node.scan_callback(fixtures.RuntimeTests.scan())
+            self.assertAlmostEqual(float(self.fields(self.node.build_status_packets()[1])["CF"]),
+                                   67.0, delta=0.1)
+        self.node.scan_callback(fixtures.RuntimeTests.scan())
+        self.assertEqual(self.fields(self.node.build_status_packets()[1])["CF"], "200.0")
+
+    def test_path_clearance_failure_withdraws_steering_evidence(self):
+        with patch.object(self.runtime, "path_nearest_cm", side_effect=ValueError("geometry")), \
+                self.assertLogs(self.runtime.logger, level="ERROR"):
+            self.node.scan_callback(fixtures.RuntimeTests.scan())
+        path, sides = self.node.build_status_packets()
+        self.assertIn("F=C", path)
+        self.assertNotIn("CF", self.fields(sides))
+
 
     def test_read_only_bypass_preserves_nearest_nudge_clearance(self):
         self.runtime.front_disabled.set()

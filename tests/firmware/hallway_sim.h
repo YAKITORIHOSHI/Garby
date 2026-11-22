@@ -44,6 +44,29 @@ struct Plant {
   bool walls = true;
   bool rearWall = true;            // independent parking wall, even without side walls
   double rearHeadingErrorDeg = 0.0;
+  // A parking wall at this world x, square to the hallway (2026-11-19). NaN keeps the
+  // old fixed 260 cm reading. Its D distance is the LiDAR's when the scan was taken,
+  // delivered lidarLatencyMs later, with rearDistanceNoiseCm of noise. The robot's
+  // rear corners never stop at it: minRearGapCm records how near they came (negative
+  // = through it). rearValid false sends "no wall" (D with valid 0).
+  double rearWallXCm = NAN;
+  // The robot's real rear edge behind the LiDAR: at most 22 cm, from the station recording of
+  // 2026-11-14 (it sat with the wall 22.1-22.3 cm behind the LiDAR); 30 until 2026-11-21.
+  double rearEdgeCm = 22.0, rearHalfWidthCm = 30.0, rearDistanceNoiseCm = 0.5;
+  bool rearValid = true;
+  double minRearGapCm = 1e9;
+  double rearGapCm() const {
+    const double rad = (thetaDeg - axisDeg) * 0.017453292519943295;
+    return (xCm - rearWallXCm) - rearEdgeCm * std::cos(rad) - rearHalfWidthCm * std::fabs(std::sin(rad));
+  }
+  // The leaving straight (2026-11-20): the hallway centre at this world x, crossed along x.
+  // Each scan then carries the Pi's CX, the travel still to it along the heading, as a C line
+  // (delayed like the others, centreNoiseCm of noise). NaN = no C lines. centreValid false
+  // sends "no centre" (C with valid 0); centreFromXCm: none before the robot reaches it;
+  // centreBiasCm is added to every CX (a wall fixture fitted instead of the wall).
+  double centreXCm = NAN;
+  double centreNoiseCm = 0.5, centreBiasCm = 0.0, centreFromXCm = -1e9;
+  bool centreValid = true;
   double widthCm = 190.0;           // the measured 95 + 95 cm hallway
   double distanceNoiseCm = 1.0, headingNoiseDeg = 0.3;
   double wallHeadingErrorDeg = 0.0;  // a door leaf or clutter fitted instead of the wall
@@ -97,6 +120,7 @@ struct Plant {
     xCm += forward * std::cos(relative);
     yCm += forward * std::sin(relative);
     if (std::fabs(yCm) > maxAbsY) maxAbsY = std::fabs(yCm);
+    if (!std::isnan(rearWallXCm) && rearGapCm() < minRearGapCm) minRearGapCm = rearGapCm();
     const double measured = turned * gyroScale + gyroBiasDps * dt * 0.001;
     gyroDeg += measured;
     rateDps = measured / (dt * 0.001);
@@ -114,7 +138,7 @@ struct Plant {
       if (backing && *backing) *rx += rearClear ? "GO:BACK\n" : "STOP:BACK\n";
       else *rx += slowZone ? "GO:SLOW\n" : "GO\n";
     }
-    if ((walls || rearWall) && now - lastScan >= scanPeriodMs) {
+    if ((walls || rearWall || !std::isnan(centreXCm)) && now - lastScan >= scanPeriodMs) {
       lastScan = now;
       const double relDeg = wrap(thetaDeg - axisDeg);
       const double heading = relDeg - 90.0 * std::round(relDeg / 90.0);
@@ -142,9 +166,29 @@ struct Plant {
         // axis. Its fixed distance is only a stationary-pair consistency check;
         // this model does not choose parking travel or prove physical clearance.
         char payload[80];
-        std::snprintf(payload, sizeof(payload), "D,%lu,%lu,1,2600,%ld",
-                      (unsigned long)acquisition, (unsigned long)lidarLatencyMs,
-                      std::lround((heading + rearHeadingErrorDeg) * 100.0));
+        const long distanceMm = std::isnan(rearWallXCm) ? 2600L
+            : std::lround((xCm - rearWallXCm + noise(rearDistanceNoiseCm)) * 10.0);
+        if (rearValid) {
+          std::snprintf(payload, sizeof(payload), "D,%lu,%lu,1,%ld,%ld",
+                        (unsigned long)acquisition, (unsigned long)lidarLatencyMs, distanceMm,
+                        std::lround((heading + rearHeadingErrorDeg) * 100.0));
+        } else {
+          std::snprintf(payload, sizeof(payload), "D,%lu,%lu,0,0,0",
+                        (unsigned long)acquisition, (unsigned long)lidarLatencyMs);
+        }
+        pending.push_back({now + lidarLatencyMs, checked(payload)});
+      }
+      if (!std::isnan(centreXCm)) {
+        char payload[80];
+        const double along = std::cos((thetaDeg - axisDeg) * 0.017453292519943295);
+        if (centreValid && xCm >= centreFromXCm && std::fabs(along) > 0.5) {
+          const double cx = (centreXCm - xCm) / along + centreBiasCm + noise(centreNoiseCm);
+          std::snprintf(payload, sizeof(payload), "C,%lu,%lu,1,%ld", (unsigned long)acquisition,
+                        (unsigned long)lidarLatencyMs, std::lround(cx * 10.0));
+        } else {
+          std::snprintf(payload, sizeof(payload), "C,%lu,%lu,0,0", (unsigned long)acquisition,
+                        (unsigned long)lidarLatencyMs);
+        }
         pending.push_back({now + lidarLatencyMs, checked(payload)});
       }
     }

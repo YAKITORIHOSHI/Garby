@@ -34,18 +34,28 @@ Method (per scan, robot frame: x forward from the LiDAR, y left, centimetres)
    or one whose segment just split or merged (its size jumped), cannot be moving:
    on the owner's cluttered bench, those were the only false movers seen.
 5. For each moving object the relative path ``p(t) = p0 + (u - v_robot) t`` is
-   intersected with the robot's footprint grown by margins and the object's own
-   radius (slab method). Time to contact <= STOP_TTC_S: STOP. <= SLOW_TTC_S, or a
-   moving object approaching within CAUTION_RANGE_CM ahead: SLOW. An object that
-   would reach the footprint only from behind is not a reason to stop.
+   intersected with the robot's path: the body grown by the front box's corridor
+   margin each side (the same 10 cm), FRONT_MARGIN_CM ahead, REAR_MARGIN_CM behind,
+   and the object's own radius (slab method). A moving object on course to reach it
+   within STOP_TTC_S STOPs the robot only once it is within MOVER_STOP_GAP_CM of the
+   body; within SLOW_TTC_S and MOVER_SLOW_GAP_CM it SLOWs it. Something walking past
+   beside the path, or still far away, does neither. An object that would reach the
+   footprint only from behind is not a reason to stop (unless the robot backs).
 6. STOP and SLOW are held a short time after the last positive prediction so a
    flickering track cannot toggle the path packet every scan.
 
-Stopping distance check (owner's hallway): at full speed (~71 cm/s) a person
-walking toward GARBY at 1.4 m/s closes at 2.1 m/s. The static 95 cm box would
-leave 0.3 s. A 2.0 s time to contact stops the robot about 4 m away, after a
-~0.5 s track confirmation; a runner closing at 5 m/s is stopped as soon as the
-track confirms (the X3 sees about 8 m).
+Near-only holds (owner, 2026-11-21): "Person walking beside was not walking on it's
+pathway yet it still detects as obstacle problem ... the walking person on the rear of
+garby won't collide to it so no need to stop or collide unless if the person was so
+near - if the person was not on its pathway make still run. It keeps stopping even if
+there was no one blocking its way or even the person was far away. Make the
+collision/obstacle break near like 1meter." Until then a 2.0 s time to contact stopped
+the robot for a walker about 3.6 m away (the 2026-11-12 design), a 15 cm side margin
+plus the walker's radius took in everyone passing in the owner's 1.85 m hallway, and
+any moving object closing within 2.5 m slowed it. The cost, stated for the owner: at
+the floor's 42 cm/s a walker closing at 1.8 m/s is stopped for about 0.5 s before
+reaching the robot, and a runner closing at 5 m/s about 0.2 s before. The robot itself
+stops; a person who keeps walking can still walk into it.
 """
 from __future__ import annotations
 
@@ -53,6 +63,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 import math
+import os
 import threading
 import time
 
@@ -67,8 +78,8 @@ from scan_frame import build_scan_frame
 # ---------------------------------------------------------------------------
 # Tunables (cm, s). Physical values are estimates until a floor run measures them.
 # ---------------------------------------------------------------------------
-ROBOT_MAX_SPEED_CM_S = 75.0       # 5600 steps/s on 65 mm wheels at 1600 steps/rev
-BREAK_LAMBDA_DEG = 10.0           # adaptive breakpoint: worst incidence still joined
+ROBOT_MAX_SPEED_CM_S = 75.0       # bound only: RunStart's 8000 steps/s is 54 cm/s on the floor
+BREAK_LAMBDA_DEG = 10.0         # adaptive breakpoint: worst incidence still joined
 RANGE_SIGMA_CM = 1.5              # X3 noise (2 cm systematic within 1 m)
 BREAK_MIN_CM = 6.0
 MAX_RAY_GAP = 4                   # this many missing rays always split a segment
@@ -105,9 +116,9 @@ EGO_STALE_S = 3.5                 # the executor repeats [DRIVE] every 2 s
 # Scans carry their acquisition time and are processed ~0.2 s later; a report that
 # arrived in between is still the best figure for that scan, not one "from the future".
 EGO_LEAD_S = 0.5
-# Footprint margins and decisions.
+# Footprint margins and decisions. Beside the body the path is the front box's corridor
+# (ChassisGeometry.corridor_margin_cm, 10 cm): until 2026-11-21 a 15 cm margin here.
 FRONT_MARGIN_CM = 20.0
-SIDE_MARGIN_CM = 15.0
 REAR_MARGIN_CM = 10.0
 OBJECT_RADIUS_MIN_CM = 10.0
 OBJECT_RADIUS_MAX_CM = 30.0
@@ -115,7 +126,23 @@ HORIZON_S = 4.0
 STOP_TTC_S = 2.0
 SLOW_TTC_S = 4.0
 TURN_TTC_S = 2.0
-CAUTION_RANGE_CM = 250.0
+# Near-only holds (owner, 2026-11-21: "Make the collision/obstacle break near like 1meter").
+# The gap is from the object's near edge to the body outline (or, for a spin, to the circle
+# the body sweeps). The fixed front limit, 95 cm from the LiDAR, is unchanged.
+MOVER_STOP_GAP_CM = 100.0
+MOVER_SLOW_GAP_CM = 200.0
+# Behind the spin centre (owner, 2026-11-21: "Rear lidar reading should not consider those was
+# moving slow and only the one who walks fast. Some people was walking on the same phase as
+# garby while others walks faster than garby ... it was okay if the person was near and only
+# consider that one that goes towards garby"): a mover there stops or slows GARBY only on a
+# course into the body itself (not the path's 10 cm margins: one passing close beside is near,
+# not coming at it) while closing on it at least this fast, relative to GARBY, and then only
+# within the gaps above; it holds a turn only while closing that fast on the spin circle. A
+# walker at GARBY's pace (0), a slow one, one passing beside, near or not, holds nothing.
+# 100 cm/s: a person walking 1.4 m/s or faster behind GARBY at its 42 cm/s, or 1.0 m/s or faster
+# at it while it stands (the tracker calls anything under ~0.55 m/s still). Not while GARBY backs
+# into its parking spot: there it is the one closing in (unchanged).
+REAR_MOVER_MIN_CLOSING_CM_S = 100.0
 # Sideways motion is extrapolated only when it is real. Walking people move mostly
 # along the hallway, and a centroid that slides as a body separates from a wall
 # reads as a slow drift toward the robot.
@@ -194,6 +221,30 @@ SCENE_HOLD_EGO_CM_S = 8.0
 # ---------------------------------------------------------------------------
 # Ego motion reported by the executor
 # ---------------------------------------------------------------------------
+# [DRIVE:F:<cm/s>] is the executor's step rate divided by its CALCULATED steps per cm
+# (HeadingControl STEPS_PER_CM: 1600 steps/rev on a 65 mm wheel, 78.4). The floor takes 147
+# steps per cm (HeadingControl PARK_FLOOR_STEPS_PER_CM, from the four parkings of 2026-11-19,
+# 146-149; the leaving-centre line fit of 2026-11-21 13:23 learned 148.3). Taken as reported,
+# the robot moved 1.88 times faster than it does, and every still object seemed to move along
+# with it at nearly half the reported speed (37 cm/s at MAX_SPEED's 79), against a 35 cm/s
+# "moving" threshold. The figure is converted here, once; the executor's report is unchanged.
+# GARBY_FLOOR_STEPS_PER_CM sets another floor's measurement.
+EXECUTOR_STEPS_PER_CM = 1600.0 / (math.pi * 6.5)
+FLOOR_STEPS_PER_CM_DEFAULT = 147.0
+
+
+def _floor_steps_per_cm(environ=None):
+    text = (os.environ if environ is None else environ).get("GARBY_FLOOR_STEPS_PER_CM", "")
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return FLOOR_STEPS_PER_CM_DEFAULT
+    return value if math.isfinite(value) and 60.0 <= value <= 300.0 else FLOOR_STEPS_PER_CM_DEFAULT
+
+
+DRIVE_SPEED_SCALE = EXECUTOR_STEPS_PER_CM / _floor_steps_per_cm()
+
+
 @dataclass(frozen=True)
 class EgoMotion:
     """What the wheels do. mode: 'S' stopped, 'F' straight, 'T' spinning, None unknown."""
@@ -215,7 +266,9 @@ class EgoMotionState:
         self._value = EgoMotion()
 
     def update_from_line(self, line):
-        """Parse ``[DRIVE:S]``, ``[DRIVE:F:<cm/s>]`` or ``[DRIVE:T:<deg/s>]``."""
+        """Parse ``[DRIVE:S]``, ``[DRIVE:F:<cm/s>]`` or ``[DRIVE:T:<deg/s>]``.
+
+        A straight speed is kept as floor speed (DRIVE_SPEED_SCALE)."""
         text = str(line).strip()
         if not (text.startswith("[DRIVE:") and text.endswith("]")):
             return False
@@ -228,7 +281,7 @@ class EgoMotionState:
                 speed = float(int(fields[1]))
                 if abs(speed) > 300.0:
                     return False
-                value = EgoMotion("F", speed, 0.0, self._clock())
+                value = EgoMotion("F", speed * DRIVE_SPEED_SCALE, 0.0, self._clock())
             elif mode == "T" and len(fields) == 2:
                 rate = float(int(fields[1]))
                 if abs(rate) > 400.0:
@@ -503,6 +556,10 @@ class MotionTracker:
     def __init__(self, geometry, clock=time.monotonic):
         self.geometry = geometry
         self._clock = clock
+        # A route's parking step is running (the bridge sets it from the fresh [LEG:..:K]
+        # notice): it keeps its own rear rule while it stands between moves, not the
+        # rear rule of the other steps (2026-11-21).
+        self.parking = False
         self._tracks: list[_Track] = []
         self._next_id = 1
         self._last_time = None
@@ -894,8 +951,48 @@ class MotionTracker:
 
     def _footprint(self, radius):
         g = self.geometry
+        side = g.half_width_cm + g.corridor_margin_cm + radius
         return (-(g.rear_cm + REAR_MARGIN_CM + radius), g.front_cm + FRONT_MARGIN_CM + radius,
-                -(g.half_width_cm + SIDE_MARGIN_CM + radius), g.half_width_cm + SIDE_MARGIN_CM + radius)
+                -side, side)
+
+    def _body_gap(self, x, y, radius):
+        """Gap (cm) from an object's near edge to the body outline; 0 when touching."""
+        g = self.geometry
+        dx = max(0.0, x - g.front_cm, -g.rear_cm - x)
+        dy = max(0.0, abs(y) - g.half_width_cm)   # y is from the chassis centreline
+        return max(0.0, math.hypot(dx, dy) - radius)
+
+    def _body_box(self, radius):
+        """The body outline grown by an object's radius: contact, without the path margins."""
+        g = self.geometry
+        side = g.half_width_cm + radius
+        return (-(g.rear_cm + radius), g.front_cm + radius, -side, side)
+
+    def _body_closing(self, x, y, rvx, rvy):
+        """How fast (cm/s) an object at (x, y) moving (rvx, rvy) relative to the robot closes
+        on the body outline: the rate its gap shrinks (beside the body only its sideways motion
+        counts, behind it only its motion along the robot); toward the spin centre once it
+        touches the outline."""
+        g = self.geometry
+        if x > g.front_cm:
+            dx, rate_x = x - g.front_cm, rvx
+        elif x < -g.rear_cm:
+            dx, rate_x = -g.rear_cm - x, -rvx
+        else:
+            dx, rate_x = 0.0, 0.0
+        dy = max(0.0, abs(y) - g.half_width_cm)
+        rate_y = (rvy if y > 0.0 else -rvy) if dy > 0.0 else 0.0
+        gap = math.hypot(dx, dy)
+        if gap > 1e-6:
+            return -(dx * rate_x + dy * rate_y) / gap
+        cx = x - g.rotation_x_cm
+        centre = math.hypot(cx, y)
+        return -(cx * rvx + y * rvy) / centre if centre > 1e-6 else 0.0
+
+    def _circle_gap(self, x, y, radius):
+        """Gap (cm) from an object's near edge to the circle a spin sweeps."""
+        g = self.geometry
+        return max(0.0, math.hypot(x - g.rotation_x_cm, y) - g.turn_radius_cm - radius)
 
     @staticmethod
     def time_to_box(x, y, vx, vy, box, horizon=HORIZON_S):
@@ -948,12 +1045,15 @@ class MotionTracker:
                 ttc = self.time_to_box(x, y, rvx, rvy, box)
                 rng = math.hypot(x, y)
                 closing = -(x * rvx + y * rvy) / rng if rng > 1e-6 else 0.0
-                if ttc is not None and x < -g.rear_cm and rvx > 0.0 and v_ego >= 0.0:
-                    # Catching up from behind: stopping would only make the contact
-                    # harder, and forward route segments ignore what is behind them.
-                    # Not while backing (reverse parking, 2026-11-16, negative
-                    # [DRIVE:F]): then the robot is the one closing on it.
-                    ttc = None
+                # Behind the spin centre, a mover counts only while it comes at GARBY fast
+                # (owner, 2026-11-21; REAR_MOVER_MIN_CLOSING_CM_S). It replaces "catching up
+                # from behind never holds" (2026-11-12). Not while backing (reverse parking,
+                # negative [DRIVE:F]): then the robot is the one closing on it.
+                rear = x < g.rotation_x_cm and v_ego >= 0.0 and not self.parking
+                if rear:
+                    ttc = (self.time_to_box(x, y, rvx, rvy, self._body_box(track.radius()))
+                           if self._body_closing(x, y, rvx, rvy) >= REAR_MOVER_MIN_CLOSING_CM_S
+                           else None)
                 elif ttc == 0.0 and closing < CLOSING_MIN_CM_S:
                     # Already within the margins but abeam or moving off: it is
                     # passing, not coming at the robot.
@@ -964,13 +1064,15 @@ class MotionTracker:
                     track.ttc = None
                     views.append(self._view(track, None))
                     continue
-                if ttc is not None and ttc <= STOP_TTC_S:
-                    stop = True
-                elif ttc is not None and ttc <= SLOW_TTC_S:
-                    slow = True
-                elif (x > -g.rear_cm and rng <= CAUTION_RANGE_CM
-                      and closing >= CLOSING_MIN_CM_S):
-                    slow = True
+                # Only on the path, and only near (owner, 2026-11-21): a walker passing
+                # beside the path is never on course, and one on course still metres
+                # away neither stops nor slows the robot.
+                gap = self._body_gap(x, y, track.radius())
+                acts = None   # the reason names a stopping mover before a slowing one
+                if ttc is not None and ttc <= STOP_TTC_S and gap <= MOVER_STOP_GAP_CM:
+                    stop, acts = True, 0
+                elif ttc is not None and ttc <= SLOW_TTC_S and gap <= MOVER_SLOW_GAP_CM:
+                    slow, acts = True, 1
                 turn_ttc = self.time_to_circle(x, y, vx, vy, g.rotation_x_cm,
                                                g.turn_radius_cm + track.radius())
                 if turn_ttc == 0.0:
@@ -982,10 +1084,17 @@ class MotionTracker:
                                       if centre_range > 1e-6 else 0.0)
                     if centre_closing < CLOSING_MIN_CM_S:
                         turn_ttc = None
-                if turn_ttc is not None and turn_ttc <= TURN_TTC_S:
+                if rear and turn_ttc is not None:
+                    cx = x - g.rotation_x_cm
+                    centre_range = math.hypot(cx, y)
+                    if centre_range > 1e-6 and (-(cx * vx + y * vy) / centre_range
+                                                < REAR_MOVER_MIN_CLOSING_CM_S):
+                        turn_ttc = None
+                if (turn_ttc is not None and turn_ttc <= TURN_TTC_S
+                        and self._circle_gap(x, y, track.radius()) <= MOVER_STOP_GAP_CM):
                     turn = True
-                if ttc is not None and (best is None or ttc < best[0]):
-                    best = (ttc, rng, closing)
+                if acts is not None and (best is None or (acts, ttc) < (best[3], best[0])):
+                    best = (ttc, gap, closing, acts)
             track.ttc = ttc
             views.append(self._view(track, ttc))
         if stop:
@@ -998,7 +1107,7 @@ class MotionTracker:
         slow_out = not stop_out and now <= self._slow_until
         turn_out = now <= self._turn_until
         if best is not None:
-            reason = (f"moving object {best[1] / 100.0:.1f} m away, closing "
+            reason = (f"moving object {best[1] / 100.0:.1f} m from the robot, closing "
                       f"{best[2] / 100.0:.1f} m/s, contact in {best[0]:.1f} s")
             self._last_reason = reason
         elif stop_out or slow_out:

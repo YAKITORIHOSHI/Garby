@@ -59,8 +59,8 @@ static bool at(long p1, long p2) { return wheel1.getCurrentPosition() == p1 && w
 
 int main() {
   // Wire format bounds.
-  for (const char* bad : {"[TEST:10:P:8001:4800:F100]", "[TEST:11:P:9:4800:F100]", "[TEST:12:P:2351:99:F100]",
-                          "[TEST:13:P:2351:20001:F100]", "[TEST:14:P:2351:4800:F0]", "[TEST:15:P:2351:4800:F100001]",
+  for (const char* bad : {"[TEST:10:P:10001:4800:F100]", "[TEST:11:P:9:4800:F100]", "[TEST:12:P:2351:99:F100]",
+                          "[TEST:13:P:2351:8501:F100]", "[TEST:14:P:2351:4800:F0]", "[TEST:15:P:2351:4800:F650001]",
                           "[TEST:16:P:2351:4800:X100]", "[TEST:17:P:2351:4800:F0100]", "[TEST:18:P:2351:4800:]",
                           "[TEST:19:P:2351:4800:F100,]", "[TEST:20:P:2351:4800:F100:1]", "[TEST:21:P:2351:4800]",
                           "[TEST:22:C:]", "[TEST:23:U:7:1]"}) {
@@ -72,18 +72,21 @@ int main() {
   for (int i = 0; i < 20; ++i) many += ",F1";
   processESPMessage((many + "]").c_str());
   check(sent("[TEST FAILED:30:INVALID_RUN]"), "a list of more than 20 steps is refused");
+  fixture(); processESPMessage("[TEST:29:P:10000:8500:F650000]");
+  check(developerQueued && runSteps[0].steps == 650000,
+        "maximum step count, speed and acceleration are accepted together");
   fixture(); processESPMessage("[TEST:31:C:5]");
   check(sent("[TEST FAILED:31:NO_RUN]"), "Continue without a saved list is refused");
-  fixture(); processESPMessage("[TEST:32:P:8000:20000:F16000]");
+  fixture(); processESPMessage("[TEST:32:P:10000:8500:F16000]");
   uint32_t fastestAllowed = 0;
   runLoop("32", [] { return true; }, [&]() { fastestAllowed = max(fastestAllowed, max(wheel1.speed, wheel2.speed)); });
-  check(at(16000, 16000) && sent("[TEST DONE:32]") && fastestAllowed == 8000,
-        "a list may run at up to 8000 steps/s (owner, 2026-11-16), above the routes' 5600");
+  check(at(16000, 16000) && sent("[TEST DONE:32]") && fastestAllowed == 10000,
+        "a list can reach the new 10000 steps/s cap");
 
   // A whole list: forward, spin left, backward, spin right, bumps. Motor 1 is the left
   // wheel by the current guess, so a left spin is motor 1 back and motor 2 forward.
   fixture();
-  processESPMessage("[TEST:40:P:4000:9000:F40000,L300,B200,R300,C250]");
+  processESPMessage("[TEST:40:P:4000:8500:F40000,L300,B200,R300,C250]");
   check(sent("[TEST ACK:40]"), "a RunStart list is accepted from idle with no sensor gates");
   uint32_t fastest = 0, accel = 0;
   const uint32_t listAt = fakeNow;
@@ -94,17 +97,17 @@ int main() {
   std::printf("INFO list took %u ms, fastest %u steps/s\n", (unsigned)(fakeNow - listAt), (unsigned)fastest);
   check(at(40000 - 300 - 200 + 300 + 250, 40000 + 300 - 200 - 300 + 250) && sent("[TEST DONE:40]"),
         "every step ends exactly at its wheel targets while STOP is sent throughout");
-  check(fakeNow - listAt > TEST_LIMIT_MS && fastest == 4000 && accel == 9000,
+  check(fakeNow - listAt > TEST_LIMIT_MS && fastest == 4000 && accel == 8500,
         "a list has no 8 s limit and uses its own max speed and acceleration");
   check(garbyState == GarbyState::IDLE && shouldStop && !pathCommandFresh() && operatorManualStartRequired,
         "after a list every normal gate is back and no route can start by itself");
-  check(sent("[RUN SAVED:40:4:250:4000:9000:F40000,L300,B200,R300,C250]"),
+  check(sent("[RUN SAVED:40:4:250:4000:8500:F40000,L300,B200,R300,C250]"),
         "the finished list stays saved at its end for Reverse to start");
 
   // Reverse to start after it finished: every step undone, back to the exact start.
   processESPMessage("[TEST:41:U:40]");
   runLoop("41", [] { return true; });
-  check(at(0, 0) && sent("[TEST DONE:41]") && sent("[RUN SAVED:41:0:0:4000:9000:"),
+  check(at(0, 0) && sent("[TEST DONE:41]") && sent("[RUN SAVED:41:0:0:4000:8500:"),
         "Reverse to start drives the list back to exactly where it began");
 
   // Emergency stop part-way, release, Continue run.

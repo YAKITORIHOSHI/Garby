@@ -32,6 +32,8 @@ class ManualDisposalRegressionTests(unittest.TestCase):
 
     def test_executor_capability_is_required_and_does_not_grant_go(self):
         runtime = load_runtime()
+        # Go starts only from the remembered Base (route_policy.py, 2026-11-19 evening).
+        runtime.place_record.set_by_operator("POINT_A")
         runtime.ble_connected.set()
         runtime.ble_notify_handler("[SYSTEM READY]")
         runtime.ble_notify_handler("[IDLE]")
@@ -50,6 +52,7 @@ class DisposalRelayTests(unittest.TestCase):
     def setUp(self):
         from disposal_support import DisposalRelay
         self.runtime = load_runtime()
+        self.runtime.place_record.set_by_operator("POINT_A")  # Go starts only from the Base
         self.runtime.ble_connected.set()
         self.runtime.ble_notify_handler("[SYSTEM READY]")
         self.runtime.ble_notify_handler("[IDLE]")
@@ -236,3 +239,22 @@ class DisposalRelayTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DisposalPlaceTests(unittest.TestCase):
+    """2026-11-19 evening: the phone's Go is refused with a reason away from the Base."""
+
+    def test_the_relay_names_the_place_that_refused_it(self):
+        from disposal_support import DisposalRelay
+        outcomes = []
+        manager = types.SimpleNamespace(
+            get_disposal_command=lambda device: {"version": 1, "requestId": "b" * 32,
+                                                 "requestedAt": int(time.time() * 1000),
+                                                 "requestedBy": "operator", "status": "pending"},
+            finish_disposal=lambda device, command, status, reason="": outcomes.append((status, reason)))
+        control = types.SimpleNamespace(request=lambda connected: self.fail("no start may be sent"))
+        for reason, expected in (("at_collection_area", "at_collection_area"), ("", "not_ready")):
+            outcomes.clear()
+            relay = DisposalRelay(control, lambda packet: None, lambda: False, lambda: reason)
+            relay.poll(manager, "garby-robot", True, False)
+            self.assertEqual(outcomes, [("failed", expected)])

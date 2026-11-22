@@ -4,7 +4,9 @@
 // gyro/LiDAR fusion for hallway centring, wall gaps, steering vetoes, the LiDAR
 // caution zone, and the rule that the robot never moves without heading feedback.
 // hallway_sim.h states what this model cannot show.
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("O1")
+#endif
 #include "stubs/Arduino.h"
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.cpp"
 #include "../../MAIN_EXECUTOR_CODE/pointsRun.ino"
@@ -31,6 +33,7 @@ static void freshRobot() {
   stepper1 = &wheelA; stepper2 = &wheelB;
   fullReset();
   garbyState = GarbyState::RUNNING;
+  sonarHallwayRun = false;
   heading = HeadingControl();
   lidarSlowActive = false; lidarNormalGoCount = 0;
   uartRxBuffer = ""; ESP_Serial.rx.clear(); ESP_Serial.tx.clear();
@@ -111,10 +114,13 @@ static void checkTurns() {
   check(sent("[HEADING TURN cmd=+90.0 gyro=+") && sent("wall_before=") && sent("wall_after="),
         "each turn reports commanded angle, gyro-measured angle and the wall check");
 
+  // Since 2026-11-19 evening the walls lead the end of the spin (TURN_LIDAR_WINDOW_DEG): the
+  // spin itself stops square to them, and the still check after it has nothing left to fix.
   freshRobot(); plant.gyroScale = 0.97;
   settle(400); beginRouteHeading();
-  check(turnLeft(90) && std::fabs(plant.thetaDeg - 90.0) < 1.2 && sent("align=CORRECTED"),
-        "the wall alignment removes a 3% gyro scale error from a 90 degree turn");
+  check(turnLeft(90) && std::fabs(plant.thetaDeg - 90.0) < 1.2 && !sent("lidar=0 ") &&
+        sent("lidar=") && (sent("align=OK") || sent("align=CORRECTED")),
+        "the walls end a 90 degree turn square to the hallway despite a 3% gyro scale error");
   check(std::fabs(heading.routeTarget() - axisInGyroFrame()) < 1.0,
         "after alignment the route frame is the measured hallway direction");
   ESP_Serial.tx.clear();
@@ -133,9 +139,26 @@ static void checkTurns() {
         heading.turnSideConfirmed(),
         "a wrong motor-side guess is detected by the MPU, swapped, and the turn still lands");
 
+  // The owner's floor turn (2026-11-18): about 100 degrees for a commanded 90, so
+  // the gyro reads 10% low. The walls are then ~10 degrees off the gyro's target,
+  // beyond the old 8-degree limit, and the turn used to stay 10 degrees off.
+  freshRobot(); plant.gyroScale = 0.90;
+  settle(400); beginRouteHeading();
+  check(turnLeft(90) && std::fabs(plant.thetaDeg - 90.0) < 1.2 && !sent("lidar=0 ") &&
+        sent("spins=1 "),
+        "a gyro 10% off (100 for a commanded 90) still ends square to the hallway walls, in one spin");
+  {
+    const size_t at = ESP_Serial.tx.find("[HEADING TURN");
+    std::printf("INFO %s\n", at == std::string::npos ? "no turn report"
+                : ESP_Serial.tx.substr(at, ESP_Serial.tx.find(']', at) - at + 1).c_str());
+  }
+  ESP_Serial.tx.clear();
+  check(turnLeft(90) && std::fabs(plant.thetaDeg - 180.0) < 1.2,
+        "the next long turn is squared from the corrected frame as well");
+
   // Walls far off the commanded direction are not this hallway: no correction.
   freshRobot(); settle(400); beginRouteHeading();
-  plant.wallHeadingErrorDeg = 12.0;  // the only line in view is 12 degrees off the hallway
+  plant.wallHeadingErrorDeg = 18.0;  // the only line in view is 18 degrees off the hallway
   check(turnLeft(90) && std::fabs(plant.thetaDeg - 90.0) < 1.0 && sent("align=INCONSISTENT"),
         "walls more than the correction limit from the commanded heading are not followed");
 }
@@ -234,8 +257,18 @@ static void checkCentering() {
   tickHook = nullptr;
   check(offset.ok && std::fabs(offset.endY) < 5.0 && offset.maxY <= 31.0,
         "a 30 cm lateral offset is steered back to centre without overshooting the far side");
-  check(minHeading > -(HeadingControl::MAX_CENTER_DEG + 1.5),
+  check(minHeading > -(HeadingControl::MAX_CENTER_NEAR_WALL_DEG + 1.5),
         "the centring heading never exceeds its bound");
+
+  for (const double initial : {-35.0, 35.0}) {
+    freshRobot(); plant.yCm = initial; plant.maxAbsY = std::fabs(initial);
+    double largest = 0;
+    tickHook = [&]() { largest = std::max(largest, (double)std::fabs(heading.centerTargetDeg())); };
+    StraightResult near = drive(120000, true);
+    tickHook = nullptr;
+    check(near.ok && std::fabs(near.endY) < 5 && near.maxY < 36 && largest > 5 && largest <= 15.01,
+          "a near-wall offset on either side receives stronger centring and converges without crossing the opposite wall");
+  }
 
   // Inside the deadband nothing is asked of the wheels.
   freshRobot(); plant.yCm = 1.5; plant.distanceNoiseCm = 0.3; plant.headingNoiseDeg = 0.1;
@@ -245,6 +278,55 @@ static void checkCentering() {
   tickHook = nullptr;
   check(centred.ok && maxCenter == 0.0 && std::fabs(centred.endY) < 4.0,
         "a robot already centred gets no centring command at all");
+
+  // A wheel-ramp endpoint that stops early must continue to the same absolute
+  // mean travel. The original exit returned false and faulted this route.
+  freshRobot(); heading.confirmTurnSides(); settle(400); beginRouteHeading();
+  bool early = false;
+  tickHook = [&]() {
+    if (!early && wheelA.target < 1000000000 && wheelA.target > wheelA.getCurrentPosition() &&
+        wheelA.getCurrentPosition() > 17000) {
+      early = true;
+      wheelA.running = wheelB.running = false;
+    }
+  };
+  check(safeMoveDistance(20000, false, true) && early &&
+        std::labs(wheelA.getCurrentPosition() + wheelB.getCurrentPosition() - 40000) <= 1 &&
+        sent("restarts=1]"),
+        "an early final-ramp stop resumes only the missing mean travel instead of faulting the straight");
+  tickHook = nullptr;
+
+  freshRobot(); settle(400); beginRouteHeading();
+  early = false;
+  tickHook = [&]() {
+    if (!early && wheelA.getCurrentPosition() > 30) {
+      early = true;
+      wheelA.running = wheelB.running = false;
+    }
+  };
+  check(safeMoveDistance(100, true, false) && early &&
+        wheelA.getCurrentPosition() == 100 && wheelB.getCurrentPosition() == 100,
+        "an early short-move stop continues to its original two wheel targets");
+  tickHook = nullptr;
+
+  // Forward route travel must not be undone by the stop-short recovery. A
+  // stopped wheel already past its target faults in place instead of reversing.
+  freshRobot(); settle(400); beginRouteHeading();
+  bool overshot = false, reversedAfterOvershoot = false;
+  tickHook = [&]() {
+    if (!overshot && wheelA.getCurrentPosition() > 30) {
+      overshot = true;
+      wheelA.position = wheelB.position = 110;
+      wheelA.running = wheelB.running = false;
+    } else if (overshot &&
+               (wheelA.getCurrentPosition() < 110 || wheelB.getCurrentPosition() < 110)) {
+      reversedAfterOvershoot = true;
+    }
+  };
+  check(!safeMoveDistance(100, true, false) && overshot && !reversedAfterOvershoot &&
+        wheelA.getCurrentPosition() == 110 && wheelB.getCurrentPosition() == 110,
+        "a forward plain move stopped past its targets faults without reversing to recover them");
+  tickHook = nullptr;
 
   // Wall gaps: open doors on both sides for 4 m. The gyro carries the hallway axis.
   freshRobot(); plant.gyroBiasDps = 0.05; plant.leftWheelScale = 1.004;
@@ -377,59 +459,79 @@ static void checkVetoAndSlow() {
         "GO:SLOW drops the straight to caution speed and plain GO restores full speed");
 }
 
-// Pre-run centring (2026-11-12): before the long run the robot stands still and the
-// walls put it on the centre line and axis, so the straight starts with nothing to correct.
+// The start of a long hallway run (owner, 2026-11-19 evening: "let's use the nudge to make it
+// center of the hallway"). No stand-still sidesteps any more: the run checks it is lined up
+// with its hallway, standing still, and the straight's own wall centring does the rest while
+// it drives. Until then centerBeforeLongRun() sidestepped onto the centre line first.
 static long wheelSum() { return wheelA.getCurrentPosition() + wheelB.getCurrentPosition(); }
-static void checkPreRunCentring() {
+static void checkHallwayStart() {
   const auto afterTurn = [](double lateralCm, double headingDeg) {
     freshRobot(); heading.confirmTurnSides(); settle(400); beginRouteHeading();
     plant.yCm = lateralCm; plant.maxAbsY = std::fabs(lateralCm); plant.thetaDeg = headingDeg;
   };
+  // Owner, 2026-11-21: "Adjust itself to make sure garby was straight on its pathway regardless
+  // if it was centered as long as it was straight. Nudge itself on the run to make it centered,
+  // make use of lidars map reading". 22 cm off centre and 3 degrees off the hallway axis: it
+  // turns in place onto the axis the walls give, and does not move sideways.
   afterTurn(22.0, 3.0);
-  int32_t progress = 0;
-  bool ok = centerBeforeLongRun(&progress);
-  std::printf("INFO pre-run centring from y +22 cm, 3 deg: y %+.1f cm, heading %+.2f deg, %ld steps forward\n",
-              plant.yCm, plant.headingVsHallway(), (long)progress);
-  check(ok && std::fabs(plant.yCm) <= HeadingControl::PRECENTER_TOLERANCE_CM + 0.5 &&
-        std::fabs(plant.headingVsHallway()) < 1.0 && progress > 0 && sent("[HEADING CENTER done"),
-        "pre-run centring puts a robot 22 cm off centre and 3 degrees off the axis on the centre line, facing the hallway");
+  long a0 = wheelA.getCurrentPosition(), b0 = wheelB.getCurrentPosition();
+  bool ok = checkHallwayBeforeLongRun();
+  const long da = wheelA.getCurrentPosition() - a0, db = wheelB.getCurrentPosition() - b0;
+  std::printf("INFO straightened from 3 deg: heading vs hallway %+.2f deg, y %+.1f cm\n",
+              plant.thetaDeg, plant.yCm);
+  check(ok && std::fabs(plant.thetaDeg) <= 1.0 && std::fabs(plant.yCm - 22.0) < 1.5 &&
+            da * db < 0 && sent("[HEADING HALLWAY straightening") && sent("[HEADING HALLWAY ok") &&
+            !sent("[HEADING CENTER"),
+        "22 cm off centre and 3 degrees off the axis: it spins in place onto the axis, no sidestep");
   check(std::fabs(heading.routeTarget() - axisInGyroFrame()) < 1.0,
         "the route frame is the measured hallway axis when the long straight starts");
-  check(std::fabs(progress / plant.stepsPerCm - 22.0 / std::tan(HeadingControl::PRECENTER_ANGLE_DEG * 0.0174533)) < 3.0,
-        "the reported forward progress is the sidestep's travel along the hallway");
-
-  // Wheel travel half of what the firmware assumes (the unresolved 1600 vs 3200
-  // steps/rev question): the first sidestep falls short and teaches the scale.
-  afterTurn(-25.0, -2.0);
-  plant.stepsPerCm = 2.0 * HeadingControl::STEPS_PER_CM;
-  ok = centerBeforeLongRun(&progress);
-  check(ok && std::fabs(plant.yCm) <= HeadingControl::PRECENTER_TOLERANCE_CM + 0.5 &&
-        sent("[HEADING CENTER learn k=0.5"),
-        "with the wheel distance off by 2x the sidestep learns the scale and still centres (k reported for calibration)");
-
-  // Already centred and aligned: nothing moves.
-  afterTurn(1.5, 0.2);
-  plant.distanceNoiseCm = 0.3; plant.headingNoiseDeg = 0.1;
+  // Already straight ("let garby know that it was already straight"): it does not move at all.
+  afterTurn(22.0, 0.4);
+  a0 = wheelA.getCurrentPosition(); b0 = wheelB.getCurrentPosition();
+  ok = checkHallwayBeforeLongRun();
+  check(ok && wheelA.getCurrentPosition() == a0 && wheelB.getCurrentPosition() == b0 &&
+            sent("[HEADING HALLWAY ok") && !sent("straightening"),
+        "22 cm off centre but straight on its hallway: the run starts with no spin and no sidestep");
   long before = wheelSum();
-  ok = centerBeforeLongRun(&progress);
-  check(ok && progress == 0 && wheelSum() == before && sent("[HEADING CENTER done"),
-        "a robot already on the centre line is not moved");
 
-  // No walls: skipped, nothing moves; the straight's own centring remains.
+  // Facing far off its route (the robot was carried or turned by hand while stopped).
+  afterTurn(0.0, 0.0);
+  heading.setRouteTarget(heading.routeTarget() + 30.0f);
+  before = wheelSum();
+  check(!checkHallwayBeforeLongRun() && wheelSum() == before && sent("fault=FACING_OFF_ROUTE"),
+        "a robot facing 30 degrees off its route refuses the long run instead of steering round");
+
+  // The walls say it is not lined up with its hallway: 2026-11-19 16:47 it started away from
+  // its spot and drove on the MPU into a wall.
+  afterTurn(0.0, 18.0);
+  plant.gyroDeg = 0.0;
+  heading = HeadingControl(); settle(400); beginRouteHeading(); heading.confirmTurnSides();
+  before = wheelSum();
+  check(!checkHallwayBeforeLongRun() && wheelSum() == before && sent("fault=WALLS_OFF_ROUTE"),
+        "walls 18 degrees off the route stop the route before the long run, nothing moves");
+
+  // No walls: drive on the MPU; the nudge engages when walls appear. Nothing moves here.
   afterTurn(15.0, 0.0);
   plant.walls = false;
   before = wheelSum();
-  ok = centerBeforeLongRun(&progress);
-  check(ok && progress == 0 && wheelSum() == before && sent("skip=NO_WALLS"),
-        "without walls the pre-run centring is skipped, not a fault");
+  check(checkHallwayBeforeLongRun() && wheelSum() == before && sent("[HEADING HALLWAY walls=NONE]"),
+        "without walls the start check passes and nothing moves");
 
-  // The walls say the robot went the wrong way (a left/right sign error between
-  // LiDAR and MPU): it stops correcting after one sidestep instead of running away.
-  afterTurn(12.0, 0.0);
-  plant.swapWalls = true;
-  ok = centerBeforeLongRun(&progress);
-  check(ok && sent("stop=WRONG_WAY") && std::fabs(plant.yCm) < 30.0,
-        "with LiDAR left/right reversed against the MPU, one sidestep shows it and the centring stops");
+  // The nudge centres the robot while it drives, from where the leaving step left it.
+  for (double start : {-22.0, 12.0, 30.0}) {
+    afterTurn(start, 0.0);
+    double nearestWallCm = 1e9;
+    tickHook = [&]() {
+      nearestWallCm = std::min(nearestWallCm, plant.widthCm / 2 - 30.0 - std::fabs(plant.yCm));
+    };
+    ok = checkHallwayBeforeLongRun() && safeMoveDistance(160000, false, true);
+    tickHook = nullptr;
+    std::printf("INFO nudge from y %+.0f cm: y %+.1f cm after 160000 steps, nearest the body came to a "
+                "wall %.1f cm\n", start, plant.yCm, nearestWallCm);
+    check(ok && std::fabs(plant.yCm) < 4.0 && nearestWallCm > 0.0,
+          "starting " + std::to_string((int)start) + " cm off centre, the nudge brings it to the centre "
+          "line while driving and never brings the body to a wall");
+  }
 }
 
 // A bridge restart longer than 10 s in the middle of a turn (2026-11-12): the heading
@@ -574,39 +676,69 @@ static void checkHeadingRecoveryOnEveryResume() {
         "operator emergency stop aborts recovery while required walls are still absent");
 }
 
-// Floor-level spin clearance (2026-11-12): the LiDAR's turn sweep is above the bin,
-// so the sonar surveys its span before a spin; something low inside the circle the
-// base sweeps holds the turn until it is removed.
+// Owner, 2026-11-19: sonar gates only the long hallway straight, with LiDAR
+// retaining the route's centring and spin gates. Developer tests retain their
+// explicit sensor selection.
 static void checkSpinFloorCheck() {
   freshRobot(); operatorSonarEnabled = true; heading.confirmTurnSides(); settle(400); beginRouteHeading();
-  bool objectThere = true, spunWhileThere = false;
-  uint32_t heldAt = 0;
-  const double startTheta = plant.thetaDeg;
+  bool held = false;
   tickHook = [&]() {
     if (ultrasonicPingInFlight) {
       ultrasonicEchoReady = true;
       // A box beside the right front corner: 25 cm from the sonar at -70 degrees.
-      const bool corner = ultrasonicPingCommand == DEFAULT_VIEW - 70;
-      ultrasonicEchoWidthUs = objectThere && corner ? 1458 : 7000;
+      ultrasonicEchoWidthUs = 580;  // an echo inside the old spin circle, every bearing
     }
-    if (objectThere && std::fabs(plant.thetaDeg - startTheta) > 0.5) spunWhileThere = true;
-    if (heldAt == 0 && haltWaitingForClearance) heldAt = fakeNow;
-    if (heldAt != 0 && fakeNow - heldAt > 3000) objectThere = false;
+    held = held || haltWaitingForClearance;
   };
   const bool ok = turnLeft(90);
   tickHook = nullptr;
-  check(ok && heldAt != 0 && !spunWhileThere && !objectThere && std::fabs(plant.thetaDeg - 90.0) < 1.5,
-        "a low object inside the spin circle holds the turn; it turns once the object is removed");
+  check(ok && !held && std::fabs(plant.thetaDeg - 90.0) < 1.5,
+        "route turns leave sonar echoes out and complete behind LiDAR and MPU gates");
 
   // A wall 40 cm ahead of the sonar is outside the circle: it never holds a spin.
   freshRobot(); operatorSonarEnabled = true; heading.confirmTurnSides(); settle(400); beginRouteHeading();
-  bool held = false;
+  held = false;
   tickHook = [&]() {
     if (ultrasonicPingInFlight) { ultrasonicEchoReady = true; ultrasonicEchoWidthUs = 2332; }  // 40 cm everywhere
     held = held || haltWaitingForClearance;
   };
   check(turnLeft(90) && !held, "objects outside the spin circle (40 cm from the sonar) do not hold a turn");
   tickHook = nullptr;
+
+  freshRobot(); operatorSonarEnabled = true; plant.yCm = 22;
+  heading.confirmTurnSides(); settle(400); beginRouteHeading();
+  tickHook = [&]() {
+    if (ultrasonicPingInFlight) { ultrasonicEchoReady = true; ultrasonicEchoWidthUs = 580; }
+  };
+  check(checkHallwayBeforeLongRun() && wheelA.getCurrentPosition() == 0 && !haltWaitingForClearance,
+        "the hallway start check stands still and leaves the sonar out");
+  tickHook = nullptr;
+
+  freshRobot(); operatorSonarEnabled = true;
+  heading.confirmTurnSides(); settle(400); beginRouteHeading();
+  recordFrontSample(10);
+  bool objectThere = true, movedWhileThere = false;
+  uint32_t heldAt = 0;
+  tickHook = [&]() {
+    if (ultrasonicPingInFlight) {
+      ultrasonicEchoReady = true;
+      ultrasonicEchoWidthUs = objectThere ? 580 : 7000;
+    }
+    if (objectThere && (wheelA.getCurrentPosition() != 0 || wheelB.getCurrentPosition() != 0))
+      movedWhileThere = true;
+    if (haltWaitingForClearance && heldAt == 0) heldAt = fakeNow;
+    if (heldAt && fakeNow - heldAt > 1000) objectThere = false;
+  };
+  check(safeMoveDistance(20000, false, true) && heldAt && !movedWhileThere && !sonarHallwayRun,
+        "the long hallway still waits for sonar clearance and unwinds its sonar scope afterwards");
+  tickHook = nullptr;
+
+  freshRobot(); operatorSonarEnabled = true; recordFrontSample(10);
+  garbyState = GarbyState::TESTING; developerExecuting = true; developerSensors = TEST_SONAR;
+  check(frontObstacleDetected(), "a developer test that selects sonar keeps its local obstacle gate");
+  developerSensors = 0;
+  check(!frontObstacleDetected(), "a developer test that omits sonar keeps its own scoped bypass");
+  developerExecuting = false;
 }
 
 static void checkWholeRoute() {
@@ -637,8 +769,9 @@ static void checkWholeRoute() {
               "largest centring command on the long run %.2f deg\n",
               (int)ok, endError, plant.yCm, maxCentring);
   check(ok, "the whole outbound route completes with a 2% gyro scale error, drift and unequal wheels");
-  check(maxCentring < 0.5,
-        "after the pre-run centring the long run starts centred: its centring never engages (no weaving)");
+  check(maxCentring <= HeadingControl::MAX_CENTER_DEG,
+        "with no pre-run sidesteps the long run centres itself from 6 cm off within the ordinary "
+        "5-degree bound (no weaving, no strong nudge)");
   check(std::fabs(endError) < 2.0,
         "the route ends within 2 degrees of the true final direction (gyro-only would be off by its scale error and drift)");
 }
@@ -650,7 +783,7 @@ int main() {
   checkCentering();
   checkStraightLifecycle();
   checkVetoAndSlow();
-  checkPreRunCentring();
+  checkHallwayStart();
   checkSpinFloorCheck();
   checkLongOutageMidTurn();
   checkHeadingRecoveryOnEveryResume();

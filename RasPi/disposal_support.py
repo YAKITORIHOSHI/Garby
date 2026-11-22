@@ -27,10 +27,13 @@ class DisposalRelay:
     Cloud I/O runs only in the dedicated polling worker.
     """
 
-    def __init__(self, control, enqueue, available):
+    def __init__(self, control, enqueue, available, unavailable_reason=None):
         self.control = control
         self.enqueue = enqueue
         self.available = available
+        # 2026-11-19 evening: why a start is refused when the remembered place is not the
+        # Base ("at_collection_area", ...); "not_ready" when it returns "" or is not given.
+        self.unavailable_reason = unavailable_reason
 
     def poll(self, manager, device_id, connected, blocked, now_ms=None):
         now_ms = int(time.time() * 1000) if now_ms is None else now_ms
@@ -43,8 +46,9 @@ class DisposalRelay:
                 manager.finish_disposal(device_id, command, "failed", "invalid_or_expired_request")
                 return
             if blocked or not self.available():
-                manager.finish_disposal(device_id, command, "failed",
-                                        "emergency_stop" if blocked else "not_ready")
+                reason = "emergency_stop" if blocked else (
+                    (self.unavailable_reason() if self.unavailable_reason else "") or "not_ready")
+                manager.finish_disposal(device_id, command, "failed", reason)
                 return
             packet = self.control.request(connected)
             if packet is None:

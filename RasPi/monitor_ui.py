@@ -153,6 +153,11 @@ class LidarAvailability:
             retry = self._RETRY_TEXT.get(phase, "Retrying automatically")
             return "unavailable", "LiDAR not available", f"{self._failure}\n{retry}"
         if waited >= self.timeout_s:
+            if phase == "searching":
+                # 2026-11-18: the bridge keeps looking; plugging it in is enough.
+                return ("unavailable", "LiDAR not available",
+                        f"No LiDAR found for {waited:.0f} s\nPlug in its USB cable and power: "
+                        "it starts by itself, no restart needed")
             what = "No LiDAR scan for" if self._ever_live else "No LiDAR scan received in"
             return ("unavailable", "LiDAR not available",
                     f"{what} {waited:.0f} s\nCheck its USB cable and power")
@@ -588,9 +593,11 @@ class LidarGUI:
         self.map_info_lbl = self._label(details, "No position history or localization",
                                         tone="muted", font=self.small_font, wraplength=188, justify="left")
         self.map_info_lbl.pack(anchor="w")
-        self._label(sensor_panel, f"LiDAR stop distances (red arcs)\nFront {front_threshold_cm:g} / "
-                    f"front diagonals {front_diagonal_threshold_cm:g} / rear "
-                    f"{back_threshold_cm:g} / sides {side_threshold_cm:g} cm\n"
+        # Since 2026-11-21 only the front and side limits stop a forward move; the front
+        # diagonals and the rear are drawn as close-range warnings.
+        self._label(sensor_panel, f"LiDAR distances (red arcs)\nStop: front {front_threshold_cm:g} / "
+                    f"sides {side_threshold_cm:g} cm\nShown only: front diagonals "
+                    f"{front_diagonal_threshold_cm:g} / rear {back_threshold_cm:g} cm\n"
                     "plus chassis zones below",
                     font=self.small_font, tone="muted", wraplength=188, justify="left").grid(
                         row=6, column=0, sticky="w", padx=10, pady=(8, 4))

@@ -6,7 +6,9 @@
 // wheel is still not measured. Since 2026-11-11 named turns no longer depend on it:
 // they are measured by the gyro, so a wrong guess is detected and swapped. What this
 // cannot settle is the gyro's own sign (MPU mounted +Z up) or anything physical.
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("O1")
+#endif
 #include "stubs/Arduino.h"
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.cpp"
 #include "../../MAIN_EXECUTOR_CODE/pointsRun.ino"

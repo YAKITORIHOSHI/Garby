@@ -109,8 +109,8 @@ class OperatorControlTests(unittest.TestCase):
         # Over ssh (owner, 2026-11-16) systemd refuses; the message says how to allow it.
         self.control.reboot_result("Call to Reboot failed: Interactive authentication required.")
         message = self.control.status(True, 101)["message"]
-        self.assertIn("ssh", message)
-        self.assertIn("49-garby-reboot.rules", message)
+        self.assertIn("install_startup.py", message)
+        self.assertIn("sudo python3", message)
         self.assertIn("STOP remains latched", message)
 
     def test_new_stop_cancels_pending_release_and_reboot(self):

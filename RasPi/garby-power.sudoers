@@ -1,0 +1,9 @@
+# GARBY (owner, 2026-11-18): the phone's Danger tab shuts down or reboots the Pi with
+# `sudo -n /usr/bin/systemctl poweroff` / `reboot`, and the coordinated "Restart Pi and
+# controllers" reboots it the same way. This lets the robot account run exactly those
+# two commands without a password, and nothing else.
+# Installed (with the user name filled in) by:  sudo python3 RasPi/install_startup.py
+# By hand:  sudo visudo -cf RasPi/garby-power.sudoers &&
+#           sudo install -m 440 RasPi/garby-power.sudoers /etc/sudoers.d/garby-power
+# Remove:   sudo rm /etc/sudoers.d/garby-power
+garby ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot

@@ -46,6 +46,7 @@ static void resetFixture() {
   stepper1 = &leftWheel; stepper2 = &rightWheel;
   fullReset();
   garbyState = GarbyState::RUNNING;
+  sonarHallwayRun = true;  // local sonar holds apply on the long hallway run
   uartRxBuffer = ""; ESP_Serial.rx.clear(); ESP_Serial.tx.clear();
   uartDiscardUntilNewline = uartCarriageReturnSeen = false;
   frontObstacleLatched = frontEmergencyActive = false;
@@ -122,7 +123,7 @@ int main() {
       answerPing(7000);  // clear echoes at 120 cm, once the gate has started
       if (fakeNow - started > 30000 && !gaveUp) { gaveUp = true; resetQueued = true; }
     };
-    const bool ok = safeMoveDistance(2000, false, false);
+    const bool ok = safeMoveDistance(2000, false, true);
     tickHook = nullptr;
     check(ok && stopped && !gaveUp && !routeFaultLatched && leftWheel.position == 2000 &&
           rightWheel.position == 2000,

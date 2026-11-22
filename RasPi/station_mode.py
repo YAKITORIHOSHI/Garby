@@ -54,6 +54,14 @@ FRESH_S = 3.5                    # the executor repeats the notice every 2 s
 STEP_STATION = 0x01              # RouteResume.h
 STEP_WALL_AHEAD_FWD = 0x02
 STEP_WALL_AHEAD_REV = 0x04
+# The turn at the hallway centre right after a route's leaving steps (owner, 2026-11-19:
+# "the lidar detects the wall as a problem when going center ... please go on since it
+# will turn and will not crash to the wall"). The executor adds it to that turn's notice.
+STEP_CENTRE_TURN = 0x08
+# The leaving straight that ends at the hallway centre (owner, 2026-11-20): while its notice
+# is fresh the Pi fits the wall ahead too and sends CX, the travel still to the midpoint
+# between the wall ahead and the wall behind (rear_wall.crossing_centre_cm).
+STEP_TO_CENTRE = 0x10
 WALL_MIN_LENGTH_CM = 60.0        # a straight piece this long is wall
 WALL_MAX_RMS_CM = 2.5            # as the hallway wall fit accepts
 WALL_SPLIT_CM = 5.0              # a point this far off a piece's chord is a corner
@@ -87,10 +95,58 @@ class RouteLeg:
         return bool(self.route and self.flags & STEP_STATION)
 
     @property
+    def centre_turn(self):
+        """The turn at the hallway centre after the leaving steps (STEP_CENTRE_TURN).
+        A spin in place: only the circle it sweeps can be hit, so the front distance
+        limits do not hold it (final_w_serial._front_status); the spin sweep T=, a
+        moving object and missing scans still do."""
+        return bool(self.route and not self.reverse and self.op in ("L", "R")
+                    and self.flags & STEP_CENTRE_TURN)
+
+    @property
     def backing(self):
-        """Reverse parking in progress. Display and hold reasons only: the rear
-        clearance itself goes out in every path packet (R=), notice or not."""
+        """Reverse parking in progress. Display, hold reasons and the moving-object rule of
+        a parking step (motion_tracker.parking, 2026-11-21): the rear clearance itself goes out
+        in every path packet (R=), notice or not, and a backing move without the notice keeps
+        that rule through its negative [DRIVE:F]."""
         return bool(self.route and self.op == "K" and not self.reverse)
+
+    @property
+    def leaving(self):
+        """A forward step out of a parking spot to the hallway centre: the straight of a forward
+        run flagged STEP_STATION (the 5-step routes' first step since 2026-11-21), or flagged
+        calibration bumps (the 7-step routes' first step until then; still understood)."""
+        return bool(self.route and not self.reverse and self.op in ("B", "S")
+                    and self.flags & STEP_STATION)
+
+    @property
+    def to_centre(self):
+        """The leaving straight of a forward run that ends where the LiDAR puts the hallway
+        centre (STEP_TO_CENTRE). Measurement only: it changes no hold."""
+        return bool(self.route and not self.reverse and self.op == "S"
+                    and self.flags & STEP_TO_CENTRE)
+
+    @property
+    def route_turn(self):
+        """Any turn of a forward run: the centre turn after the leaving steps and the turn
+        at the end of the hallway before parking."""
+        return bool(self.route and not self.reverse and self.op in ("L", "R"))
+
+    @property
+    def movers_only(self):
+        """Owner, 2026-11-19 evening: "lidar must only detects moving objects or humans when
+        moving at the center and only consider the blockage when running the hallway", and
+        for parking "the lidars reading on rear was for moving object". Every step of a
+        forward run but the long hallway (and any calibration bumps on it): leaving, both turns and
+        the backing. "leave" / "turn" / "back", or "" on any other step. What still holds
+        then is in final_w_serial (_movers_only_step)."""
+        if self.leaving:
+            return "leave"
+        if self.route_turn:
+            return "turn"
+        if self.backing:
+            return "back"
+        return ""
 
     def describe(self):
         if not self.route:
@@ -101,6 +157,15 @@ class RouteLeg:
             text += " (way back)"
         if self.station:
             text += " · station step, station walls ignored"
+        kind = self.movers_only
+        if kind == "leave":
+            text += " · leaving: only moving objects (and anything right at the front) hold it"
+            if self.to_centre:
+                text += "; stops at the LiDAR's hallway centre"
+        elif kind == "turn":
+            text += " · turn: only the spin circle and moving objects hold it"
+        elif kind == "back":
+            text += " · parking: only moving objects near GARBY hold it"
         return text
 
 

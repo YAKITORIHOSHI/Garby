@@ -1,5 +1,81 @@
 # GARBY deployment and acceptance
 
+## Home trip tracker — 2026-11-22
+
+Install the updated Android app and deploy the entire `RasPi/` folder with `trip_progress.py`.
+The new wheel-travel reports require build `TRIP-20261122` of the whole `MAIN_EXECUTOR_CODE`
+sketch. **MCU upload requirement is Executor only.** The existing bridge relays the reports.
+The existing Firebase operator read permissions cover the trip field.
+
+For supervised acceptance, observe Home during outbound and return travel. The marker moves
+along the path, stays put when GARBY holds and reaches the destination after parking. Check
+that a lost connection labels the last position and that the live marker resumes when the
+next report arrives. The trip estimate depends on wheel travel and the calibrated route.
+
+## Location, LiDAR-led turns, one-move parking, movers-only holds — 2026-11-19 evening
+
+Build `JANITOR-20261120` (the evening's `JANITOR-20261119` plus two parking fixes, 2026-11-20)
+requires **Executor only**: the whole `MAIN_EXECUTOR_CODE` sketch, plus the whole `RasPi/`
+directory (new `route_policy.py`) and a service restart. The BLE bridge source is byte-identical
+(no S3 flash). Build the APK on the Windows PC and publish the Firebase rules (four new Developer
+actions). Preserve `~/.local/state/garby/route-place.json`. Pi: done on the owner's request,
+2026-11-20 01:40 (the service runs `JANITOR-20261120`); the executor upload and the APK remain.
+Squaring check: walk past the robot while it squares up before parking; it must pause, then
+still square (`[PARK rear=ALIGNED`) before `[PARK back=START ... square=WALL]`.
+
+Supervised acceptance, emergency stop at hand, people warned:
+1. Location: run A -> B, press the phone's STOP at B, Shut down, power on, Release stop: Home must
+   say "At the Collection area" and offer **Return to Base**; it must run B -> A. Go must be
+   refused at B. Developer → Where GARBY is: set Base / Collection area; Test a route both ways.
+2. Leaving: with nothing in the way the far wall must not hold the straight; a bin within 25 cm of
+   the front edge must; a person walking toward GARBY must.
+3. Turns: `[HEADING TURN ... lidar=N align=OK spins=1]` with N > 0 at both turns; check squareness
+   by eye. Before parking: `[PARK rear=ALIGNED passes=0]` or a small correction.
+4. Long hallway: no `[HEADING CENTER` lines; `[HEADING HALLWAY ok`; watch the nudge bring GARBY to
+   the centre line from where the leaving step left it.
+5. Parking: one `[BACK:START]`; `[PARK back=WALL_GUARD gap=..]` expected at both spots (the wall is
+   ~6400 steps behind the turn spot); measure the real gap and report it with the log. If the rear
+   touches the wall, `PARK_REAR_EDGE_CM`/`GARBY_CHASSIS_REAR_CM` (30 cm, unmeasured) is too short.
+   A person walking behind must hold it; walls, bins and the bands beside must not.
+
+## Checks-on, location memory and 300 backward steps — 2026-11-19
+
+Build `CHECKSON-20261119` requires **Executor only**: the whole `MAIN_EXECUTOR_CODE`
+sketch, plus the whole `RasPi/` directory. The bridge source/protocol is unchanged; its
+earlier pending requirements remain separate. This software task did not upload firmware,
+restart the runtime, send robot commands or edit live database records.
+
+Preserve `~/.local/state/garby/route-place.json` (or `GARBY_ROUTE_PLACE_FILE`) and the runtime
+user across deployment. Confirm the existing phone retains Base/Collection point after
+shutdown and reconnect, and changes to In transit when a route starts. A fault or lost link
+keeps the last route record; it does not establish a new arrival. The November 17
+UNKNOWN-on-fault behavior below is superseded by this persistent record.
+
+For supervised acceptance, compare checks-on and read-only with the same geometry: a wall
+beside the swept path must not veto steering away, while a thin object in the path, side veto,
+missing scans and emergency stop retain their holds. Check stronger centring in both
+directions, at doors and posts, and a caution-speed transition near the end of a straight.
+Obstacle sonar now holds only long hallway route travel; low objects outside the LiDAR plane
+are not covered during route turns/centring/leaving. Developer selections keep their scope.
+
+The final backing budget is 10400 instead of 10100 steps on both routes; its last adjustment
+requests 300 steps at creep speed, with the rear contact guard allowed to stop early. Check
+`[PARK rear=EXTRA_BACK ...]` / `EXTRA_DONE`, a hold and Continue during that adjustment, and
+measure the actual rear gap. LiDAR-to-rear-edge remains unmeasured (30 cm assumed); this
+request changes steps, not chassis geometry. Current software evidence and remaining limits:
+`docs/checks-on-location-2026-11-19.md`.
+
+## Parking against the wall and the centre turn — 2026-11-19
+
+Upload the whole `MAIN_EXECUTOR_CODE` sketch (`PARKCLOSE-20261119`, **Executor only**) and
+deploy the whole `RasPi/` folder (`PARKCLOSE-20261119`; the service restart does it). The S3 is
+unchanged. Before trusting "almost touching", measure the LiDAR centre to the robot's rearmost
+point and set `PARK_REAR_EDGE_CM` and `GARBY_CHASSIS_REAR_CM` together if it is not 30 cm. Park
+at B and A with the emergency stop at hand: the log shows `[PARK rear=CLOSING ...]` creeps and
+`[PARK rear=WALL_REACHED gap=.. k=..]`; measure the real gap. Leaving a spot, the centre turn
+starts without a `FRONT_BOX` hold (`CENTRE_TURN_FRONT_IGNORED` in the zone list). Steps:
+`docs/park-close-centre-turn-2026-11-19.md`, "Floor checks".
+
 ## Route arrival database reporting — 2026-11-17
 
 This change requires **Executor only**: upload the entire `MAIN_EXECUTOR_CODE` sketch
@@ -105,6 +181,18 @@ Developer tests… → Remote control → Slow; hold ▲ two seconds and let go 
 then stop), the same with ▼, ◀ and ▶; hold ▲ and close the window (it stops). On the floor, Slow
 first: nothing watches for obstacles while driving by hand. Details:
 `docs/remote-control-2026-11-16.md`.
+
+## Danger tab, start at boot — 2026-11-18
+
+Pi (`DANGER-20261118`): deploy the entire `RasPi/` directory. **No MCU upload for this change.**
+Still pending from earlier today: the executor sketch `PARKTURN-20261118` (Executor only).
+App: a new APK with the Danger tab; database rules: merge the updated example (two new actions,
+`PI_REBOOT`, `PI_SHUTDOWN`). Then, once on the Pi: `sudo python3 RasPi/install_startup.py`.
+Check, wheels lifted or robot stopped: `systemctl is-enabled garby-bridge` says `enabled`;
+`sudo -n -l` lists `(root) NOPASSWD: /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot`; on the
+phone, with the emergency stop confirmed, Danger → Reboot Raspberry Pi answers "the Pi is
+restarting" and the Pi reports again about a minute later with the stop still on. Details:
+`docs/danger-tab-startup-2026-11-18.md`.
 
 ## Two windows and logs in the monitor — 2026-11-16
 
@@ -480,7 +568,8 @@ using only Python and Tk, without ROS or robot hardware.
 
 Copy `RasPi/garby-bridge.env.example` to `/etc/default/garby-bridge` and edit every
 deployment-specific path. The LiDAR and sensor board are detected from their data
-on any port; `bash RasPi/run_bridge.sh --check-runtime` reports what was found. A
+on any port; `bash RasPi/run_bridge.sh --check-runtime` reports what was found (`WAIT`
+when one is not there yet; `--require-devices` makes that a failure). A
 sensor board on GPIO14/15 first needs `dtparam=uart0=on`. Sensor UART = 9600;
 bridge-to-main UART = 115200. Set the Firebase service-account path privately;
 do not put it into the Android app or source control.
@@ -508,8 +597,8 @@ sudo systemctl start garby-bridge
 journalctl -u garby-bridge -f
 ```
 
-Configure /etc/default/garby-bridge first; the installer sets the current
-checkout path and selected service user. See RasPi/README.md for setup. The service starts headless and restarts on process failure.
+/etc/default/garby-bridge is optional (2026-11-18); the installer sets the current
+checkout path and selected service user, and installs the phone's power permission. See RasPi/README.md for setup. The service starts headless and restarts on process failure.
 No echo and missing scans remain fail closed; restarting a process is not proof
 that sensors or communication are healthy.
 

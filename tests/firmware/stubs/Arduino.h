@@ -30,9 +30,9 @@ inline std::function<void()> backgroundHook;
 inline void delay(unsigned long n) { fakeNow += (uint32_t)n; if (backgroundHook) backgroundHook(); if (tickHook) tickHook(); }
 inline void delayMicroseconds(unsigned long) {}
 inline bool isDigit(char c){return std::isdigit((unsigned char)c)!=0;}
-template<class A, class B> auto min(A a, B b) { using C = std::common_type_t<A,B>; return std::min(C(a), C(b)); }
-template<class A, class B> auto max(A a, B b) { using C = std::common_type_t<A,B>; return std::max(C(a), C(b)); }
-template<class A, class B, class C> auto constrain(A a, B b, C c) { using T = std::common_type_t<A,B,C>; return std::clamp(T(a), T(b), T(c)); }
+template<class A, class B> typename std::common_type<A,B>::type min(A a, B b) { typedef typename std::common_type<A,B>::type C; return std::min(C(a), C(b)); }
+template<class A, class B> typename std::common_type<A,B>::type max(A a, B b) { typedef typename std::common_type<A,B>::type C; return std::max(C(a), C(b)); }
+template<class A, class B, class C> typename std::common_type<A,B,C>::type constrain(A a, B b, C c) { typedef typename std::common_type<A,B,C>::type T; return T(a) < T(b) ? T(b) : (T(c) < T(a) ? T(c) : T(a)); }
 class String {
  public:
   std::string text;
@@ -40,7 +40,7 @@ class String {
   String(const char* s) : text(s ? s : "") {}
   String(std::string s) : text(std::move(s)) {}
   String(char c) : text(1,c) {}
-  template<class T, std::enable_if_t<std::is_arithmetic_v<T>, int> = 0>
+  template<class T, typename std::enable_if<std::is_arithmetic<T>::value, int>::type = 0>
   String(T v) { std::ostringstream s; s << v; text = s.str(); }
   String(float v, int digits) { std::ostringstream s; s << std::fixed << std::setprecision(digits) << v; text = s.str(); }
   unsigned int length() const { return (unsigned int)text.size(); }

@@ -376,7 +376,7 @@ static void checkBackingScope(){
         "the replay restores the rear gate of an interrupted backing move");
   // The operator's confirmed release ends it with the route.
   operatorStopLatched=true;operatorExecutorStopped=true;pendingReleaseId="7";
-  std::strcpy(pendingReleaseAction,"RELEASE");pendingReleaseGeneration=operatorStopGeneration;
+  std::memcpy(pendingReleaseAction,"RELEASE",sizeof "RELEASE");pendingReleaseGeneration=operatorStopGeneration;
   handleMcuLine("[OP ACK:7:RELEASE]");
   check(!operatorStopLatched && !backingActive && backStateKnown,"a confirmed release ends the backing scope");
   resetFixture();
@@ -780,20 +780,20 @@ static void checkDeveloperRelay(){
   // RunStart (owner, 2026-11-16): the Developer window's step list. No sensor gates, no
   // time limit; the KEEP lease and the emergency stop bound it, as for the remote.
   resetFixture();
-  for(const char* raw:{"[TEST:530:P:8001:4800:F100]","[TEST:530:P:9:4800:F100]","[TEST:530:P:2351:99:F100]",
-                       "[TEST:530:P:2351:20001:F100]","[TEST:530:P:2351:4800:F0]","[TEST:530:P:2351:4800:F100001]",
+  for(const char* raw:{"[TEST:530:P:10001:4800:F100]","[TEST:530:P:9:4800:F100]","[TEST:530:P:2351:99:F100]",
+                       "[TEST:530:P:2351:8501:F100]","[TEST:530:P:2351:4800:F0]","[TEST:530:P:2351:4800:F650001]",
                        "[TEST:530:P:2351:4800:X100]","[TEST:530:P:2351:4800:F100,]","[TEST:530:P:2351:4800:F100:1]",
                        "[TEST:530:P:2351:4800]","[TEST:530:C:]","[TEST:530:U:7:1]","[TEST:530:C:07]"})command(raw);
   std::string many="[TEST:530:P:2351:4800:F1";for(int i=0;i<20;i++)many+=",F1";command((many+"]").c_str());
   check(ESP_Serial.tx.empty() && !developerTestPending(),
         "RunStart lists out of bounds, with unknown steps or more than 20 steps are refused");
-  std::string longest="[TEST:1234567890123456:P:8000:20000:F100000";
-  for(int i=0;i<19;i++)longest+=",C100000";longest+="]";
+  std::string longest="[TEST:1234567890123456:P:10000:8500:F650000";
+  for(int i=0;i<19;i++)longest+=",C650000";longest+="]";
   resetFixture();command(longest.c_str());
   check(longest.size()<=BLE_FRAME_MAX_BYTES && ESP_Serial.tx==longest+"\n" && developerTestPending(),
         "the longest RunStart list fits one BLE frame and reaches the executor");
-  resetFixture();command("[TEST:531:P:4000:9000:F40000,L980]");handleMcuLine("[TEST ACK:531]");
-  check(ESP_Serial.tx=="[TEST:531:P:4000:9000:F40000,L980]\n","a RunStart list reaches the executor");
+  resetFixture();command("[TEST:531:P:4000:8500:F40000,L980]");handleMcuLine("[TEST ACK:531]");
+  check(ESP_Serial.tx=="[TEST:531:P:4000:8500:F40000,L980]\n","a RunStart list reaches the executor");
   const uint32_t listBegan=fakeNow;
   for(unsigned i=0;i<150;i++){
     fakeNow+=200;command("[TEST KEEP:531]");
@@ -892,6 +892,34 @@ static void checkRearWallTransport(){
   check(uartLines('D').size()==3,"over-age rear evidence is not forwarded");
 }
 
+// The leaving straight's hallway centre (2026-11-20): the Pi's CX crosses as a C line.
+static void checkCentreTransport(){
+  mpuFixture();
+  clearPath();
+  currentFrameReceivedAtMs=fakeNow;
+  const uint32_t pathAt=lastPathDataReceived;
+  const uint8_t pending=mcuUnackedCommands;
+  handleSidesPacket(("S:"+std::to_string(pathSeq)+
+      "|A=1|G=200|RD=31.5|RH=0.40|CX=-12.3|F=300|CF=300|CL=95|CR=95").c_str());
+  auto lines=uartLines('C');
+  check(lines.size()==1 && lines[0].rfind("C,1,230,1,-123*",0)==0 && lineChecks(lines[0]),
+        "the travel still to the hallway centre, its sign and source age cross the real S parser into checksummed C");
+  check(lastPathDataReceived==pathAt && mcuUnackedCommands==pending,
+        "the centre measurement neither refreshes path age nor expects an executor ACK");
+  sides("A=1|G=0|CX=40");
+  check(uartLines('C').size()==1,"a repeated acquisition never refreshes the centre");
+  sides("A=2|G=100|RD=31.5|RH=0.40");
+  lines=uartLines('C');
+  check(lines.size()==2 && lines.back().rfind("C,2,130,0,0*",0)==0,
+        "a scan without CX explicitly withdraws the last centre");
+  sides("A=3|G=100|CX=nan");
+  check(uartLines('C').back().rfind("C,3,130,0,0*",0)==0,"a malformed CX cannot become a centre");
+  sides("A=4|G=100|CX=300.5");
+  check(uartLines('C').back().rfind("C,4,130,0,0*",0)==0,"a centre beyond 3 m is not forwarded as valid");
+  sides("A=5|G=900|CX=10");
+  check(uartLines('C').size()==4,"over-age centre evidence is not forwarded");
+}
+
 int main(){
   setup();check(NimBLEDevice::getAdvertising()->scanResponse && pServer->autoAdvertise,"scan response and automatic advertising recovery are configured");
   check(NimBLEDevice::getPower()==9,"NimBLE power API receives dBm rather than the numeric ESP-IDF enum");
@@ -903,6 +931,7 @@ int main(){
   checkTurnSweepAndSlow();
   checkBackingScope();
   checkRearWallTransport();
+  checkCentreTransport();
   checkTurnSessionRecovery();
   checkPortedRegressions();
   checkSteeringFrameGates();

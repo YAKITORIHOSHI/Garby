@@ -125,6 +125,9 @@ BuzzerPattern currentBuzzerPattern();
 #define ULTRASONIC_CLEAR_DISTANCE_CM      72.0f
 #define ULTRASONIC_RESUME_SPEED_DISTANCE_CM 105.0f
 #define VERY_CLOSE_DISTANCE_CM            25.0f
+// Leaving a parking spot for the hallway centre (2026-11-18): an echo beyond the
+// travel left before the turn by more than this is the far wall, not a hold.
+#define LEAVING_SONAR_MARGIN_CM           VERY_CLOSE_DISTANCE_CM
 static_assert(ULTRASONIC_MAX_RANGE_CM > ULTRASONIC_RESUME_SPEED_DISTANCE_CM,
               "the sonar must still see the distance that restores full speed");
 // LiDAR is the single steering authority. Side-sonar steering can be enabled
@@ -150,9 +153,13 @@ static_assert(ULTRASONIC_MAX_RANGE_CM > ULTRASONIC_RESUME_SPEED_DISTANCE_CM,
 // the MPU confirms or swaps it on the first turn and the steering probe.
 const bool MOTOR1_DIR_HIGH_COUNTS_UP = false;
 const bool MOTOR2_DIR_HIGH_COUNTS_UP = true;
-const char EXECUTOR_BUILD_ID[] = "ARRIVAL-20261117";
+const char EXECUTOR_BUILD_ID[] = "RUNSTART-20261123";
 
-const uint32_t MAX_SPEED       = 5600;
+// Route cruising speed. 6160 = 5600 + 10% (owner, 2026-11-18: "increase the
+// maximum speed by 10%"), about 78.6 cm/s with the calculated 78.4 steps/cm.
+// Steering corrections are a fraction of this speed (HeadingControl.h), so they
+// scale with it. Every other speed below is unchanged.
+const uint32_t MAX_SPEED       = 6160;
 const uint32_t CAUTION_SPEED   = 3900;
 const uint32_t TURN_SPEED      = 3000;
 // Reverse parking (2026-11-16): backing into the parking spot, ~25 cm/s with the
@@ -340,9 +347,11 @@ extern unsigned long lastIdlePrintMs;
 // FUNCTION PROTOTYPES
 // ============================================================
 // Motor control
-// Turns are MPU-measured angles in degrees, absolute along the route.
-bool turnRight(float degrees, bool alignAfter = true);
-bool turnLeft (float degrees, bool alignAfter = true);
+// Turns are angles in degrees, absolute along the route. The MPU measures the spin; since
+// 2026-11-19 evening the LiDAR walls decide where a route turn ends (rearLed: the parking
+// wall, for the turn before a backing step).
+bool turnRight(float degrees, bool alignAfter = true, bool rearLed = false);
+bool turnLeft (float degrees, bool alignAfter = true, bool rearLed = false);
 void emergencyStopMotors();
 void smoothDecelStopMotors();
 void activeBrakeStopMotors();
@@ -413,30 +422,39 @@ void haltAndWait(const String& reason);
 bool movementGate(bool isNudgeEnabled = true);
 
 bool safeMoveDistance(int32_t steps, bool isADJ = false, bool isNudgeEnabled = true);
-bool safeTurnLeft (float degrees, bool alignAfter = true);
-bool safeTurnRight(float degrees, bool alignAfter = true);
+bool safeTurnLeft (float degrees, bool alignAfter = true, bool rearLed = false);
+bool safeTurnRight(float degrees, bool alignAfter = true, bool rearLed = false);
 bool beginRouteHeading();
 // "Continue run" (2026-11-14): keep the route frame; a new S3 heading reference
 // since the stop needs two agreeing wall scans on the route's right-angle grid.
 bool resumeRouteHeading(uint32_t reanchorsAtStop);
 // Finish a route turn whose target is already in the route frame.
-bool resumeRouteTurn(bool alignAfter = true);
-// Reverse parking (2026-11-16): back `steps` into the parking spot (RouteOp::BACKING),
-// aligned to two fresh rear-wall scans first. Needs rear clearance and heading
-// supervision; no final gyro-only spin. Tunables are in HeadingControl.h.
-bool backIntoPlace(int32_t steps);
+bool resumeRouteTurn(bool alignAfter = true, bool rearLed = false);
+// Reverse parking (RouteOp::BACKING; owner 2026-11-16, fixed travel since the evening of
+// 2026-11-19): square the rear to two still scans of its own wall at the turn spot, then
+// back `steps` in one move behind GO:BACK and heading supervision. `continued` (a Continue
+// part-way in) skips the squaring: no spin beside the wall. Tunables in HeadingControl.h.
+bool backIntoPlace(int32_t steps, bool continued = false);
 // Route leg notice and station flags for the step in progress (RouteResume.h STEP_*).
+// leavingStepsBeyond >= 0 marks a forward step leaving a parking spot for the
+// hallway centre (2026-11-18): the straight travel after this leg before the
+// route turns. The forward sonar then holds only what lies within that travel.
 void routeLegBegin(uint8_t route, bool reverse, uint8_t index, uint8_t count, RouteOp op,
-                   uint8_t flags, int32_t wallAheadStepsBeyond);
+                   uint8_t flags, int32_t wallAheadStepsBeyond, int32_t leavingStepsBeyond = -1);
 void routeLegEnd();
 // "Reverse to start" (2026-11-14): pointsRun.ino drives the saved route backwards.
 bool spinToRouteHeading(float targetDeg, bool alignAfter);
 bool runReverse(uint8_t* routeOut);
 void finishReverseRun(uint8_t route);
-// Pre-run centring before a long hallway straight (2026-11-12): stand still,
-// measure the walls, face the hallway axis and sidestep onto the centre line.
-// False only when the route must stop; *progressSteps = forward travel used.
-bool centerBeforeLongRun(int32_t* progressSteps);
+// Before a long hallway run (owner, 2026-11-19 evening: no stand-still sidesteps, the
+// nudge centres the robot while it drives): false when the robot faces far off its route
+// or its walls say it is not lined up with the hallway (a route fault). No walls: true.
+bool checkHallwayBeforeLongRun();
+// The leaving straight to the hallway centre (owner, 2026-11-20; RouteResume.h STEP_TO_CENTRE):
+// a forward straight that ends where the LiDAR (the Pi's CX, C lines) puts the centre between
+// the wall ahead and the wall behind, never further than maxSteps; with no walls confirmed it
+// drives maxSteps, as the leaving straight did before. Tunables in HeadingControl.h.
+bool driveToHallwayCentre(int32_t maxSteps);
 // Low-power hold support (motor-driver enable pin, if wired) and its state.
 void initPowerControl();
 bool lowPowerHoldActive();

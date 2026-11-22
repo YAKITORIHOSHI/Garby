@@ -11,7 +11,8 @@ User=garby
 SupplementaryGroups=video dialout
 WorkingDirectory=/home/garby/GARBY/RasPi
 Environment=PYTHONUNBUFFERED=1
-EnvironmentFile=/etc/default/garby-bridge
+# Optional ("-"): without it the defaults apply. Install: sudo python3 RasPi/install_startup.py
+EnvironmentFile=-/etc/default/garby-bridge
 ExecStartPre=/bin/bash /home/garby/GARBY/RasPi/run_bridge.sh --check-runtime
 # Headless with a saved daily log (~/garby-logs) and the status file the
 # launcher's `status` reads. The phone app is the monitor and the controls.

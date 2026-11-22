@@ -46,12 +46,16 @@ class LidarOfflineTests(unittest.TestCase):
 
     def test_single_chair_leg_at_front_angles_blocks_forward(self):
         # Angles are in the software frame; verify physical yaw when fitted.
+        # A leg stays where it is from scan to scan (2026-11-21): one ray in a new place every
+        # scan is what window glare looks like, and is left out (test_lidar_ghosts.py).
         for angle in (-60, -30, 0, 30, 60):
             with self.subTest(angle=angle):
-                scan = fixtures.RuntimeTests.scan()
-                scan.ranges[angle + 180] = 0.45
-                self.node.scan_callback(scan)
-                self.assertIn('F=O', self.path())
+                node = self.runtime.LidarDistanceReader(None, None)
+                for _ in range(3):
+                    scan = fixtures.RuntimeTests.scan()
+                    scan.ranges[angle + 180] = 0.45
+                    node.scan_callback(scan)
+                    self.assertIn('F=O', node.build_status_packets()[0])
 
     def test_rear_obstacle_does_not_hold_a_forward_route(self):
         # Every route segment drives forward (owner, 2026-11-14).

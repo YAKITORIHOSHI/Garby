@@ -14,6 +14,8 @@ Three things cross the cloud, all under ``devices/<id>/``:
   its buttons from confirmed state instead of guessing.
 * ``map/frame`` - one compact scan frame, written only while an app holds a
   fresh lease in ``commands/map`` (nobody watching costs nothing).
+* ``logs`` - the Pi's own log for the app's Logs tab (owner, 2026-11-19: a headless run has
+  no window to read it in), written only while an app holds a lease in ``commands/logs``.
 
 Rules that keep it safe
 -----------------------
@@ -28,6 +30,10 @@ Rules that keep it safe
 * The read-only toggles obey the Pi's ALLOW_RUNTIME_SAFETY_DISABLE and are off
   again after every restart.
 * Health, Firebase, UI and SMS never grant GO. Nothing here is path evidence.
+* Shut down / reboot the Pi alone (``PI_SHUTDOWN``/``PI_REBOOT``, the phone's Danger tab,
+  owner 2026-11-18) are the one exception to "only what the monitor can": the monitor runs
+  on that Pi. They pass ``OperatorControl.pi_power_request`` (the stop latched, confirmed by
+  connected controllers), are answered "accepted" first and run ``sudo systemctl`` after.
 """
 import base64
 import math
@@ -47,12 +53,17 @@ READ_ONLY_ACTIONS = {"FRONT_READONLY_ON": ("front", True), "FRONT_READONLY_OFF":
 DEV_ACTIONS = ("DEV_TEST_F", "DEV_TEST_B", "DEV_TEST_L", "DEV_TEST_R", "DEV_TEST_L90",
                "DEV_TEST_R90", "DEV_TEST_M1", "DEV_TEST_M2", "DEV_TEST_I", "DEV_CANCEL",
                "DEV_RUN_START", "DEV_RUN_CONTINUE", "DEV_RUN_UNDO", "DEV_RUN_CLEAR",
-               "DEV_HOLD_W", "DEV_HOLD_S", "DEV_HOLD_A", "DEV_HOLD_D", "DEV_HOLD_STOP")
+               "DEV_HOLD_W", "DEV_HOLD_S", "DEV_HOLD_A", "DEV_HOLD_D", "DEV_HOLD_STOP",
+               # 2026-11-19 evening: "Where GARBY is" and the A <-> B route tests.
+               "DEV_PLACE_BASE", "DEV_PLACE_COLLECTION", "DEV_ROUTE_TO_COLLECTION",
+               "DEV_ROUTE_TO_BASE")
+PI_POWER_ACTIONS = ("PI_SHUTDOWN", "PI_REBOOT")
 ESTOP_MAX_AGE_MS = 120_000
 ACTION_MAX_AGE_MS = 20_000
 FUTURE_TOLERANCE_MS = 5_000
 RESULT_TIMEOUT_MS = 8_000        # the operator controller's own ACK window is 5 s
 COMMAND_POLL_S = 1.0
+PHONE_HOLD_POLL_S = 0.25
 STATUS_REFRESH_S = 10.0          # the app calls the mirror stale after 30 s
 MAP_LEASE_MS = 45_000            # the app renews its lease every 20 s
 MAP_PERIOD_S = 0.5
@@ -60,6 +71,9 @@ MAP_PERIOD_HOT_S = 1.0           # a hot Pi halves the map rate
 MAP_MAX_SCAN_AGE_S = 0.8         # never publish a scan the path logic calls stale
 MAP_MAX_MARKERS = 12
 MARKER_CODES = {"person": 1, "moving": 2, "object": 3}
+LOG_SLOTS = 200                  # lines kept for the phone: logs/lines/0..LOG_SLOTS-1
+LOG_PERIOD_S = 2.0
+LOG_TEXT_MAX = 200
 
 
 def command_problem(command, now_ms):
@@ -75,7 +89,8 @@ def command_problem(command, now_ms):
             or type(command.get("requestedAt")) is not int or command["requestedAt"] <= 0
             or not isinstance(action, str)):
         return "invalid_request"
-    if action not in CONTROLLER_ACTIONS and action not in READ_ONLY_ACTIONS and action not in DEV_ACTIONS:
+    if (action not in CONTROLLER_ACTIONS and action not in READ_ONLY_ACTIONS
+            and action not in DEV_ACTIONS and action not in PI_POWER_ACTIONS):
         return "unknown_action"
     age = now_ms - command["requestedAt"]
     limit = ESTOP_MAX_AGE_MS if action == "ESTOP" else ACTION_MAX_AGE_MS
@@ -90,14 +105,18 @@ class OperatorRelay:
     request_action(action) -> (controller request id or None, message)
     action_outcome(request id) -> None while unknown, else (accepted, detail)
     set_read_only(group, enabled) -> (accepted, reason)
+    pi_power(action) -> (accepted, reason, then): ``then`` (or None) starts the shutdown or
+        reboot; it is called after the outcome was written, even if that write failed
     clock() -> seconds, monotonic: measures how long a claim took
     """
 
-    def __init__(self, request_action, action_outcome, set_read_only, dev_action=None, clock=time.monotonic):
+    def __init__(self, request_action, action_outcome, set_read_only, dev_action=None,
+                 clock=time.monotonic, pi_power=None):
         self._request_action = request_action
         self._action_outcome = action_outcome
         self._set_read_only = set_read_only
         self._dev_action = dev_action
+        self._pi_power = pi_power
         self._clock = clock
         self._active = None      # {"requestId", "controllerId", "at"} of this process's claim
 
@@ -144,6 +163,19 @@ class OperatorRelay:
             manager.finish_operator(device_id, command, "accepted" if accepted else "failed",
                                     reason)
             return
+        if action in PI_POWER_ACTIONS:
+            if self._pi_power is None:
+                manager.finish_operator(device_id, command, "failed", "pi_power_unavailable")
+                return
+            accepted, reason, then = self._pi_power(action)
+            try:
+                manager.finish_operator(device_id, command, "accepted" if accepted else "failed",
+                                        reason)
+            finally:
+                # Committed on the Pi: a lost outcome write does not cancel it.
+                if accepted and then is not None:
+                    then()
+            return
         if action in DEV_ACTIONS:
             if self._dev_action is None:
                 manager.finish_operator(device_id, command, "failed", "developer_tests_unavailable")
@@ -184,11 +216,11 @@ class OperatorRelay:
 
 def operator_mirror(status, *, robot_state, front_read_only, back_read_only, side_read_only=False,
                     developer=None, read_only_allowed, motion_hold, zones, route_leg, people,
-                    objects, launcher, now_ms=None):
+                    objects, launcher, parts=None, route=None, trip=None, now_ms=None):
     """The ``devices/<id>/operator`` document from the monitor's own status."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     developer = developer or {}
-    return {
+    document = {
         "version": 1,
         "updatedAt": now_ms,
         "supported": bool(status.get("supported")),
@@ -202,6 +234,8 @@ def operator_mirror(status, *, robot_state, front_read_only, back_read_only, sid
         "canContinue": bool(status.get("can_continue")),
         "canReverse": bool(status.get("can_reverse")),
         "canReset": bool(status.get("can_reset")),
+        # 2026-11-18: the Danger tab's Shut down / Reboot Raspberry Pi.
+        "canPowerPi": bool(status.get("can_power_pi")),
         "message": str(status.get("message", ""))[:160],
         "robotState": str(robot_state),
         "frontReadOnly": bool(front_read_only),
@@ -215,6 +249,8 @@ def operator_mirror(status, *, robot_state, front_read_only, back_read_only, sid
         "objects": int(objects),
         "developerEnabled": bool(developer.get("enabled")),
         "developerPending": bool(developer.get("pending")),
+        "phoneNudgeHold": True,
+        "runStartLimits": 2,
         "developerResult": str(developer.get("result", ""))[:120],
         # 2026-11-18: what the Developer window shows, so the phone can say why a test is
         # unavailable, how the last one ended and where a RunStart list stands.
@@ -223,6 +259,17 @@ def operator_mirror(status, *, robot_state, front_read_only, back_read_only, sid
         "developerRun": developer_run_mirror(developer.get("run")),
         "launcher": launcher,
     }
+    if trip is not None:
+        document["trip"] = trip
+    if parts is not None:
+        # 2026-11-19: the Activity tab's general status (RasPi and MCU parts,
+        # part_status.py). Display only, like the rest of this document.
+        document["parts"] = parts
+    if route is not None:
+        # 2026-11-19 evening: where GARBY is and which route may start from there
+        # (route_policy.RouteOffer.mirror). Request gating for the app, never motion.
+        document["route"] = route
+    return document
 
 
 def developer_run_mirror(run):
@@ -327,3 +374,52 @@ class MapPublisher:
         self._last = now
         self.seq = (self.seq + 1) & 0xFFFFFFFF
         return True
+
+
+class LogPublisher:
+    """The Pi's log for the phone's Logs tab (owner, 2026-11-19: "if headless mode, could we
+    move the logs to the mobile app?").
+
+    Written only while an app holds a fresh lease in ``commands/logs``. Each line goes to a
+    fixed slot, ``logs/lines/<seq % LOG_SLOTS>``, so the cloud keeps the newest LOG_SLOTS
+    lines. The first write of a lease fills every slot (empty ones are deleted), later writes
+    only the new lines. Only fixed slot paths are ever written, never ``logs`` itself, so the
+    coalescing writer cannot hold an unbounded backlog or a parent and child path at once.
+    Telemetry only: nothing reads it back.
+    """
+
+    def __init__(self, since, clock=time.monotonic):
+        self._since = since           # WindowLogHandler.since: [(seq, level, text)] after seq
+        self._clock = clock
+        self._sent = None             # newest sequence written in this lease; None = refill
+        self._last = float("-inf")
+
+    def updates(self, leased, now=None, now_ms=None):
+        """Paths under ``devices/<id>/logs`` to write now ({} when nothing is due)."""
+        if not leased:
+            self._sent = None
+            return {}
+        now = self._clock() if now is None else now
+        if now - self._last < LOG_PERIOD_S:
+            return {}
+        if self._sent is None:
+            records = self._since(0)[-LOG_SLOTS:]
+            paths = {f"lines/{slot}": None for slot in range(LOG_SLOTS)}
+        else:
+            records = self._since(self._sent)[-LOG_SLOTS:]
+            if not records:
+                return {}
+            paths = {}
+        for sequence, level, text in records:
+            paths[f"lines/{sequence % LOG_SLOTS}"] = {
+                "seq": int(sequence), "level": log_level_code(level),
+                "text": str(text).replace(" combined_app: ", " ", 1)[:LOG_TEXT_MAX]}
+        self._sent = records[-1][0] if records else (self._sent or 0)
+        self._last = now
+        paths["updatedAt"] = int(time.time() * 1000) if now_ms is None else now_ms
+        return paths
+
+
+def log_level_code(level):
+    """E, W or I for the phone (a record below INFO never reaches the buffer)."""
+    return "E" if level >= 40 else "W" if level >= 30 else "I"

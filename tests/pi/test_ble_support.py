@@ -279,6 +279,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
             "P:43|F=C|B=C", expected_client=client,
         )
         self.assertEqual(client.writes[-1], (b"P:43|F=C|B=C", True))
+        self.runtime.place_record.set_by_operator("POINT_A")  # Go starts only from the Base
         self.assertTrue(self.runtime.request_manual_start()["pending"])
         packet = self.runtime.ble_send_queue.get_nowait()
         await self.service._write_message(packet, expected_client=client)

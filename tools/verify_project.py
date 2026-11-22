@@ -9,6 +9,18 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
+# This Pi is also the robot's computer (owner, 2026-11-18: it throttled, overheated and
+# reset). Checks run at low priority, so a running bridge keeps the CPU, and each ESP32
+# build uses two cores instead of all four. GARBY_BUILD_JOBS=0 restores all cores.
+BUILD_JOBS = os.environ.get("GARBY_BUILD_JOBS", "2")
+
+
+def lower_priority():
+    if hasattr(os, "nice"):
+        try:
+            os.nice(10)
+        except OSError:
+            pass
 
 def run(command, cwd=ROOT):
     print("RUN " + " ".join(map(str, command)), flush=True)
@@ -28,6 +40,7 @@ def main():
     parser.add_argument("--host-only", action="store_true", help="Skip target builds; report them as unverified")
     parser.add_argument("--mobile-repo", type=Path, help="Opt in to checks of a separate Garby-Mobile-App checkout")
     args = parser.parse_args()
+    lower_priority()
     mobile = args.mobile_repo.resolve() if args.mobile_repo else None
     if mobile is not None:
         if not (mobile / "app/build.gradle.kts").is_file():
@@ -59,7 +72,8 @@ def main():
         raise SystemExit("arduino-cli is required for full validation")
     for sketch in ("BLE_Receiver-Final", "MAIN_EXECUTOR_CODE"):
         fqbn = "esp32:esp32:esp32s3" if sketch == "BLE_Receiver-Final" else "esp32:esp32:esp32"
-        run([cli, "compile", "--fqbn", fqbn, "--output-dir", str(ROOT / "artifacts/firmware" / sketch), sketch])
+        run([cli, "compile", "--fqbn", fqbn, "--jobs", BUILD_JOBS,
+             "--output-dir", str(ROOT / "artifacts/firmware" / sketch), sketch])
     if mobile is not None:
         wrapper = mobile / ("gradlew.bat" if sys.platform == "win32" else "gradlew")
         run([str(wrapper), "testDebugUnitTest", "assembleDebug", "assembleRelease", "lintDebug", "--console=plain"], cwd=mobile)

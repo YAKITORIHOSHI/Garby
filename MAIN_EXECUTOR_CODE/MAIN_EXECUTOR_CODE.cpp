@@ -130,10 +130,10 @@ static long developerStart1 = 0, developerStart2 = 0;
 // wheel targets of every step are fixed when the list starts, so wherever it stops
 // there is an exact place to continue or undo from. Any other motion forgets it.
 static constexpr uint8_t RUN_MAX_STEPS = 20;
-static constexpr uint32_t RUN_MAX_STEP = 100000, RUN_BUMP_STEPS = 100;
-// Up to 8000 steps/s (owner, 2026-11-16), the Calib floor-test speed; routes keep MAX_SPEED.
-static constexpr uint32_t RUN_MIN_SPEED_HZ = DEVELOPER_MIN_SPEED_HZ, RUN_MAX_SPEED_HZ = 8000;
-static constexpr uint32_t RUN_MIN_ACCEL = 100, RUN_MAX_ACCEL = 20000;
+static constexpr uint32_t RUN_MAX_STEP = 650000, RUN_BUMP_STEPS = 100;
+// RunStart has its own speed cap. Routes still use MAX_SPEED.
+static constexpr uint32_t RUN_MIN_SPEED_HZ = DEVELOPER_MIN_SPEED_HZ, RUN_MAX_SPEED_HZ = 10000;
+static constexpr uint32_t RUN_MIN_ACCEL = 100, RUN_MAX_ACCEL = 8500;
 static constexpr uint32_t RUN_STEP_PAUSE_MS = 250, RUN_BUMP_PAUSE_MS = 300, RUN_REPORT_MS = 250;
 // op: F forward, B backward, L/R spin left/right in place, C calibration bumps (forward
 // in moves of RUN_BUMP_STEPS). d1/d2: each motor's signed travel, fixed at the start.
@@ -208,6 +208,23 @@ static int ultrasonicPingCommand = DEFAULT_VIEW;    // servo command the ping in
 static unsigned long ultrasonicEchoHighSinceMs = 0;
 static bool spinInProgress = false;                 // spinning in place: forward-only pings
 static bool spinSonarCheck = false;                 // inside a turn: floor-level spin clearance applies
+// Owner, 2026-11-19: "Sonar detection will only work during the long hallway run and
+// not on centering and turning, let the lidar handle that." Inside a route the
+// obstacle sonar holds and slows only the long hallway straight (the straight that
+// centres on the walls: safeMoveDistance with nudging on, set below). Turns, calibration
+// bumps, the leaving steps and parking leave it out; the LiDAR holds them (since the
+// evening of 2026-11-19 only moving objects, outside the long hallway: the Pi's
+// movers-only steps). Outside a route nothing changes,
+// and a Developer test keeps its own sonar selection.
+static bool sonarHallwayRun = false;
+// True while a route drives anything but that straight: the sonar neither holds nor
+// slows it then. Its pings and sweep go on (telemetry and the next hallway run).
+static bool sonarLeftOut() {
+  if (developerExecuting) return false;  // the test's own selection (testBypassesSonar)
+  const bool route = garbyState == GarbyState::RUNNING || garbyState == GarbyState::RETURNING ||
+                     garbyState == GarbyState::REVERSING;
+  return route && !sonarHallwayRun;
+}
 // Reverse parking (2026-11-16): between [BACK:START] and [BACK:END] the robot drives
 // backwards. The sonar faces away from that travel: it neither holds nor slows it.
 static bool backingActive = false;
@@ -221,8 +238,13 @@ static const char* parkingHoldReason = nullptr;
 static bool stationStep = false;                    // LiDAR walls are the station's: no wall alignment
 static bool stationWallAhead = false;               // the sonar faces the station wall
 static int32_t stationStepsBeyondLeg = 0;           // straight travel toward that wall after this leg
+// Leaving a parking spot for the hallway centre (2026-11-18): straight travel after
+// this leg before the route turns, or -1 on every other step.
+static int32_t leavingStepsBeyondLeg = -1;
 static char legNotice[40] = "";
 static unsigned long legNoticeSentMs = 0;
+static char tripNoticePrefix[16] = "";
+static unsigned long tripNoticeSentMs = 0;
 static void serviceLegReport();
 static bool surveyPassActive = false;               // a low-power hold's periodic survey
 static unsigned long lastSurveyPassMs = 0;
@@ -277,6 +299,10 @@ static volatile bool smsWorkerBusy = false;
 static volatile bool modemServiceBusy = false;
 static volatile bool modemReadyFlag = false;
 static volatile bool modemWorkerStarted = false;
+// For the phone's general status (2026-11-19), sent in [PARTS ...]: R registered, N answering
+// without a network, X not answering, ? not tried yet. Telemetry only; SMS still uses
+// modemReadyFlag.
+static volatile char modemPartCode = '?';
 static portMUX_TYPE smsMux = portMUX_INITIALIZER_UNLOCKED;
 static constexpr uint32_t SMS_SPACING_MS = 20000UL;
 static constexpr uint32_t SMS_WINDOW_MS = 600000UL;
@@ -1027,6 +1053,13 @@ static void reportRobotStatus() {
                     heading.headingReady(millis()) ? 1 : 0, lroundf(heading.heading() * 100.0f),
                     walls ? 1 : 0, lroundf(rawWall * 100.0f));
   reportRunSaved();
+  // The phone's general status (owner, 2026-11-19): SIM module, motor step outputs and
+  // load cell. Telemetry only, like the rest of this reply; it never grants motion.
+  float partLoadKg = 0.0f;
+  uint32_t partLoadSequence = 0;
+  const bool partLoadValid = getLoadCellSample(partLoadKg, partLoadSequence);
+  ESP_Serial.printf("[PARTS SIM=%c MOT=%d LOAD=%d]\n", (char)modemPartCode,
+                    (stepper1 && stepper2) ? 1 : 0, partLoadValid ? 1 : 0);
   if (garbyState == GarbyState::TESTING) ESP_Serial.println("[TESTING]");
   else if (routeFaultLatched) ESP_Serial.println("[ROUTE FAULT]");
   else if (outboundComplete) ESP_Serial.println("[OUTBOUND COMPLETE]");
@@ -1433,6 +1466,7 @@ static void processESPMessage(const String& espMsg) {
       // A new Pi process restarts A at zero. Only rear evidence is reset; the
       // continuous gyro frame and route/checkpoint remain intact.
       heading.resetRearEvidence();
+      heading.resetCentreEvidence();
       noteBridgeRx();
       bridgeLinkObserved = bridgeLinkUp = true;
       observeNotice(linkMonitor, 'U', (uint32_t)millis());
@@ -1516,10 +1550,17 @@ static void processESPMessage(const String& espMsg) {
     if (espMsg == "[RESET]" || espMsg.startsWith("[RESET:")) {
       noteBridgeRx();
       const bool correlated = espMsg != "[RESET]";
+      // [RESET:<id>:B] (owner, 2026-11-19 evening: "if garby was on the disposal/collection
+      // area, the return to base was not available yet the status says that garby was at
+      // collection area"): the Pi's route-place record says the robot is parked at the
+      // collection point (B) while this controller is IDLE, after an emergency stop, a
+      // release or a power cycle there. The Pi sends it only then; the request is the
+      // operator's deliberate Return to base. Over an OUTBOUND COMPLETE it is a plain return.
+      const bool parkedAtB = correlated && espMsg.endsWith(":B]");
       String id;
       if (correlated) {
         if (!espMsg.endsWith("]")) return;
-        id = espMsg.substring(7, espMsg.length() - 1);
+        id = espMsg.substring(7, espMsg.length() - (parkedAtB ? 3 : 1));
         // Millisecond epoch IDs fit in 16 decimal digits. Validate each digit
         // without truncating the value into the ESP32's 32-bit unsigned long.
         if (id.length() == 0 || id.length() > 16) return;
@@ -1548,6 +1589,43 @@ static void processESPMessage(const String& espMsg) {
       if ((garbyState == GarbyState::RETURNING || garbyState == GarbyState::REVERSING) &&
           !routeFaultLatched) {
         if (correlated) sendResetOutcome(id, ResetOutcome::FAILED);
+        ESP_Serial.println(ACK_MSG);
+        return;
+      }
+      if (parkedAtB && !(garbyState == GarbyState::RUNNING && outboundComplete && !routeFaultLatched)) {
+        // Only a stationary IDLE controller with working motors and a ready link takes it.
+        // Anything else is refused with no side effect: unlike a plain [RESET:<id>], it never
+        // stops or faults a route in progress (a stale place on the Pi must not do that).
+        const bool idle = garbyState == GarbyState::IDLE && !motorsRunning() && !routeFaultLatched &&
+                          !resetQueued && stepper1 && stepper2 && manualStartConnectionReady();
+        if (!idle) {
+          // No "[RETURN REJECTED]": the Pi reads that as a route fault, and nothing faulted.
+          resetRequestId = id;
+          resetOutcome = ResetOutcome::FAILED;
+          sendResetOutcome(id, resetOutcome);
+          ESP_Serial.println(ACK_MSG);
+          return;
+        }
+        shouldStop = true;
+        linkFaultActive = true;
+        resetGoEvidence();
+        resetRequestId = id;
+        resetOutcome = ResetOutcome::ACTIVE;
+        // Parked at the collection point again, as at OUTBOUND COMPLETE (and after the
+        // reverse of a return), with the return queued: the RUNNING branch turns it into
+        // RETURNING behind every motion gate. No saved route point or RunStart place applies.
+        routeResume.endRoute();
+        routeResume.discard();
+        discardRunCheckpoint();
+        movingForward = false;
+        returnComplete = false;
+        outboundComplete = true;
+        garbyState = GarbyState::RUNNING;
+        resetQueued = true;
+        // As a manual start: the operator chose this run, and the next cycle may start itself.
+        operatorManualStartRequired = false;
+        sendResetOutcome(id, ResetOutcome::ACTIVE);
+        Serial.println("[RESET] Return to base from the collection point (idle there) queued");
         ESP_Serial.println(ACK_MSG);
         return;
       }
@@ -1792,6 +1870,7 @@ static bool sonarClearForResume() {
   if (testBypassesSonar()) return true;
   if (backingActive) return true;  // it faces away from a backing move
   if (!operatorSonarEnabled) return true;
+  if (sonarLeftOut()) return true;  // only the long hallway run waits for the sonar
   if (frontObstacleDetected()) return false;
   if (spinSonarCheck) return true;
   return frontDistanceFresh() && latestFrontDistance() >= ULTRASONIC_CLEAR_DISTANCE_CM;
@@ -1979,7 +2058,7 @@ bool movementGate(bool isNudgeEnabled) {
   // is the only sensor below the LiDAR plane. No echo counts as a sample, so
   // this only waits for a ping that is already due.
   const unsigned long sampleWaitStarted = millis();
-  while (operatorSonarEnabled && !testBypassesSonar() && !frontDistanceFresh() &&
+  while (operatorSonarEnabled && !testBypassesSonar() && !sonarLeftOut() && !frontDistanceFresh() &&
          millis() - sampleWaitStarted < ULTRASONIC_SAMPLE_MAX_AGE_MS) {
     pollESP();
     serviceUltrasonic();
@@ -1990,17 +2069,40 @@ bool movementGate(bool isNudgeEnabled) {
   return waitUntilMotionPermitted("before motion");
 }
 
+// The long hallway run is the one straight that centres on the walls (pointsRun.ino
+// LONG_HALLWAY and the reverse run's way back over it). Only it lets the sonar hold
+// a route (owner, 2026-11-19; sonarHallwayRun).
+struct SonarHallwayScope {
+  explicit SonarHallwayScope(bool on) : previous(sonarHallwayRun) { sonarHallwayRun = on; }
+  ~SonarHallwayScope() { sonarHallwayRun = previous; }
+  bool previous;
+};
+
 bool safeMoveDistance(int32_t steps, bool isADJ, bool isNudgeEnabled) {
+  SonarHallwayScope sonar(isNudgeEnabled && !isADJ);
   if (!movementGate(isNudgeEnabled)) return false;
   return moveDistance(steps, isADJ, isNudgeEnabled);
 }
 
-bool safeTurnLeft(float degrees, bool alignAfter) {
-  return turnLeft(degrees, alignAfter);  // the turn waits for its own fresh clearance
+// The leaving straight to the hallway centre (owner, 2026-11-20: "instead of having the step
+// for it with 8200 let's just make the lidar work for it"). driveStraight ends this one where
+// the LiDAR puts the centre (HeadingControl LEAVING_CENTRE_*). Every gate is the ordinary
+// straight's: fresh GO, no STOP, heading feedback.
+static bool centreLedStraight = false;
+bool driveToHallwayCentre(int32_t maxSteps) {
+  struct Scope {
+    Scope() { centreLedStraight = true; }
+    ~Scope() { centreLedStraight = false; }
+  } scope;
+  return safeMoveDistance(maxSteps, false, false);
 }
 
-bool safeTurnRight(float degrees, bool alignAfter) {
-  return turnRight(degrees, alignAfter);
+bool safeTurnLeft(float degrees, bool alignAfter, bool rearLed) {
+  return turnLeft(degrees, alignAfter, rearLed);  // the turn waits for its own fresh clearance
+}
+
+bool safeTurnRight(float degrees, bool alignAfter, bool rearLed) {
+  return turnRight(degrees, alignAfter, rearLed);
 }
 
 void fullReset(bool returnSucceeded) {
@@ -2139,6 +2241,17 @@ static bool commandWheelTargets(long target1, long target2) {
 // rule of the old step turns still applies between and inside spins.
 enum class SpinResult : uint8_t { REACHED, WRONG_WAY, DATA_LOST, STEP_LIMIT, HALTED, FAILED };
 
+// LiDAR-led route turns (owner, 2026-11-19 evening; HeadingControl TURN_LIDAR_*). Which walls
+// say where a turn ends: the hallway's side walls (W lines) for an ordinary route turn, the
+// parking wall behind (D lines) for the turn before a backing step, none for Developer tests.
+enum class TurnLead : uint8_t { NONE, HALLWAY, REAR };
+struct WallLead {
+  TurnLead kind = TurnLead::NONE;
+  float commandedDeg = 0.0f;  // the route's heading: the walls may move the stop this far
+  float targetDeg = 0.0f;     // where the walls last said square is (valid once updates > 0)
+  uint8_t updates = 0;        // scans that moved the stop, over the whole turn
+};
+
 // The bridge adds the LiDAR turn-sweep clearance (P frame T=) to its GO
 // decision only between these notices. GO evidence received before
 // [TURN:START] ignored that clearance, so the turn needs fresh confirmations.
@@ -2171,7 +2284,8 @@ struct SpinInProgress {
 // follow keeps surveying).
 #define SPIN_SURVEY_WAIT_MS 2500UL
 static void waitForSpinSurvey() {
-  if (!operatorSonarEnabled || testBypassesSonar() || operatorEmergencyLatched || stationWallAhead) return;
+  if (!operatorSonarEnabled || testBypassesSonar() || sonarLeftOut() || operatorEmergencyLatched ||
+      stationWallAhead) return;
   const uint32_t since = (uint32_t)millis();
   while (sonarSweep.spinClearance(since, (uint32_t)millis()) == SonarSweep::Spin::UNKNOWN &&
          (uint32_t)millis() - since < SPIN_SURVEY_WAIT_MS) {
@@ -2224,16 +2338,39 @@ static bool waitSpinStopped() {
   return true;
 }
 
-// One spin in place toward the target, stopping on the MPU heading.
-static SpinResult spinToward(float targetDeg, uint32_t maxSpeedHz) {
+// The newest scan of the walls that lead this turn, acquired at or after sinceMs: the
+// heading (gyro frame) at which the robot is square to them. False without one.
+static bool leadWallAxis(TurnLead kind, uint32_t sinceMs, uint32_t now, float* axisDeg,
+                         uint32_t* acquisition) {
+  if (kind == TurnLead::HALLWAY) return heading.wallAxisSince(sinceMs, now, axisDeg, acquisition);
+  if (kind == TurnLead::REAR) {
+    HeadingControl::RearView view;
+    if (!heading.rearViewSince(sinceMs, now, &view)) return false;
+    *axisDeg = view.axisDeg;
+    *acquisition = view.acquisition;
+    return true;
+  }
+  return false;
+}
+
+// One spin in place toward the target, stopping on the MPU heading. With a wall lead, the
+// last TURN_LIDAR_WINDOW_DEG before the commanded heading turn slowly and each fresh scan of
+// the leading walls moves the stop to where they say square is (at most
+// TURN_ALIGN_MAX_CORRECTION_DEG from the command); lead->targetDeg returns it.
+static SpinResult spinToward(float targetDeg, uint32_t maxSpeedHz, WallLead* lead = nullptr) {
   SpinInProgress spinning;
   const float startHeading = heading.heading();
   const float startError = targetDeg - startHeading;
   const int dir = startError > 0.0f ? 1 : -1;  // + = left
   const long start1 = stepper1->getCurrentPosition();
   const long start2 = stepper2->getCurrentPosition();
-  const float stepLimit = fabsf(startError) * heading.stepsPerDeg() *
-                          HeadingControl::TURN_STEP_LIMIT_FACTOR + 300.0f;
+  const bool walls = lead != nullptr && lead->kind != TurnLead::NONE;
+  // The walls may carry the stop up to TURN_ALIGN_MAX_CORRECTION_DEG past the command.
+  const float stepLimit = (fabsf(startError) +
+                           (walls ? HeadingControl::TURN_ALIGN_MAX_CORRECTION_DEG : 0.0f)) *
+                          heading.stepsPerDeg() * HeadingControl::TURN_STEP_LIMIT_FACTOR + 300.0f;
+  bool windowOpen = false, haveScan = false;
+  uint32_t windowSinceMs = 0, lastScan = 0;
   FastAccelStepper* left = heading.leftMotor();
   FastAccelStepper* right = heading.rightMotor();
   uint32_t speed = heading.turnProfileSpeed(fabsf(startError),
@@ -2287,14 +2424,38 @@ static SpinResult spinToward(float targetDeg, uint32_t maxSpeedHz) {
       result = SpinResult::STEP_LIMIT;
       break;
     }
+    if (walls) {
+      // The walls decide where the turn ends; the gyro carries the heading between scans.
+      if (!windowOpen && (lead->commandedDeg - heading.turnHeadingNow()) * dir <=
+                             HeadingControl::TURN_LIDAR_WINDOW_DEG) {
+        windowOpen = true;
+        windowSinceMs = now;  // a scan smeared by the fast part of the spin is not used
+      }
+      float axis = 0.0f;
+      uint32_t acquisition = 0;
+      if (windowOpen && leadWallAxis(lead->kind, windowSinceMs, now, &axis, &acquisition) &&
+          (!haveScan || acquisition != lastScan)) {
+        haveScan = true;
+        lastScan = acquisition;
+        const float square = lead->commandedDeg + HeadingControl::wrap180(axis - lead->commandedDeg);
+        if (fabsf(square - lead->commandedDeg) <= HeadingControl::TURN_ALIGN_MAX_CORRECTION_DEG) {
+          targetDeg = square;
+          lead->targetDeg = square;
+          if (lead->updates < 255) ++lead->updates;
+        }
+      }
+    }
     const float remainingDeg = (targetDeg - heading.turnHeadingNow()) * dir;
     if (remainingDeg <= HeadingControl::TURN_STOP_DEG) break;
     // Until a turn proves which motor is left, creep for the first degrees: a
     // wrong guess then backs off about 1 degree instead of an 8-degree jerk.
     const bool sideUnproven = !heading.turnSideConfirmed() &&
                               turned < HeadingControl::TURN_WRONG_WAY_DEG;
-    const uint32_t wanted = heading.turnProfileSpeed(remainingDeg,
+    uint32_t wanted = heading.turnProfileSpeed(remainingDeg,
         sideUnproven ? HeadingControl::TURN_CORRECTION_SPEED_HZ : maxSpeedHz, ACCELERATION);
+    // Slow enough near the walls for each LiDAR scan to see them about 2 degrees apart.
+    if (windowOpen && wanted > HeadingControl::TURN_LIDAR_SPEED_HZ)
+      wanted = HeadingControl::TURN_LIDAR_SPEED_HZ;
     // The faster developer setting uses the approach profile too. Bound its
     // updates to 50 Hz instead of repeatedly rebuilding both stepper ramps.
     // Heading/stop/lease checks above still run on every loop iteration.
@@ -2507,7 +2668,7 @@ static AlignResult alignToWalls(float gyroTargetDeg, float* beforeDeg, float* af
       if (corrected) return AlignResult::CORRECTED;
       return measured == 0 ? AlignResult::NO_WALLS : AlignResult::INCONSISTENT;
     }
-    if (fabsf(axis - gyroTargetDeg) > HeadingControl::ALIGN_MAX_CORRECTION_DEG) {
+    if (fabsf(axis - gyroTargetDeg) > HeadingControl::TURN_ALIGN_MAX_CORRECTION_DEG) {
       return corrected ? AlignResult::CORRECTED : AlignResult::INCONSISTENT;
     }
     const float residual = heading.heading() - axis;
@@ -2529,9 +2690,12 @@ static AlignResult alignToWalls(float gyroTargetDeg, float* beforeDeg, float* af
 }
 
 // alignAfter: check the result against two wall scans and adopt the measured
-// hallway direction (every route turn). The pre-run sidestep's first spin, which
-// ends 35 degrees off the walls on purpose, skips it.
-static bool rotateToHeading(float targetDeg, float commandedDeg, bool alignAfter = true) {
+// hallway direction (every ordinary route turn). Since 2026-11-19 evening the walls also
+// lead the spin itself (TurnLead): the hallway walls when alignAfter, the parking wall when
+// rearLed (the turn before a backing step), none for a Developer test. A station turn
+// (reverse run) skips both.
+static bool rotateToHeading(float targetDeg, float commandedDeg, bool alignAfter = true,
+                            bool rearLed = false) {
   if (!stepper1 || !stepper2) return false;
   heading.attach(stepper1, stepper2);
   commandServoTracked(DEFAULT_VIEW);
@@ -2539,6 +2703,10 @@ static bool rotateToHeading(float targetDeg, float commandedDeg, bool alignAfter
   const float startHeading = heading.heading();
   const long start1 = stepper1->getCurrentPosition();
   const long start2 = stepper2->getCurrentPosition();
+  WallLead walls;
+  walls.kind = developerExecuting ? TurnLead::NONE
+             : rearLed ? TurnLead::REAR : alignAfter ? TurnLead::HALLWAY : TurnLead::NONE;
+  walls.commandedDeg = walls.targetDeg = targetDeg;
   bool flipped = false, clean = true;
   uint8_t passes = 0, spins = 0;
   while (passes < HeadingControl::TURN_MAX_PASSES) {
@@ -2546,6 +2714,8 @@ static bool rotateToHeading(float targetDeg, float commandedDeg, bool alignAfter
     const float frameBeforeGate = heading.routeTarget();
     if (!waitUntilMotionPermitted("during turn")) return false;
     targetDeg += heading.routeTarget() - frameBeforeGate;
+    walls.commandedDeg += heading.routeTarget() - frameBeforeGate;
+    walls.targetDeg += heading.routeTarget() - frameBeforeGate;
     if (!waitForTurnHeading(HeadingControl::MPU_WAIT_MS)) {
       if (resetQueued || routeFaultLatched) return false;
       if (shouldStop || !pathCommandFresh()) continue;
@@ -2555,6 +2725,8 @@ static bool rotateToHeading(float targetDeg, float commandedDeg, bool alignAfter
       // A post-outage wall check may have corrected the route frame: the turn's
       // target moves with it.
       targetDeg += heading.routeTarget() - frameBefore;
+      walls.commandedDeg += heading.routeTarget() - frameBefore;
+      walls.targetDeg += heading.routeTarget() - frameBefore;
       clean = false;
       continue;
     }
@@ -2563,7 +2735,10 @@ static bool rotateToHeading(float targetDeg, float commandedDeg, bool alignAfter
     const uint32_t maxSpeed = developerExecuting ? TEST_SPEED_HZ : (passes == 0 || fabsf(error) > 10.0f)
         ? HeadingControl::TURN_MAX_SPEED_HZ : HeadingControl::TURN_CORRECTION_SPEED_HZ;
     ++spins;
-    const SpinResult result = spinToward(targetDeg, maxSpeed);
+    const uint8_t wallUpdatesBefore = walls.updates;
+    const SpinResult result = spinToward(targetDeg, maxSpeed, &walls);
+    // Where the walls said square is stays the target for the next pass too.
+    if (walls.updates != wallUpdatesBefore) targetDeg = walls.targetDeg;
     if (result == SpinResult::HALTED) {
       if (developerEndsOnHold("TEST_TIMEOUT")) return false;  // a test never re-spins
       continue;  // the hold above owns the wait
@@ -2623,42 +2798,48 @@ static bool rotateToHeading(float targetDeg, float commandedDeg, bool alignAfter
   }
   float wallBefore = 0.0f, wallAfter = 0.0f;
   if (!alignAfter) {
-    ESP_Serial.printf("[HEADING TURN cmd=%+.1f gyro=%+.1f err=%+.2f align=SKIP spins=%u]\n",
-                      commandedDeg, gyroTurned, finalError, (unsigned)spins);
+    // lidar = scans of the leading walls (the parking wall before a backing step) that moved
+    // the stop; the parking squares to two still scans of that wall next.
+    ESP_Serial.printf("[HEADING TURN cmd=%+.1f gyro=%+.1f err=%+.2f lidar=%u align=SKIP spins=%u]\n",
+                      commandedDeg, gyroTurned, finalError, (unsigned)walls.updates, (unsigned)spins);
     return !resetQueued && !routeFaultLatched;
   }
   responsiveDelay(HeadingControl::TURN_SETTLE_MS);
   const AlignResult align = alignToWalls(targetDeg, &wallBefore, &wallAfter);
-  // Commanded vs achieved. "gyro" is what the MPU measured; "wall_before" is how
-  // far the walls say the robot was from the hallway direction when the gyro
-  // called the turn done, and "wall_after" what remained after the correction.
-  Serial.printf("[HEADING] TURN commanded %+.1f: gyro turned %+.1f (error %+.2f), walls %s "
-                "%+.2f -> %+.2f deg, %u spin(s), %.1f steps/deg\n",
-                commandedDeg, gyroTurned, finalError, alignText(align), wallBefore, wallAfter,
-                (unsigned)spins, heading.stepsPerDeg());
-  ESP_Serial.printf("[HEADING TURN cmd=%+.1f gyro=%+.1f err=%+.2f align=%s wall_before=%+.2f "
+  // Commanded vs achieved. "gyro" is what the MPU measured; "lidar" how many wall scans led
+  // the end of the spin; "wall_before" is how far two still scans say the robot was from the
+  // hallway direction when the spin stopped, and "wall_after" what remained after any
+  // correction.
+  Serial.printf("[HEADING] TURN commanded %+.1f: gyro turned %+.1f (error %+.2f), %u wall scan(s) "
+                "led it, walls %s %+.2f -> %+.2f deg, %u spin(s), %.1f steps/deg\n",
+                commandedDeg, gyroTurned, finalError, (unsigned)walls.updates, alignText(align),
+                wallBefore, wallAfter, (unsigned)spins, heading.stepsPerDeg());
+  ESP_Serial.printf("[HEADING TURN cmd=%+.1f gyro=%+.1f err=%+.2f lidar=%u align=%s wall_before=%+.2f "
                     "wall_after=%+.2f spins=%u side=%s spd=%.1f]\n",
-                    commandedDeg, gyroTurned, finalError, alignText(align), wallBefore, wallAfter,
-                    (unsigned)spins, heading.motor1IsLeft() ? "M1L" : "M1R", heading.stepsPerDeg());
+                    commandedDeg, gyroTurned, finalError, (unsigned)walls.updates, alignText(align),
+                    wallBefore, wallAfter, (unsigned)spins, heading.motor1IsLeft() ? "M1L" : "M1R",
+                    heading.stepsPerDeg());
   return align != AlignResult::FAILED && !resetQueued && !routeFaultLatched;
 }
 
-bool turnLeft(float degrees, bool alignAfter) {
+bool turnLeft(float degrees, bool alignAfter, bool rearLed) {
   if (!stepper1 || !stepper2 || !(degrees > 0.0f)) return false;
   TurnSegmentNotice notice;
   if (!movementGate(false)) return false;
   heading.addTurn(degrees);
   routeResume.commitTurn();
-  return rotateToHeading(heading.routeTarget(), degrees, alignAfter && !stationStep);
+  return rotateToHeading(heading.routeTarget(), degrees, alignAfter && !stationStep,
+                         rearLed && !stationStep);
 }
 
-bool turnRight(float degrees, bool alignAfter) {
+bool turnRight(float degrees, bool alignAfter, bool rearLed) {
   if (!stepper1 || !stepper2 || !(degrees > 0.0f)) return false;
   TurnSegmentNotice notice;
   if (!movementGate(false)) return false;
   heading.addTurn(-degrees);
   routeResume.commitTurn();
-  return rotateToHeading(heading.routeTarget(), -degrees, alignAfter && !stationStep);
+  return rotateToHeading(heading.routeTarget(), -degrees, alignAfter && !stationStep,
+                         rearLed && !stationStep);
 }
 
 // A spin to an absolute heading that is not a route turn (pre-run centring). The
@@ -2761,13 +2942,14 @@ bool resumeRouteHeading(uint32_t reanchorsAtStop) {
 
 // A route turn interrupted after its angle entered the route frame: spin to that
 // target (the remaining angle), then align to the walls as every turn does.
-bool resumeRouteTurn(bool alignAfter) {
+bool resumeRouteTurn(bool alignAfter, bool rearLed) {
   if (!stepper1 || !stepper2) return false;
   TurnSegmentNotice notice;
   if (!movementGate(false)) return false;
   routeResume.commitTurn();
   const float target = heading.routeTarget();
-  return rotateToHeading(target, HeadingControl::wrap180(target - heading.heading()), alignAfter && !stationStep);
+  return rotateToHeading(target, HeadingControl::wrap180(target - heading.heading()),
+                         alignAfter && !stationStep, rearLed && !stationStep);
 }
 
 // ============================================================
@@ -2781,31 +2963,51 @@ bool resumeRouteTurn(bool alignAfter) {
 // uses the STATION bit, while fresh, to leave the station's walls out of its
 // LiDAR holds. It is telemetry: it grants nothing, and when it stops arriving
 // the Pi is back on its ordinary rules.
+static void reportTripPosition(unsigned long now) {
+  tripNoticeSentMs = now;
+  if (!stepper1 || !stepper2) return;
+  const int16_t position = routeResume.tripPosition(stepper1->getCurrentPosition(),
+                                                    stepper2->getCurrentPosition());
+  if (position >= 0) ESP_Serial.printf("%s%d]\n", tripNoticePrefix, (int)position);
+}
+
 void routeLegBegin(uint8_t route, bool reverse, uint8_t index, uint8_t count, RouteOp op,
-                   uint8_t flags, int32_t wallAheadStepsBeyond) {
+                   uint8_t flags, int32_t wallAheadStepsBeyond, int32_t leavingStepsBeyond) {
   static const char OPS[] = {'B', 'S', 'H', 'L', 'R', 'K'};  // K = backing (reverse parking)
   stationStep = (flags & STEP_STATION) != 0;
   stationWallAhead = (flags & (reverse ? STEP_WALL_AHEAD_REV : STEP_WALL_AHEAD_FWD)) != 0;
   stationStepsBeyondLeg = wallAheadStepsBeyond > 0 ? wallAheadStepsBeyond : 0;
+  // Only a forward straight of a forward run can be a leaving step.
+  const bool straight = op == RouteOp::BUMPS || op == RouteOp::STRAIGHT || op == RouteOp::LONG_HALLWAY;
+  leavingStepsBeyondLeg = (!reverse && straight && stationStep && !stationWallAhead &&
+                           leavingStepsBeyond >= 0) ? leavingStepsBeyond : -1;
   snprintf(legNotice, sizeof(legNotice), "[LEG:%c%c:%u/%u:%c:%u]",
            route == RouteResume::RETURN ? 'R' : 'O', reverse ? 'B' : 'F', (unsigned)index,
            (unsigned)count, OPS[(uint8_t)op < sizeof(OPS) ? (uint8_t)op : 1], (unsigned)flags);
   ESP_Serial.println(legNotice);
   legNoticeSentMs = millis();
+  snprintf(tripNoticePrefix, sizeof(tripNoticePrefix), "[TRIP:%c%c:%u:",
+           route == RouteResume::RETURN ? 'R' : 'O', reverse ? 'B' : 'F', (unsigned)index);
+  reportTripPosition(legNoticeSentMs);
 }
 
 void routeLegEnd() {
   stationStep = stationWallAhead = false;
   stationStepsBeyondLeg = 0;
+  leavingStepsBeyondLeg = -1;
   if (legNotice[0] == '\0') return;
   legNotice[0] = '\0';
   ESP_Serial.println("[LEG:0]");
 }
 
 static void serviceLegReport() {
-  if (legNotice[0] == '\0' || millis() - legNoticeSentMs < 2000UL) return;
-  legNoticeSentMs = millis();
-  ESP_Serial.println(legNotice);
+  if (legNotice[0] == '\0') return;
+  const unsigned long now = millis();
+  if (now - legNoticeSentMs >= 2000UL) {
+    legNoticeSentMs = now;
+    ESP_Serial.println(legNotice);
+  }
+  if (now - tripNoticeSentMs >= 1000UL) reportTripPosition(now);
 }
 
 // The nearest the station wall can read on the forward sonar right now, less a
@@ -2819,6 +3021,25 @@ static float stationWallFloorCm() {
   if (left < 0) return -1.0f;
   return (float)(left + stationStepsBeyondLeg) / HeadingControl::STEPS_PER_CM +
          SonarSweep::STATION_PARK_GAP_CM - SonarSweep::STATION_SONAR_MARGIN_CM;
+}
+
+// Leaving a parking spot (2026-11-18, owner: "you will not go forward and crash to
+// that wall since it will take a turn after going at the center"). How far ahead
+// of the sonar an echo can still be driven into before the route turns: the travel
+// left on this leg and the straights after it, LEAVING_SONAR_MARGIN_CM, and the
+// travel since an echo `ageMs` old at no more than MAX_SPEED. Negative on every
+// other step, or with no straight in progress: the ordinary rule holds.
+static float leavingSonarCmPerMs() {
+  return (float)MAX_SPEED / HeadingControl::STEPS_PER_CM * 0.001f;
+}
+
+static float leavingHorizonCm(uint32_t ageMs) {
+  if (leavingStepsBeyondLeg < 0 || spinSonarCheck || !stepper1 || !stepper2) return -1.0f;
+  const int32_t left = routeResume.legLeft(stepper1->getCurrentPosition(),
+                                           stepper2->getCurrentPosition());
+  if (left < 0) return -1.0f;
+  return (float)(left + leavingStepsBeyondLeg) / HeadingControl::STEPS_PER_CM +
+         LEAVING_SONAR_MARGIN_CM + leavingSonarCmPerMs() * (float)ageMs;
 }
 
 // Reverse run: a spin to an absolute heading of the route frame, with the turn
@@ -2851,136 +3072,82 @@ void finishReverseRun(uint8_t route) {
 }
 
 // ============================================================
-// PRE-RUN CENTRING (2026-11-12, the owner's idea)
+// START OF A LONG HALLWAY RUN (owner, 2026-11-19 evening)
 // ============================================================
-// Before the long hallway run the robot stands still and the LiDAR walls put it
-// on the hallway's centre line and axis: the straight then starts with nothing to
-// correct, and its own centring (which engages at 5 cm) does not weave down the
-// hallway correcting a start error. A turn that came out a few degrees or a first
-// leg that ended off centre is fixed here, standing still, where it costs least.
-struct HallwayFix {
-  float lateralCm = 0.0f;   // + = left of centre
-  float axisDeg = 0.0f;     // hallway direction, gyro frame
-  float widthCm = 0.0f;
-};
-
-// Two independent wall scans taken while standing still: both walls and the
-// hallway heading present, a plausible width, agreeing within PRECENTER_AGREE_CM
-// and ALIGN_AGREE_DEG. 1 = measured, 0 = no usable walls, -2 = stop requested.
-static int measureHallwayFix(HallwayFix* out) {
-  const uint32_t since = (uint32_t)millis();
-  HeadingControl::WallView first;
-  bool haveFirst = false;
-  while ((uint32_t)millis() - since < HeadingControl::PRECENTER_WAIT_MS) {
-    pollESP();
-    serviceUltrasonic();
-    serviceBridgeRecovery();
-    enforcePathWatchdog();
-    if (resetQueued || routeFaultLatched) return -2;
-    HeadingControl::WallView view;
-    if (heading.wallViewSince(since, (uint32_t)millis(), &view) && view.both() &&
-        view.hasHeading() && view.widthCm() >= HeadingControl::WIDTH_MIN_CM &&
-        view.widthCm() <= HeadingControl::WIDTH_MAX_CM &&
-        (!haveFirst || view.acquisition != first.acquisition)) {
-      if (haveFirst &&
-          fabsf(view.lateralCm() - first.lateralCm()) <= HeadingControl::PRECENTER_AGREE_CM &&
-          fabsf(HeadingControl::wrap180(view.axisDeg() - first.axisDeg())) <=
-              HeadingControl::ALIGN_AGREE_DEG) {
-        out->lateralCm = 0.5f * (view.lateralCm() + first.lateralCm());
-        out->axisDeg = first.axisDeg() + 0.5f * HeadingControl::wrap180(view.axisDeg() - first.axisDeg());
-        out->widthCm = 0.5f * (view.widthCm() + first.widthCm());
-        return 1;
-      }
-      first = view;  // no pair yet, or it disagreed: the newest scan starts a new pair
-      haveFirst = true;
-    }
-    vTaskDelay(pdMS_TO_TICKS(2));
-  }
-  return 0;
-}
-
-// False only when the route must stop (reset, fault, a failed spin or move).
-// No usable walls is not an error: the straight's own centring remains.
-// *progressSteps = forward travel along the hallway the sidesteps used, which the
-// caller takes off the straight so the run still ends at its calibrated point.
-bool centerBeforeLongRun(int32_t* progressSteps) {
-  if (progressSteps) *progressSteps = 0;
+// "The motors was keep adjusting if the moving forward to the center hallway was more than
+// enough ... How about we run garby and while running, let's use the nudge to make it center
+// of the hallway." The stand-still sidesteps that put the robot on the centre line before the
+// run (centerBeforeLongRun, 2026-11-12) are gone: the straight's wall centring (HeadingControl
+// serviceCentering, stronger the nearer a wall) brings it there while it drives. What stays is
+// a still check that the robot is lined up with its hallway at all. On 2026-11-19 16:47-16:49
+// a route started away from its spot saw its walls 109 degrees off the route and drove on the
+// MPU into a wall, with front read-only on.
+// Since 2026-11-21 (owner: "Adjust itself to make sure garby was straight on its pathway
+// regardless if it was centered as long as it was straight. Nudge itself on the run to make it
+// centered, make use of lidars map reading", both routes) it also straightens itself there:
+// facing more than HALLWAY_STRAIGHT_DEG off the axis its walls give, it spins in place onto it
+// (full turn gates; a hold waits), at most HALLWAY_STRAIGHT_MAX_SPINS times, re-measuring the
+// walls after each spin. It never moves sideways.
+bool checkHallwayBeforeLongRun() {
   if (!stepper1 || !stepper2) return false;
-  const float theta = HeadingControl::PRECENTER_ANGLE_DEG * DEG_TO_RAD;
-  float distanceScale = 1.0f;     // actual/assumed wheel travel, learned from a sidestep
-  float previousLateral = 0.0f;
-  float previousScale = 1.0f;
-  bool moved = false;
-  for (uint8_t pass = 0; pass <= HeadingControl::PRECENTER_MAX_PASSES; ++pass) {
-    responsiveDelay(HeadingControl::TURN_SETTLE_MS);  // stand still before measuring
-    if (resetQueued || routeFaultLatched) return false;
-    HallwayFix fix;
-    const int measured = measureHallwayFix(&fix);
+  const float facing = HeadingControl::wrap180(heading.heading() - heading.routeTarget());
+  if (fabsf(facing) > HeadingControl::HALLWAY_START_MAX_ERROR_DEG) {
+    ESP_Serial.printf("[HEADING HALLWAY fault=FACING_OFF_ROUTE err=%+.1f]\n", facing);
+    Serial.println("[HEADING] Long hallway refused: the robot faces far off its route");
+    return false;
+  }
+  uint8_t spins = 0;
+  bool flipped = false;
+  while (true) {
+    responsiveDelay(HeadingControl::TURN_SETTLE_MS);  // both scans with the wheels at rest
+    if (resetQueued || routeFaultLatched || operatorEmergencyLatched) return false;
+    float axis = 0.0f;
+    const int measured = measureWallAxis(&axis, HeadingControl::HALLWAY_CHECK_WAIT_MS);
     if (measured == -2) return false;
     if (measured != 1) {
-      ESP_Serial.println(moved ? "[HEADING CENTER stop=NO_WALLS]" : "[HEADING CENTER skip=NO_WALLS]");
+      // No pair of agreeing walls (before or after a straightening spin): drive on the MPU, on
+      // the last axis measured; the nudge engages when walls appear.
+      ESP_Serial.println(measured == 0 ? "[HEADING HALLWAY walls=NONE]" : "[HEADING HALLWAY walls=UNSTABLE]");
       return true;
     }
-    const float offRoute = HeadingControl::wrap180(fix.axisDeg - heading.routeTarget());
-    if (fabsf(offRoute) > HeadingControl::ALIGN_MAX_CORRECTION_DEG) {
-      ESP_Serial.printf("[HEADING CENTER skip=WALLS_OFF_ROUTE walls=%+.1f]\n", offRoute);
+    const float offRoute = HeadingControl::wrap180(axis - heading.routeTarget());
+    if (fabsf(offRoute) > HeadingControl::TURN_ALIGN_MAX_CORRECTION_DEG) {
+      ESP_Serial.printf("[HEADING HALLWAY fault=WALLS_OFF_ROUTE walls=%+.1f]\n", offRoute);
+      Serial.println("[HEADING] Long hallway refused: the walls say the robot is not lined up with its hallway");
+      return false;
+    }
+    // The hallway's own direction becomes the route's, as after a turn's wall alignment.
+    heading.setRouteTarget(heading.routeTarget() + offRoute);
+    const float error = HeadingControl::wrap180(heading.heading() - heading.routeTarget());
+    if (fabsf(error) <= HeadingControl::HALLWAY_STRAIGHT_DEG ||
+        spins >= HeadingControl::HALLWAY_STRAIGHT_MAX_SPINS) {
+      exitLowPower();
+      ESP_Serial.printf("[HEADING HALLWAY ok walls=%+.2f hdg=%+.2f spins=%u]\n", offRoute, error,
+                        (unsigned)spins);
       return true;
     }
-    if (fabsf(fix.lateralCm) > HeadingControl::PRECENTER_MAX_CM) {
-      ESP_Serial.printf("[HEADING CENTER skip=OFFSET y=%+.1f w=%.0f]\n", fix.lateralCm, fix.widthCm);
-      return true;
+    ESP_Serial.printf("[HEADING HALLWAY straightening hdg=%+.2f]\n", error);
+    // A spin in place: the bridge requires the spin sweep (T=) clear until [TURN:END]. The gate
+    // may hold for minutes; the target is the route target after it, which follows any change
+    // of the heading frame, and the walls are measured again after the spin.
+    TurnSegmentNotice turn;
+    waitForSpinSurvey();
+    if (!movementGate(false)) return false;
+    serviceTurnSafety();
+    if (turnMustHalt() || !heading.sampleFresh((uint32_t)millis(), HeadingControl::TURN_DATA_TIMEOUT_MS)) continue;
+    exitLowPower();
+    const SpinResult result = spinToward(heading.routeTarget(), HeadingControl::TURN_CORRECTION_SPEED_HZ);
+    if (result == SpinResult::HALTED || result == SpinResult::DATA_LOST) continue;
+    if (result == SpinResult::WRONG_WAY) {
+      if (flipped || heading.turnSideConfirmed()) return false;
+      heading.swapTurnSides();
+      flipped = true;
+      continue;
     }
-    if (moved) {
-      // What the last sidestep achieved against what it asked for.
-      const float wanted = -previousLateral;
-      const float got = fix.lateralCm - previousLateral;
-      // Beyond the walls' noise it moved the wrong way, or hardly at all: a sign
-      // or calibration problem to find on the bench, never to keep correcting.
-      const bool wrongWay = (got * wanted < 0.0f && fabsf(got) > 1.5f) ||
-                            (fabsf(wanted) >= 6.0f && fabsf(got) < 0.25f * fabsf(wanted));
-      if (wrongWay) {
-        ESP_Serial.printf("[HEADING CENTER stop=WRONG_WAY y=%+.1f was=%+.1f]\n",
-                          fix.lateralCm, previousLateral);
-        return true;
-      }
-      if (fabsf(wanted) >= HeadingControl::PRECENTER_LEARN_MIN_CM && got * wanted > 0.0f) {
-        const float k = constrain(got / (wanted * previousScale), 0.5f, 2.0f);
-        distanceScale = 1.0f / k;
-        ESP_Serial.printf("[HEADING CENTER learn k=%.2f]\n", k);
-      }
-    }
-    heading.setRouteTarget(fix.axisDeg);
-    const float headingError = HeadingControl::wrap180(heading.heading() - fix.axisDeg);
-    ESP_Serial.printf("[HEADING CENTER pass=%u y=%+.1f hdg=%+.2f w=%.0f]\n",
-                      (unsigned)(pass + 1U), fix.lateralCm, headingError, fix.widthCm);
-    if (fabsf(fix.lateralCm) <= HeadingControl::PRECENTER_TOLERANCE_CM) {
-      // On the centre line: face the hallway if the turn left more than the
-      // alignment tolerance, then the straight starts with nothing to correct.
-      if (fabsf(headingError) > HeadingControl::ALIGN_TOLERANCE_DEG &&
-          !spinToHeading(fix.axisDeg, true)) {
-        return false;
-      }
-      ESP_Serial.printf("[HEADING CENTER done y=%+.1f sidesteps=%u]\n", fix.lateralCm, (unsigned)pass);
-      return true;
-    }
-    if (pass == HeadingControl::PRECENTER_MAX_PASSES) break;
-    // Sidestep toward the centre: + lateral (left of centre) turns right (-yaw).
-    const float side = fix.lateralCm > 0.0f ? -1.0f : 1.0f;
-    const float diagonalCm = fabsf(fix.lateralCm) / sinf(theta) * distanceScale;
-    const int32_t steps = (int32_t)lroundf(diagonalCm * HeadingControl::STEPS_PER_CM);
-    if (diagonalCm < HeadingControl::PRECENTER_MIN_MOVE_CM || steps < 50) break;
-    ESP_Serial.printf("[HEADING CENTER move=%s %.1fcm at %.0f deg]\n", side < 0.0f ? "R" : "L",
-                      diagonalCm, HeadingControl::PRECENTER_ANGLE_DEG);
-    if (!spinToHeading(fix.axisDeg + side * HeadingControl::PRECENTER_ANGLE_DEG, false)) return false;
-    if (!safeMoveDistance(steps, true, false)) return false;
-    if (!spinToHeading(fix.axisDeg, true)) return false;
-    if (progressSteps) *progressSteps += (int32_t)lroundf((float)steps * cosf(theta));
-    previousLateral = fix.lateralCm;
-    previousScale = distanceScale;
-    moved = true;
+    if (result != SpinResult::REACHED) return false;
+    heading.confirmTurnSides();
+    ++spins;
   }
-  ESP_Serial.println("[HEADING CENTER stop=PASSES]");
-  return true;
 }
 
 void emergencyStopMotors() {
@@ -3332,6 +3499,7 @@ void serviceUltrasonic() {
 
 bool frontObstacleDetected() {
   if (testBypassesSonar()) return false;
+  if (sonarLeftOut()) return false;  // a route move other than the long hallway run
   // Backing (reverse parking): the sonar looks the other way from the travel, so
   // nothing it sees can be driven into. The Pi's rear clearance holds the move.
   if (backingActive) return false;
@@ -3350,6 +3518,21 @@ bool frontObstacleDetected() {
   if (spinSonarCheck) {
     return sonarSweep.spinClearance(0, now) == SonarSweep::Spin::BLOCKED;
   }
+  // Leaving a parking spot for the hallway centre: the robot turns before the far
+  // wall. A confirmed echo holds only inside the travel left before that turn
+  // (leavingHorizonCm); the emergency distance always holds. The turn itself
+  // surveys its own spin circle first. 2026-11-18: the far wall used to stop the
+  // robot short of the centre of a narrow hallway (the 60 cm stop distance).
+  const float horizonNow = leavingHorizonCm(0);
+  if (horizonNow >= 0.0f) {
+    if (frontEmergencyActive) return true;
+    // A horizon at least the stop distance keeps the ordinary latch exactly.
+    const float forwardCm = min(frontDistance, latestFrontRawCm);
+    const float forwardHorizon = leavingHorizonCm(now - (uint32_t)lastFrontSampleMs);
+    const bool forward = frontObstacleLatched &&
+        (forwardHorizon >= ULTRASONIC_STOP_DISTANCE_CM || forwardCm < forwardHorizon);
+    return forward || sonarSweep.sideBlockingWithin(now, horizonNow, leavingSonarCmPerMs());
+  }
   // Once confirmed, remain fail-closed until confirmed clear samples arrive. An
   // echo within VERY_CLOSE_DISTANCE_CM latches on its own (recordFrontSample);
   // beyond it, ULTRASONIC_BLOCK_CONFIRM_SAMPLES consecutive forward echoes inside
@@ -3362,6 +3545,7 @@ bool frontObstacleDetected() {
 
 bool frontEmergencyObstacleDetected() {
   if (testBypassesSonar()) return false;
+  if (sonarLeftOut()) return false;
   if (backingActive) return false;
   if (stationWallAhead) return frontEmergencyActive && frontObstacleDetected();
   return operatorSonarEnabled && frontEmergencyActive;
@@ -3405,6 +3589,8 @@ static bool movePlain(long target1, long target2, const char* label,
                       uint32_t speed = MAX_SPEED) {
   HeadingSegmentNotice headingNotice(false);
   commandServoTracked(DEFAULT_VIEW);
+  const long start1 = stepper1->getCurrentPosition();
+  const long start2 = stepper2->getCurrentPosition();
   if (!setMoveSpeeds(speed, speed)) return false;
   if (!commandWheelTargets(target1, target2)) return false;
   movingForward = true;
@@ -3418,6 +3604,19 @@ static bool movePlain(long target1, long target2, const char* label,
       if (motionPermitted()) return false;  // permitted, yet the wheels refused
     }
   };
+  // 2026-11-19: wheels at rest short of the targets with nothing holding them
+  // continue toward the same targets (driveStraight has the same rule); a bench
+  // test still ends, and wheels that make no progress three times are a fault.
+  uint8_t stuckRestarts = 0;
+  int64_t shortAtRestart = INT64_MAX;
+  auto shortBy = [&]() -> int64_t {
+    return llabs((int64_t)target1 - stepper1->getCurrentPosition()) +
+           llabs((int64_t)target2 - stepper2->getCurrentPosition());
+  };
+  auto passedTarget = [](long start, long target, long current) {
+    return (target > start && current > target) || (target < start && current < target);
+  };
+  while (true) {
   while (motorsRunning()) {
     if (!serviceMotionProgress()) return false;
     pollESP();
@@ -3436,6 +3635,22 @@ static bool movePlain(long target1, long target2, const char* label,
       continue;
     }
     delay(1);
+  }
+    const int64_t left = shortBy();
+    if (left == 0) break;
+    // Recovery may finish missing travel, never undo an overshoot by reversing
+    // a route wheel. The route runner reports this unexpected endpoint as a fault.
+    if (passedTarget(start1, target1, stepper1->getCurrentPosition()) ||
+        passedTarget(start2, target2, stepper2->getCurrentPosition())) {
+      Serial.printf("[MOVE] %s passed a wheel target; refusing to reverse\n", label);
+      break;
+    }
+    if (developerExecuting || resetQueued || routeFaultLatched || operatorEmergencyLatched) break;
+    stuckRestarts = left < shortAtRestart ? 0 : (uint8_t)(stuckRestarts + 1U);
+    if (stuckRestarts >= 3) break;
+    shortAtRestart = left;
+    Serial.printf("[MOVE] %s stopped %lld steps short; continuing\n", label, (long long)left);
+    if (!resume()) return false;
   }
   movingForward = false;
   return stepper1->getCurrentPosition() == target1 &&
@@ -3460,10 +3675,66 @@ static bool driveStraight(int32_t steps, bool centering) {
   bool sonarSlowHold = false;
   bool realigned = false;
   unsigned long lastFusionReportMs = millis();
-  auto remaining = [&]() -> int32_t {
-    const int64_t travelled = ((int64_t)(stepper1->getCurrentPosition() - start1) +
-                               (int64_t)(stepper2->getCurrentPosition() - start2)) / 2;
-    return (int32_t)((int64_t)steps - travelled);
+  // The travel this straight ends at. A centre-led leaving straight (driveToHallwayCentre)
+  // moves it to where the LiDAR puts the hallway centre, never beyond `steps`.
+  const int32_t planned = steps;
+  int32_t goal = steps;
+  auto travelled = [&]() -> int32_t {
+    return (int32_t)(((int64_t)(stepper1->getCurrentPosition() - start1) +
+                      (int64_t)(stepper2->getCurrentPosition() - start2)) / 2);
+  };
+  auto remaining = [&]() -> int32_t { return goal - travelled(); };
+  // ---- leaving straight to the hallway centre (owner, 2026-11-20) ----
+  const bool centreLed = centreLedStraight && !centering;
+  const int32_t startMean = (int32_t)(((int64_t)start1 + (int64_t)start2) / 2);
+  HeadingControl::CentreGuide guide;
+  bool centreApproach = false, centreLimited = false;
+  auto wheelSpeed = [&]() -> uint32_t {
+    const int64_t s1 = stepper1->getCurrentSpeedInMilliHz(false), s2 = stepper2->getCurrentSpeedInMilliHz(false);
+    return (uint32_t)(((s1 < 0 ? -s1 : s1) + (s2 < 0 ? -s2 : s2)) / 2000);
+  };
+  // Steps to slow from `from` to `to` (steps/s) at ACCELERATION.
+  auto brakeSteps = [](uint32_t from, uint32_t to) -> int32_t {
+    if (from <= to) return 0;
+    return (int32_t)(((uint64_t)from * from - (uint64_t)to * to) / (2ULL * ACCELERATION));
+  };
+  // Where the cruise hands its last steps to the stepper ramp. A guided straight hands over
+  // only once it is about to stop at the speed it has, so the scans can move the stop until
+  // then; FINISH_STEPS is that distance from MAX_SPEED.
+  auto handOverSteps = [&]() -> int32_t {
+    if (!centreLed || !guide.confirmed()) return FINISH_STEPS;
+    const uint32_t speed = wheelSpeed();
+    const int32_t need = brakeSteps(speed, 0) + (int32_t)(speed / 20U);
+    return need < FINISH_STEPS ? need : FINISH_STEPS;
+  };
+  // Fold in the latest fresh C line; the confirmed centre as this straight's travel, never
+  // beyond `steps`.
+  auto centreTravel = [&](int32_t* out) -> bool {
+    if (!centreLed) return false;
+    const uint32_t now = (uint32_t)millis();
+    HeadingControl::CentreView view;
+    int32_t atScan = 0;
+    if (heading.centreViewSince(now - HeadingControl::WALL_MAX_AGE_MS, now, &view) &&
+        heading.meanPositionAt(view.scanMs, now, &atScan)) {
+      guide.addView(view.acquisition, atScan, view.offsetCm);
+    }
+    if (!guide.confirmed()) return false;
+    int64_t centre = (int64_t)guide.centrePosition() - startMean;
+    centreLimited = centre > planned;
+    if (centreLimited) centre = planned;
+    *out = (int32_t)(centre > INT32_MIN ? centre : INT32_MIN);
+    return true;
+  };
+  // The nearest travel the wheels can stop at from the speed they have: a target closer than
+  // this would make the stepper ramp drive them back.
+  auto earliestStop = [&]() -> int32_t { return travelled() + brakeSteps(wheelSpeed(), 0); };
+  // Wheels at rest or cruising: the goal is the centre, or the earliest stop when the centre is
+  // nearer than that (it then hands over at once). Never beyond `steps`.
+  auto serviceCentre = [&]() {
+    int32_t centre = 0;
+    if (!centreTravel(&centre)) return;
+    const int32_t earliest = earliestStop();
+    goal = centre >= earliest ? centre : (earliest < planned ? earliest : planned);
   };
   auto base1 = [&]() { return trimmedMotorSpeed(motionBaseSpeed, MOTOR1_TRIM_PCT); };
   auto base2 = [&]() { return trimmedMotorSpeed(motionBaseSpeed, MOTOR2_TRIM_PCT); };
@@ -3475,13 +3746,14 @@ static bool driveStraight(int32_t steps, bool centering) {
   auto startPhase = [&]() -> bool {
     enforcePathWatchdog();
     if (!motionPermitted()) return false;
+    serviceCentre();
     const int32_t left = remaining();
     if (left <= 0) return true;
     stepper1->setSpeedInHz(base1());
     stepper1->setAcceleration(ACCELERATION);
     stepper2->setSpeedInHz(base2());
     stepper2->setAcceleration(ACCELERATION);
-    if (left > FINISH_STEPS) {
+    if (left > handOverSteps()) {
       if (!motorsRunning()) resetMotionProgress();
       const auto result1 = stepper1->runForward();
       const auto result2 = stepper2->runForward();
@@ -3510,6 +3782,16 @@ static bool driveStraight(int32_t steps, bool centering) {
       if (motionPermitted()) return false;  // permitted, yet the wheels refused
     }
   };
+  // A centre-led straight first looks for the centre standing still (two agreeing scans, at
+  // most LEAVING_CENTRE_WAIT_MS); without them it sets off on its full amount and keeps looking.
+  if (centreLed) {
+    const unsigned long lookStarted = millis();
+    while (!guide.confirmed() && millis() - lookStarted < HeadingControl::LEAVING_CENTRE_WAIT_MS) {
+      responsiveDelay(10);
+      if (resetQueued || routeFaultLatched || operatorEmergencyLatched) return finish(false);
+      serviceCentre();
+    }
+  }
   if (!resume()) return finish(false);
 #if GARBY_VERBOSE_DIAGNOSTICS
   Serial.printf("[MOVE] Straight %ld steps, heading hold %s\n", (long)steps,
@@ -3517,6 +3799,14 @@ static bool driveStraight(int32_t steps, bool centering) {
 #endif
 
   unsigned long lastRequestTime = 0;
+  // 2026-11-19: a straight whose wheels came to rest with travel left over, with no
+  // reset, fault or operator stop, resumes that travel behind the same gates; it
+  // used to return false and latch a route fault. The owner's checks-on floor run
+  // (16:45:02) faulted that way at the very end of the long hallway, in the same
+  // second a LiDAR caution zone (GO:SLOW) began. Holds never end a route.
+  uint8_t restarts = 0, stuckRestarts = 0;
+  int32_t leftAtRestart = steps;
+  while (true) {
   while (motorsRunning()) {
     if (!serviceMotionProgress()) return finish(false);
     const unsigned long now = millis();
@@ -3560,9 +3850,36 @@ static bool driveStraight(int32_t steps, bool centering) {
       continue;
     }
 
+    // A centre-led straight: move the goal with each scan, and slow for its last
+    // LEAVING_CENTRE_SLOW_CM so the scans keep moving the stop (latched once near). In the final
+    // ramp a later scan still moves the ramp's target (walls that came into view only at speed),
+    // never closer than the wheels can brake (serviceCentre).
+    if (centreLed) {
+      int32_t centre = 0;
+      if (cruising) {
+        serviceCentre();
+      } else if (centreTravel(&centre) && centre >= earliestStop()) {
+        // In the ramp only the measured centre moves the target: never the earliest stop (it
+        // moves with the wheels), never beyond `steps`, never closer than they can brake.
+        const int32_t moved = centre - goal;
+        if (moved >= HeadingControl::LEAVING_CENTRE_RETARGET_STEPS ||
+            moved <= -HeadingControl::LEAVING_CENTRE_RETARGET_STEPS) {
+          goal = centre;
+          const int32_t rest = remaining();
+          if (!commandWheelTargets(stepper1->getCurrentPosition() + rest,
+                                   stepper2->getCurrentPosition() + rest)) return finish(false);
+        }
+      }
+      if (!centreApproach && guide.confirmed() &&
+          remaining() <= brakeSteps(wheelSpeed(), HeadingControl::LEAVING_CENTRE_SPEED_HZ) +
+                         (int32_t)lroundf(HeadingControl::LEAVING_CENTRE_SLOW_CM * guide.stepsPerCm())) {
+        centreApproach = true;
+      }
+    }
+
     {
       // Caution speed for the sonar's slow band or the LiDAR's caution zone.
-      if (!operatorSonarEnabled) {
+      if (!operatorSonarEnabled || sonarLeftOut()) {
         sonarSlowHold = false;
       } else {
         // The +/-25 degree bearings watch the body's corners: something low
@@ -3576,7 +3893,9 @@ static bool driveStraight(int32_t steps, bool centering) {
           sonarSlowHold = true;
         }
       }
-      const uint32_t wanted = (sonarSlowHold || lidarSlowActive) ? CAUTION_SPEED : MAX_SPEED;
+      uint32_t wanted = (sonarSlowHold || lidarSlowActive) ? CAUTION_SPEED : MAX_SPEED;
+      if (centreApproach && wanted > HeadingControl::LEAVING_CENTRE_SPEED_HZ)
+        wanted = HeadingControl::LEAVING_CENTRE_SPEED_HZ;
       if (wanted != motionBaseSpeed) {
         // A speed-zone change is safety-critical: drop any probe and apply the
         // same new base to both wheels before steering resumes from it.
@@ -3599,7 +3918,7 @@ static bool driveStraight(int32_t steps, bool centering) {
 
     if (cruising) {
       const int32_t left = remaining();
-      if (left <= FINISH_STEPS) {
+      if (left <= handOverSteps()) {
         heading.pauseCruise((uint32_t)millis());
         const int32_t rest = left > 0 ? left : 0;
         stepper1->setSpeedInHz(base1());
@@ -3615,6 +3934,25 @@ static bool driveStraight(int32_t steps, bool centering) {
     }
     delay(1);
   }
+    const int32_t shortBy = remaining();
+    if (shortBy <= 0) break;
+    if (resetQueued || routeFaultLatched || operatorEmergencyLatched) return finish(false);
+    // Wheels that keep refusing to cover any of the rest are a fault, not a hold.
+    stuckRestarts = shortBy < leftAtRestart ? 0 : (uint8_t)(stuckRestarts + 1U);
+    if (stuckRestarts >= 3) {
+      Serial.printf("[MOVE] Straight stopped %ld steps short three times without progress\n",
+                    (long)shortBy);
+      return finish(false);
+    }
+    leftAtRestart = shortBy;
+    if (restarts < 255) ++restarts;
+    Serial.printf("[MOVE] Straight stopped %ld steps short; continuing\n", (long)shortBy);
+    heading.pauseCruise((uint32_t)millis());
+    cruising = false;
+    if (!resume()) return finish(false);
+    commandServoTracked(DEFAULT_VIEW);
+    lastRequestTime = millis();
+  }
 
   if (motorsRunning()) smoothDecelStopMotors();
   commandServoTracked(DEFAULT_VIEW);
@@ -3623,19 +3961,38 @@ static bool driveStraight(int32_t steps, bool centering) {
   const bool hold = heading.steeringOn();
   const int32_t left = remaining();
   finish(true);
+  if (centreLed) {
+    // end: LIDAR at the centre, LIMIT at `steps` with the centre further on, NO_WALLS the whole
+    // amount without a confirmed centre. left_cm: the centre's estimate less where the wheels
+    // stopped (+ = still ahead); cx: the last scan's CX.
+    const int32_t stoppedAt = travelled();
+    const float leftCm = guide.confirmed()
+        ? (float)((int64_t)guide.centrePosition() - startMean - stoppedAt) / guide.stepsPerCm()
+        : 0.0f;
+    // spc: the wheel steps per cm the scans measured (147 until they span 8 cm).
+    ESP_Serial.printf("[HEADING CENTRE end=%s steps=%ld of=%ld left_cm=%+.1f cx=%+.1f spc=%.1f "
+                      "views=%u rejected=%u reseeds=%u]\n",
+                      !guide.confirmed() ? "NO_WALLS" : (centreLimited ? "LIMIT" : "LIDAR"),
+                      (long)stoppedAt, (long)planned, leftCm, guide.lastOffsetCm(), guide.stepsPerCm(),
+                      (unsigned)guide.views(), (unsigned)guide.rejected(), (unsigned)guide.reseeds());
+  }
   if (mpu) {
     Serial.printf("[HEADING] STRAIGHT %ld steps: heading error %+.1f deg, hold %s\n",
                   (long)steps, error, hold ? "ON" : "OFF");
   } else {
     Serial.printf("[HEADING] STRAIGHT %ld steps: no MPU data, hold OFF\n", (long)steps);
   }
+  // left: mean steps short (+) or over (-) the commanded travel; restarts: times the
+  // wheels came to rest early and the straight continued (2026-11-19).
   ESP_Serial.printf("[HEADING STRAIGHT steps=%ld err=%+.1f hold=%d mpu=%d lidar_scans=%u fused=%u "
-                    "realign=%+.2f width=%.0f]\n",
+                    "realign=%+.2f width=%.0f left=%ld restarts=%u]\n",
                     (long)steps, mpu ? error : 0.0f, hold ? 1 : 0, mpu ? 1 : 0,
                     (unsigned)heading.segmentWallScans(), (unsigned)heading.segmentAxisUpdates(),
                     realigned ? heading.lastRealignDeg() : 0.0f,
-                    heading.widthKnown() ? heading.widthCm() : 0.0f);
-  return left == 0;
+                    heading.widthKnown() ? heading.widthCm() : 0.0f, (long)left, (unsigned)restarts);
+  // Forward only: travel past the commanded end cannot be driven back. It is the
+  // end of this straight, and the number above shows by how much.
+  return left <= 0;
 }
 
 // ============================================================
@@ -3685,20 +4042,30 @@ static void parkingHold(const char* reason) {
 // Standing still: two independent acquisitions of the same rear surface, both
 // acquired after since. Gyro history only transports the measured rear normal
 // to the present instant; neither the route target nor a side wall chooses it.
-static bool measureRearPair(uint32_t since, HeadingControl::RearView* result) {
+// The distance is the mean of the two. timeoutMs > 0 (beside the wall only) gives
+// up after that long without a pair and sets *timedOut; 0 waits for one.
+static bool measureRearPair(uint32_t since, HeadingControl::RearView* result,
+                            uint32_t timeoutMs = 0, bool* timedOut = nullptr) {
   HeadingControl::RearView first;
   bool haveFirst = false;
   uint32_t anchors = heading.reanchors();
   uint32_t rearGeneration = heading.rearGeneration();
   uint32_t lastEvidence = (uint32_t)millis();
+  uint32_t began = lastEvidence;
+  if (timedOut) *timedOut = false;
   parkingHold("PARK:WAIT_REAR_WALL");
   while (!resetQueued && !routeFaultLatched && !operatorEmergencyLatched) {
+    if (timeoutMs && (uint32_t)millis() - began >= timeoutMs) {
+      if (timedOut) *timedOut = true;
+      return false;
+    }
     requestStatus();
     serviceTurnSafety();
     if (!heading.headingReady((uint32_t)millis())) {
       if (!holdForHeading(false)) return false;
       since = (uint32_t)millis();
       haveFirst = false;
+      began = since;  // a heading hold is not time without the wall
     }
     const uint32_t now = (uint32_t)millis();
     if (heading.rearGeneration() != rearGeneration) {
@@ -3723,6 +4090,7 @@ static bool measureRearPair(uint32_t since, HeadingControl::RearView* result) {
           fabsf(view.distanceCm - first.distanceCm) <= HeadingControl::PARK_DISTANCE_AGREE_CM) {
         *result = view;
         result->axisDeg = first.axisDeg + 0.5f * HeadingControl::wrap180(view.axisDeg - first.axisDeg);
+        result->distanceCm = 0.5f * (first.distanceCm + view.distanceCm);
         return true;
       }
       first = view;
@@ -3734,27 +4102,62 @@ static bool measureRearPair(uint32_t since, HeadingControl::RearView* result) {
   return false;
 }
 
-static bool alignRearForParking() {
+// Square the rear to its own wall from two still scans, at the turn spot before any backing:
+// corrections up to PARK_MAX_CORRECTION_DEG with full turn gates, PARK_MAX_PASSES spins, then
+// PARK_ACCEPT_DEG is taken. Since 2026-11-19 evening (owner: park "without hesitation") a wall
+// not measured within PARK_SQUARE_WAIT_MS, or one further off than a correction may turn,
+// leaves the heading the route turn gave: the robot never stands at its spot for good waiting
+// for a wall. False only when the route must stop.
+enum class SquareResult : uint8_t { SQUARED, NO_WALL, OFF_WALL };
+// *wallCm and *skewDeg (when SQUARED): the wall's distance from the LiDAR and the chassis' angle
+// off square to it in the pair that confirmed the squaring (backIntoPlace plans its travel on it).
+static bool alignRearForParking(SquareResult* outcome, float* wallCm, float* skewDeg) {
+  *outcome = SquareResult::NO_WALL;
+  *wallCm = NAN;
+  *skewDeg = 0.0f;
   uint8_t corrections = 0;
   bool flipped = false;
-  const uint32_t started = (uint32_t)millis();
+  // PARK_SQUARE_WAIT_MS counts time spent looking for the wall. Time the gate holds a correction
+  // spin (a mover near the spot) is added back below: otherwise a person walking past would
+  // leave the robot backing in up to PARK_MAX_CORRECTION_DEG off square.
+  uint32_t started = (uint32_t)millis();
+  auto budgetLeft = [&]() -> uint32_t {
+    const uint32_t spent = (uint32_t)millis() - started;
+    return spent >= HeadingControl::PARK_SQUARE_WAIT_MS ? 1U : HeadingControl::PARK_SQUARE_WAIT_MS - spent;
+  };
+  auto noWall = [&]() {
+    *outcome = SquareResult::NO_WALL;
+    parkingHold(nullptr);
+    ESP_Serial.printf("[PARK rear=NO_WALL passes=%u]\n", (unsigned)corrections);
+    return true;
+  };
   while (!resetQueued && !routeFaultLatched && !operatorEmergencyLatched) {
     HeadingControl::RearView rear;
-    if (!measureRearPair((uint32_t)millis(), &rear)) return false;
+    bool timedOut = false;
+    if (!measureRearPair((uint32_t)millis(), &rear, budgetLeft(), &timedOut)) {
+      return timedOut ? noWall() : false;
+    }
     const float error = HeadingControl::wrap180(heading.heading() - rear.axisDeg);
-    if (fabsf(error) <= HeadingControl::PARK_ALIGN_DEG) {
+    const bool passesUsed = corrections >= HeadingControl::PARK_MAX_PASSES;
+    if (fabsf(error) <= HeadingControl::PARK_ALIGN_DEG ||
+        (passesUsed && fabsf(error) <= HeadingControl::PARK_ACCEPT_DEG)) {
       exitLowPower();
       heading.setRouteTarget(rear.axisDeg);
       parkingHold(nullptr);
-      ESP_Serial.printf("[PARK rear=ALIGNED err=%+.2f distance=%.1f]\n", error, rear.distanceCm);
+      *outcome = SquareResult::SQUARED;
+      *wallCm = rear.distanceCm;
+      *skewDeg = error;
+      ESP_Serial.printf("[PARK rear=ALIGNED err=%+.2f distance=%.1f passes=%u]\n", error,
+                        rear.distanceCm, (unsigned)corrections);
       return true;
     }
-    if (fabsf(error) > HeadingControl::PARK_MAX_CORRECTION_DEG ||
-        corrections >= HeadingControl::ALIGN_MAX_PASSES) {
-      parkingHold("PARK:ALIGNMENT_UNCONFIRMED");
-      if ((uint32_t)millis() - started >= LOW_POWER_AFTER_MS) enterLowPower("rear alignment unconfirmed");
-      responsiveDelay(250);  // hold, never invent an alignment or spin repeatedly
-      continue;
+    if (fabsf(error) > HeadingControl::PARK_MAX_CORRECTION_DEG || passesUsed) {
+      // Never invent an alignment, and never wait at the spot for one: back on the
+      // heading the turn gave.
+      *outcome = SquareResult::OFF_WALL;
+      parkingHold(nullptr);
+      ESP_Serial.printf("[PARK rear=UNCONFIRMED err=%+.2f passes=%u]\n", error, (unsigned)corrections);
+      return true;
     }
     parkingHold("PARK:ALIGNING");
     ESP_Serial.printf("[PARK rear=CORRECTING err=%+.2f]\n", error);
@@ -3762,9 +4165,13 @@ static bool alignRearForParking() {
     // that gate; a pre-hold gyro-frame target must never drive a later spin.
     {
       TurnSegmentNotice turn;
+      const uint32_t gateFrom = (uint32_t)millis();
       waitForSpinSurvey();
       if (!movementGate(false)) return false;
-      if (!measureRearPair((uint32_t)millis(), &rear)) return false;
+      started += (uint32_t)millis() - gateFrom;  // a hold is not time without the wall
+      if (!measureRearPair((uint32_t)millis(), &rear, budgetLeft(), &timedOut)) {
+        return timedOut ? noWall() : false;
+      }
       const float freshError = HeadingControl::wrap180(heading.heading() - rear.axisDeg);
       if (fabsf(freshError) <= HeadingControl::PARK_ALIGN_DEG ||
           fabsf(freshError) > HeadingControl::PARK_MAX_CORRECTION_DEG) continue;
@@ -3790,66 +4197,179 @@ static bool alignRearForParking() {
   return false;
 }
 
-bool backIntoPlace(int32_t steps) {
+// Gap between the nearer rear corner and the fitted parking wall, standing at the wall
+// distance measured from the LiDAR (perpendicular to the wall) with the chassis skewDeg off
+// square to it.
+static float rearCornerGapCm(float wallDistanceCm, float skewDeg) {
+  const float skew = (float)(fabsf(skewDeg) * DEG_TO_RAD);  // DEG_TO_RAD is a double
+  return wallDistanceCm - HeadingControl::PARK_REAR_EDGE_CM * cosf(skew) -
+         HeadingControl::PARK_HALF_WIDTH_CM * sinf(skew);
+}
+
+// One backing move of `steps`, both wheels the same steps, at BACKING_SPEED. *held when a
+// STOP (GO:BACK withdrawn), lost path data or lost heading braked it part-way: the caller
+// resumes the rest behind fresh GO:BACK. *drifted when the MPU saw the chassis turn more than
+// PARK_BACK_MAX_DRIFT_DEG off squareDeg (a wheel caught or slipping): it stops there.
+// *walled when the parking wall's contact guard (PARK_CONTACT_GUARD_CM) ended it at the wall.
+static bool backingMove(int32_t steps, float squareDeg, bool* held, bool* drifted, bool* walled,
+                        float* wallGapCm) {
+  *held = *drifted = *walled = false;
+  const long from1 = stepper1->getCurrentPosition(), from2 = stepper2->getCurrentPosition();
+  if (!startTargetMove(from1 - steps, from2 - steps, BACKING_SPEED)) {
+    if (motionPermitted()) return false;
+    *held = true;
+    return true;
+  }
+  movingForward = true;  // existing motion telemetry derives direction from wheel speeds
+  while (motorsRunning()) {
+    if (!serviceMotionProgress()) return false;
+    serviceTurnSafety();
+    if (resetQueued || routeFaultLatched || operatorEmergencyLatched) {
+      activeBrakeStopMotors();
+      return false;
+    }
+    const uint32_t now = (uint32_t)millis();
+    if (shouldStop || !pathCommandFresh() ||
+        !heading.sampleFresh(now, HeadingControl::HEADING_LOSS_HALT_MS)) {
+      activeBrakeStopMotors();
+      parkingHold("PARK:HELD");
+      *held = true;
+      break;
+    }
+    if (fabsf(HeadingControl::wrap180(heading.heading() - squareDeg)) >
+        HeadingControl::PARK_BACK_MAX_DRIFT_DEG) {
+      activeBrakeStopMotors();
+      *drifted = true;
+      break;
+    }
+    HeadingControl::RearView rear;
+    if (HeadingControl::PARK_CONTACT_GUARD_CM >= 0.0f &&
+        heading.rearViewSince(now - HeadingControl::WALL_MAX_AGE_MS, now, &rear)) {
+      // Where the nearer rear corner will stand once braked: the scan's gap, less the travel
+      // since that scan and the braking distance, at the floor's travel per step.
+      const float skew = HeadingControl::wrap180(heading.heading() - rear.axisDeg);
+      const float sinceScanSteps = (float)BACKING_SPEED * (float)(now - rear.scanMs) * 0.001f;
+      const float gapAtStop = rearCornerGapCm(rear.distanceCm, skew) -
+          (sinceScanSteps + (float)HeadingControl::PARK_BRAKE_STEPS) /
+          HeadingControl::PARK_FLOOR_STEPS_PER_CM;
+      if (gapAtStop <= HeadingControl::PARK_CONTACT_GUARD_CM) {
+        activeBrakeStopMotors();
+        *walled = true;
+        *wallGapCm = gapAtStop;
+        break;
+      }
+    }
+    delay(1);
+  }
+  movingForward = false;
+  return true;
+}
+
+// Reverse parking (RouteOp::BACKING). Owner, 2026-11-19 evening: "instead of reading the range
+// of wall towards garby let's just copy how run to center works - just reverse it 8200 steps
+// too without hesitation if the condition were met such as no person nearby and don't mind the
+// wall since you cannot read your own distance with that", "keeping the posture aligned
+// straight to the wall". It replaces that day's approach, measured creep to 1.5 cm and the
+// extra 300 steps.
+//   1. Square the rear to its wall once, at the turn spot (alignRearForParking). A Continue
+//      part-way in skips it: a spin beside the wall would swing the rear corners into it.
+//   2. Back the whole step in one move, both wheels the same steps, behind GO:BACK. The Pi
+//      withholds GO:BACK during a route's backing step only for a moving object near the robot,
+//      missing or stale scans (and the operator stop); a hold brakes and resumes the rest.
+// The wall is not measured for the approach any more. Its only use is the contact guard
+// (HeadingControl PARK_CONTACT_GUARD_CM): the floor's turn spot stands about 6400 steps from
+// the wall, so the full 8200 would push the rear into it; the guard ends the same single move
+// there instead.
+// Since 2026-11-21 (owner: "Park near the wall and not 1 foot away", both routes) the wall the
+// squaring measured also sets how far the move may go (backingPlan): to the guard, with
+// PARK_BACK_SLIP of the way and PARK_BACK_EXTRA_CM more for wheels covering less per step than
+// the floor's figure (the contact guard on fresh scans ends it at the wall; this only bounds a
+// wall lost from view), so a turn spot on the hallway centre line still reaches the wall. A wall
+// further than the whole step reaches is not the spot's wall; for it, and for none measured, the
+// owner's PARK_BACK_BLIND_STEPS, as before.
+// steps: what is left of the route's backing step (its amount is PARK_BACK_MAX_STEPS).
+static int32_t backingPlan(int32_t steps, bool continued, float wallCm, float skewDeg) {
+  if (isfinite(wallCm)) {
+    const float toGuardCm = rearCornerGapCm(wallCm, skewDeg) - HeadingControl::PARK_CONTACT_GUARD_CM;
+    const float reach = (toGuardCm * (1.0f + HeadingControl::PARK_BACK_SLIP) +
+                         HeadingControl::PARK_BACK_EXTRA_CM) * HeadingControl::PARK_FLOOR_STEPS_PER_CM;
+    if (toGuardCm <= 0.0f) return 0;
+    if (toGuardCm * HeadingControl::PARK_FLOOR_STEPS_PER_CM <= (float)HeadingControl::PARK_BACK_MAX_STEPS) {
+      return reach >= (float)steps ? steps : (int32_t)lroundf(reach);
+    }
+  }
+  // A continued step has already driven PARK_BACK_MAX_STEPS - steps of it: the blind total stays.
+  const int32_t done = continued && steps < HeadingControl::PARK_BACK_MAX_STEPS
+                       ? HeadingControl::PARK_BACK_MAX_STEPS - steps : 0;
+  const int32_t blind = HeadingControl::PARK_BACK_BLIND_STEPS - done;
+  return blind <= 0 ? 0 : blind < steps ? blind : steps;
+}
+
+bool backIntoPlace(int32_t steps, bool continued) {
   if (!stepper1 || !stepper2) return false;
   if (steps <= 0) return true;
   struct ParkingScope {
     LowPowerScope power;
     ~ParkingScope() { parkingHold(nullptr); }
   } parkingScope;
+  SquareResult squared = SquareResult::NO_WALL;
+  float wallCm = NAN, skewDeg = 0.0f;
+  if (!continued && !alignRearForParking(&squared, &wallCm, &skewDeg)) return false;
+  if (continued) {
+    // No squaring spin beside the wall; a still pair, if the wall is in view, says how far it is.
+    HeadingControl::RearView rear;
+    bool timedOut = false;
+    if (measureRearPair((uint32_t)millis(), &rear, HeadingControl::ALIGN_WAIT_MS, &timedOut)) {
+      wallCm = rear.distanceCm;
+      skewDeg = HeadingControl::wrap180(heading.heading() - rear.axisDeg);
+    } else if (!timedOut) {
+      return false;
+    }
+    parkingHold(nullptr);
+  }
+  const int32_t planned = backingPlan(steps, continued, wallCm, skewDeg);
+  // The leg's progress is measured from here (a squaring spin moves the wheels opposite ways).
   const long start1 = stepper1->getCurrentPosition(), start2 = stepper2->getCurrentPosition();
   auto remaining = [&]() -> int32_t {
-    const int64_t moved = ((int64_t)stepper1->getCurrentPosition() - start1 +
-                           (int64_t)stepper2->getCurrentPosition() - start2) / 2;
-    return (int32_t)((int64_t)steps + moved);
+    const int64_t travelled = ((int64_t)start1 - stepper1->getCurrentPosition() +
+                               (int64_t)start2 - stepper2->getCurrentPosition()) / 2;
+    return (int32_t)((int64_t)planned - travelled);
   };
-  while (remaining() > 0) {
-    if (!alignRearForParking()) return false;
+  // Square to the wall when it was measured; otherwise the heading the robot stands at, which
+  // the wall-led turn (or the parking before a stop) gave it. The route target can be up to
+  // TURN_ALIGN_MAX_CORRECTION_DEG away from that after a wall-led turn: the drift check must
+  // not see that as the chassis turning.
+  const float squareDeg = squared == SquareResult::SQUARED ? heading.routeTarget() : heading.heading();
+  bool drifted = false;
+  ESP_Serial.printf("[PARK back=START steps=%ld of=%ld wall=%.1f square=%s]\n", (long)planned,
+                    (long)steps, isfinite(wallCm) ? wallCm : -1.0f,
+                    continued ? "CONTINUED" : squared == SquareResult::SQUARED ? "WALL"
+                    : squared == SquareResult::OFF_WALL ? "TURN_OFF_WALL" : "TURN_NO_WALL");
+  uint8_t stalls = 0;
+  bool walled = false;
+  float wallGapCm = 0.0f;
+  while (remaining() > 0 && !drifted && !walled) {
+    const int32_t before = remaining();
     BackingSegmentNotice notice;
     if (!movementGate(false)) return false;
-    HeadingControl::RearView rear;
-    // Clearance may have taken seconds to return. Re-measure while held, rather
-    // than spending an old alignment when GO:BACK finally arrives.
-    if (!measureRearPair((uint32_t)millis(), &rear)) return false;
-    if (fabsf(HeadingControl::wrap180(heading.heading() - rear.axisDeg)) > HeadingControl::PARK_ALIGN_DEG) continue;
-    parkingHold(nullptr);
     exitLowPower();
-    const int32_t left = remaining();
-    const long target1 = stepper1->getCurrentPosition() - left;
-    const long target2 = stepper2->getCurrentPosition() - left;
-    if (!startTargetMove(target1, target2, BACKING_SPEED)) {
-      if (motionPermitted()) return false;
-      continue;
-    }
-    movingForward = true;  // existing motion telemetry derives direction from wheel speeds
-    while (motorsRunning()) {
-      if (!serviceMotionProgress()) return false;
-      serviceTurnSafety();
-      if (resetQueued || routeFaultLatched || operatorEmergencyLatched) {
-        activeBrakeStopMotors();
-        return false;
-      }
-      HeadingControl::RearView current;
-      const uint32_t now = (uint32_t)millis();
-      const bool rearFresh = heading.rearViewSince(now - HeadingControl::WALL_MAX_AGE_MS, now, &current);
-      if (shouldStop || !pathCommandFresh() ||
-          !heading.sampleFresh(now, HeadingControl::HEADING_LOSS_HALT_MS) || !rearFresh ||
-          (rearFresh && fabsf(HeadingControl::wrap180(heading.heading() - current.axisDeg)) > HeadingControl::PARK_DRIFT_DEG)) {
-        activeBrakeStopMotors();
-        movingForward = false;
-        parkingHold("PARK:WAIT_REAR_WALL");
-        // Unwind BACK before any correction: a spin must not inherit the sonar
-        // bypass for rear travel. Remaining MEAN steps exclude in-place spins.
-        break;
-      }
-      delay(1);
-    }
-    movingForward = false;
+    parkingHold(nullptr);
+    bool held = false;
+    if (!backingMove(remaining(), squareDeg, &held, &drifted, &walled, &wallGapCm)) return false;
+    // Wheels at rest short of their target with no hold resume behind the gates; ones that
+    // will not move at all are a fault, as for a straight.
+    if (!held && !drifted && !walled && remaining() >= before && ++stalls >= 3) return false;
   }
-  // No post-parking MPU-only square-up. The rear wall controlled alignment
-  // before travel and monitored it throughout the approach.
-  ESP_Serial.printf("[HEADING BACK steps=%ld err=%+.1f mpu=%d rear=1]\n", (long)steps,
-                    heading.routeError(), heading.headingReady((uint32_t)millis()) ? 1 : 0);
+  if (drifted) {
+    ESP_Serial.printf("[PARK back=DRIFTED err=%+.1f left=%ld]\n",
+                      HeadingControl::wrap180(heading.heading() - squareDeg), (long)remaining());
+  }
+  if (walled) {
+    ESP_Serial.printf("[PARK back=WALL_GUARD gap=%.1f left=%ld]\n", wallGapCm, (long)remaining());
+  }
+  ESP_Serial.printf("[HEADING BACK steps=%ld err=%+.1f mpu=%d left=%ld]\n", (long)planned,
+                    heading.routeError(), heading.headingReady((uint32_t)millis()) ? 1 : 0,
+                    (long)(remaining() > 0 ? remaining() : 0));
   return !resetQueued && !routeFaultLatched && !operatorEmergencyLatched;
 }
 
@@ -3858,7 +4378,10 @@ bool moveToTarget(long target1, long target2, bool isADJ, bool isNudgeEnabled) {
   if (!waitUntilMotionPermitted("before motion")) return false;
   const int64_t delta1 = (int64_t)target1 - stepper1->getCurrentPosition();
   const int64_t delta2 = (int64_t)target2 - stepper2->getCurrentPosition();
-  if (!isADJ && delta1 == delta2 && delta1 > FINISH_STEPS && delta1 <= INT32_MAX) {
+  // A centre-led leaving straight is driven by driveStraight at any length: the LiDAR, not the
+  // step count, ends it (a Continue part-way in can leave less than FINISH_STEPS).
+  if (!isADJ && delta1 == delta2 && delta1 > (centreLedStraight ? 0 : FINISH_STEPS) &&
+      delta1 <= INT32_MAX) {
     return driveStraight((int32_t)delta1, isNudgeEnabled);
   }
   return movePlain(target1, target2, isADJ ? "adjustment" : "short move");
@@ -4290,6 +4813,7 @@ static void modemInitializationTask(void*) {
         sendAT("AT+CFUN=1", 3000);
       }
       modemReadyFlag = responding && waitForNetwork(3);
+      modemPartCode = modemReadyFlag ? 'R' : (responding ? 'N' : 'X');
       modemServiceBusy = false;
       if (modemReadyFlag) {
         retryDelay = 30000UL;
@@ -4309,6 +4833,7 @@ static void modemInitializationTask(void*) {
       if ((uint32_t)((uint32_t)millis() - lastNetworkCheck) >= 60000UL) {
         modemServiceBusy = true;
         modemReadyFlag = waitForNetwork(1);
+        modemPartCode = modemReadyFlag ? 'R' : 'N';
         modemServiceBusy = false;
         lastNetworkCheck = (uint32_t)millis();
         if (!modemReadyFlag) retryAt = lastNetworkCheck + 30000UL;

@@ -37,6 +37,9 @@ static void resetFixture() {
   startFailure = ""; manualStartLinkReady = false;
   lastConnected = false; lastBridgeRxMs = 0;
   garbyState = GarbyState::RUNNING;
+  // These local-sonar gate tests model the long hallway straight. Other route
+  // phases intentionally leave the sonar out (owner, 2026-11-19).
+  sonarHallwayRun = true;
   uartRxBuffer = ""; ESP_Serial.rx.clear(); ESP_Serial.tx.clear();
   uartDiscardUntilNewline=uartCarriageReturnSeen=false;
   frontObstacleLatched = frontEmergencyActive = false;
@@ -51,6 +54,16 @@ int main() {
   resetFixture(); garbyState=GarbyState::IDLE; ESP_Serial.tx.clear(); reportRobotStatus();
   check(ESP_Serial.tx.find("[RETURN COMPLETE]")==std::string::npos,
         "boot and generic IDLE do not claim a completed return");
+  // The phone's general status (2026-11-19): SIM, step outputs and load cell in every reply.
+  check(ESP_Serial.tx.find("[PARTS SIM=? MOT=1 LOAD=0]\n")!=std::string::npos,
+        "status reply names the parts: modem not tried yet, outputs up, no weight yet");
+  modemPartCode='R'; recordLoadCellSample(2.5f); stepper2=nullptr;
+  ESP_Serial.tx.clear(); reportRobotStatus();
+  check(ESP_Serial.tx.find("[PARTS SIM=R MOT=0 LOAD=1]\n")!=std::string::npos,
+        "status reply follows the modem, the step outputs and a fresh weight sample");
+  fakeNow+=LOAD_SAMPLE_MAX_AGE_MS+1; ESP_Serial.tx.clear(); reportRobotStatus();
+  check(ESP_Serial.tx.find("LOAD=0]")!=std::string::npos, "an old weight sample is not a working load cell");
+  modemPartCode='?'; stepper2=&rightWheel;
   garbyState=GarbyState::RETURNING; fullReset(true); ESP_Serial.tx.clear(); reportRobotStatus();
   check(ESP_Serial.tx.find("[IDLE]\n[RETURN COMPLETE]\n")!=std::string::npos,
         "a successful return retains its completion for reconnect status replay");
@@ -378,6 +391,48 @@ int main() {
   processESPMessage("[RESET:1234567890001]"); check(!shouldStop && !resetQueued,"same return ID is idempotent during return");
   fullReset(); ESP_Serial.tx.clear(); processESPMessage("[RESET:1234567890001]");
   check(ESP_Serial.tx.find("[RESET DONE:1234567890001]")!=std::string::npos,"completed retry returns matching completion without motion");
+  // [RESET:<id>:B] (owner, 2026-11-19 evening): Return to Base from the remembered collection
+  // area while this controller is IDLE there after an emergency stop, a release or a power cycle.
+  resetFixture(); garbyState=GarbyState::IDLE; manualStartLinkReady=lastConnected=true; lastBridgeRxMs=fakeNow;
+  operatorManualStartRequired=true; ESP_Serial.tx.clear();
+  processESPMessage("[RESET:1234567890100:B]");
+  check(garbyState==GarbyState::RUNNING && outboundComplete && resetQueued && resetOutcome==ResetOutcome::ACTIVE &&
+        resetRequestId=="1234567890100" && !operatorManualStartRequired &&
+        ESP_Serial.tx.find("[RESET ACK:1234567890100]")!=std::string::npos && shouldStop,
+        "IDLE at the remembered collection area: the return is queued as from a parked destination, motion still gated");
+  loop();
+  check(garbyState==GarbyState::RETURNING && !outboundComplete,
+        "the main loop turns the queued return into RETURNING");
+  ESP_Serial.tx.clear(); processESPMessage("[RESET:1234567890100:B]");
+  check(garbyState==GarbyState::RETURNING && ESP_Serial.tx.find("[RESET ACK:1234567890100]")!=std::string::npos,
+        "a repeat of the same ID answers its first outcome and starts nothing new");
+  // Refused, with no side effect: not idle, no link, a latched stop.
+  resetFixture(); outboundComplete=false; manualStartLinkReady=lastConnected=true; lastBridgeRxMs=fakeNow;
+  shouldStop=false; ESP_Serial.tx.clear(); processESPMessage("[RESET:1234567890101:B]");
+  check(garbyState==GarbyState::RUNNING && !routeFaultLatched && !resetQueued && !shouldStop &&
+        ESP_Serial.tx.find("[RESET FAILED:1234567890101]")!=std::string::npos &&
+        ESP_Serial.tx.find("[RETURN REJECTED]")==std::string::npos,
+        "a :B request reaching an outbound route in progress is refused without stopping or faulting it");
+  resetFixture(); garbyState=GarbyState::IDLE; ESP_Serial.tx.clear();
+  processESPMessage("[RESET:1234567890102:B]");
+  check(garbyState==GarbyState::IDLE && !outboundComplete && !resetQueued &&
+        ESP_Serial.tx.find("[RESET FAILED:1234567890102]")!=std::string::npos,
+        "without a ready link the :B return is refused and the controller stays IDLE");
+  resetFixture(); garbyState=GarbyState::IDLE; manualStartLinkReady=lastConnected=true; lastBridgeRxMs=fakeNow;
+  operatorEmergencyLatched=true; ESP_Serial.tx.clear(); processESPMessage("[RESET:1234567890103:B]");
+  check(garbyState==GarbyState::IDLE && !resetQueued &&
+        ESP_Serial.tx.find("[RESET FAILED:1234567890103]")!=std::string::npos,
+        "the operator stop refuses the :B return like any other");
+  operatorEmergencyLatched=false;
+  resetFixture(); garbyState=GarbyState::IDLE; manualStartLinkReady=lastConnected=true; lastBridgeRxMs=fakeNow;
+  ESP_Serial.tx.clear(); processESPMessage("[RESET:12345678901x4:B]");
+  check(garbyState==GarbyState::IDLE && ESP_Serial.tx.find("[RESET")==std::string::npos,
+        "a malformed :B request is ignored");
+  // A plain [RESET:<id>] from IDLE keeps its old meaning: no return without the parked flag.
+  resetFixture(); garbyState=GarbyState::IDLE; manualStartLinkReady=lastConnected=true; lastBridgeRxMs=fakeNow;
+  processESPMessage("[RESET:1234567890105]");
+  check(garbyState==GarbyState::IDLE && !outboundComplete && resetOutcome==ResetOutcome::FAILED,
+        "a plain reset from IDLE is still refused: only the Pi's :B names the collection area");
   resetFixture();garbyState=GarbyState::IDLE;
   recordLoadCellSample(std::numeric_limits<float>::quiet_NaN());loop();
   check(garbyState==GarbyState::IDLE && ESP_Serial.tx.find("LOAD_CELL:-1.00")!=std::string::npos,"invalid weight stays idle and publishes unavailable telemetry");

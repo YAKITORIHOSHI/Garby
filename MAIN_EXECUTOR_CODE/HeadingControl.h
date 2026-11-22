@@ -8,6 +8,10 @@
 //   M,<seq>,<heading cdeg>,<rate cdeg/s>,<epoch>,<allow>*<xor hex>   50 Hz
 //   MPU:FAULT
 //   W,<acq>,<age ms>,<flags>,<left mm>,<right mm>,<H cdeg>*<xor hex>  per LiDAR scan
+//   D,<acq>,<age ms>,<valid>,<rear mm>,<rear H cdeg>*<xor hex>           per LiDAR scan
+//   C,<acq>,<age ms>,<valid>,<to centre mm>*<xor hex>                     per LiDAR scan
+// C (2026-11-20) is the Pi's CX: on a leaving straight, the forward travel of the spin
+// centre still to the midpoint between the wall ahead and the wall behind (- = past it).
 // <epoch> numbers the S3 heading reference; a new one (S3 reboot or a sensor
 // outage over 500 ms) reads 0 at an unknown chassis angle, so the executor then
 // continues from its last heading plus the wheel rotation since that sample.
@@ -102,6 +106,21 @@ class HeadingControl {
   static constexpr float CENTER_LOOKAHEAD_CM = 120.0f;   // lateral time constant = lookahead / speed
   static constexpr float MAX_CENTER_DEG = 5.0f;
   static constexpr float CENTER_SLEW_DEG_PER_S = 4.0f;
+  // Stronger nudge the nearer the wall (owner, 2026-11-19: "Increase nudge intensity
+  // when the wall was close ... depending on actual need"). Up to
+  // CENTER_STRONG_FROM_CM off centre the bound stays MAX_CENTER_DEG; from there it
+  // grows linearly to MAX_CENTER_NEAR_WALL_DEG at CENTER_STRONG_FULL_CM (a 60 cm body
+  // in a 188 cm hallway then has about 29 cm to the wall), and the command may change
+  // at CENTER_STRONG_SLEW_DEG_PER_S. The angle itself is still atan(excess /
+  // CENTER_LOOKAHEAD_CM), so it eases off as the robot nears the centre line. Only a
+  // lateral position that CENTER_STRONG_CONFIRMATIONS consecutive wall scans agreed
+  // with (not one fresh after a reseed) gets more than MAX_CENTER_DEG: a doorway
+  // misread on 2026-11-19 (y=+38.4 for one window) must not swerve the robot 15 deg.
+  static constexpr float CENTER_STRONG_FROM_CM = 10.0f;
+  static constexpr float CENTER_STRONG_FULL_CM = 35.0f;
+  static constexpr float MAX_CENTER_NEAR_WALL_DEG = 15.0f;
+  static constexpr float CENTER_STRONG_SLEW_DEG_PER_S = 8.0f;
+  static constexpr uint8_t CENTER_STRONG_CONFIRMATIONS = 3;
   // 1600 steps/rev and a 65 mm wheel (MAIN_EXECUTOR_CODE.h). Calculated, NOT measured.
   static constexpr float STEPS_PER_CM = STEPS_PER_REV / (3.14159265f * WHEEL_DIAMETER_MM * 0.1f);
 
@@ -140,33 +159,162 @@ class HeadingControl {
   // Wall alignment after each turn: two fresh scans taken after the spin stopped.
   static constexpr uint32_t ALIGN_WAIT_MS = 1500;
   static constexpr float ALIGN_TOLERANCE_DEG = 0.75f;
-  static constexpr float ALIGN_MAX_CORRECTION_DEG = 8.0f;  // more is not the expected hallway
+  // A route direction more than this off its right-angle grid after a heading
+  // outage is not the expected hallway (recovery checks).
+  static constexpr float ALIGN_MAX_CORRECTION_DEG = 8.0f;
+  // How far the walls may correct a finished turn, and how far off the route the
+  // walls may be for the pre-run centring (2026-11-18). The owner measured about
+  // 100 degrees on the floor for a commanded 90: walls read ~10 degrees off the
+  // gyro's target, beyond the old 8, so the turn was never squared to the hallway
+  // and the centring was skipped. 15 covers that miss; the next hallway direction
+  // a turn could see is 90 degrees away, and the wall fit itself accepts at most 20.
+  static constexpr float TURN_ALIGN_MAX_CORRECTION_DEG = 15.0f;
   static constexpr float ALIGN_AGREE_DEG = 1.5f;
   static constexpr uint8_t ALIGN_MAX_PASSES = 2;
+  // LiDAR-led route turns (owner, 2026-11-19 evening: "I want to transition the turning of
+  // garby (90-degrees turn) into the lidars reading. MPU will now focus on helping garby on
+  // nudging function to keep it centered."). A route turn spins on the MPU only until it is
+  // within TURN_LIDAR_WINDOW_DEG of its commanded heading. From there it turns at
+  // TURN_LIDAR_SPEED_HZ (about 12 deg/s, some 2 degrees per LiDAR scan) and every fresh wall
+  // scan moves the heading the spin stops at to where the walls say square is: the hallway's
+  // side walls for an ordinary turn, the parking wall behind for the turn before parking.
+  // The walls may move it at most TURN_ALIGN_MAX_CORRECTION_DEG from the command; the gyro
+  // only carries the heading between scans. Without walls the turn ends on the MPU as before.
+  // Floor log 2026-11-19 18:23-18:36: every gyro "90" ended 4-11 degrees short of the walls
+  // (wall_before -4.2..-8.4, PARK err -9.3..-10.8) and needed a second correction spin.
+  static constexpr float TURN_LIDAR_WINDOW_DEG = 25.0f;
+  static constexpr uint32_t TURN_LIDAR_SPEED_HZ = 650;
 
   // Parking only: square the rear to its own wall, not the hallway/route yaw.
   static constexpr float PARK_ALIGN_DEG = 1.0f;
   static constexpr float PARK_DRIFT_DEG = 2.0f;
   static constexpr float PARK_SCAN_AGREE_DEG = 1.0f;
   static constexpr float PARK_DISTANCE_AGREE_CM = 3.0f;
-  static constexpr float PARK_MAX_CORRECTION_DEG = 8.0f;
+  // 2026-11-18: was 8. With a ~100-degree floor turn the parking wall read about
+  // 10 degrees off and the robot stood frozen mid-hallway (PARK:ALIGNMENT_UNCONFIRMED)
+  // with its back already to its spot. The rear-wall fit accepts at most 20.
+  static constexpr float PARK_MAX_CORRECTION_DEG = 15.0f;
+  // Measured correction spins per attempt. A gyro scale error leaves a fraction
+  // of each correction (10% of 10 degrees is 1): a few passes converge.
+  static constexpr uint8_t PARK_MAX_PASSES = 4;
+  // After PARK_MAX_PASSES the parking still accepts a result within
+  // PARK_ACCEPT_DEG (inside the PARK_DRIFT_DEG the backing itself tolerates);
+  // anything larger holds and is measured and corrected again after
+  // PARK_RETRY_MS, never frozen for good on one bad attempt.
+  static constexpr float PARK_ACCEPT_DEG = 1.5f;
+  static constexpr uint32_t PARK_RETRY_MS = 5000;
+  // Reverse parking (owner, 2026-11-19 evening, replacing that day's measured creep to
+  // 1.5 cm and the 300 extra steps): "instead of reading the range of wall towards garby
+  // let's just copy how run to center works - just reverse it 8200 steps too without
+  // hesitation if the condition were met such as no person nearby and don't mind the wall
+  // since you cannot read your own distance with that", "keeping the posture aligned
+  // straight to the wall". The rear is squared to its wall once, at the turn spot before
+  // any backing. A wall not measured within PARK_SQUARE_WAIT_MS (or one more than
+  // PARK_MAX_CORRECTION_DEG off) leaves the heading the turn gave, instead of a robot
+  // waiting beside its spot for good. Then the whole step backs in one move, both wheels
+  // the same steps. Nothing measures the wall gap. The MPU still watches the chassis: turned
+  // more than PARK_BACK_MAX_DRIFT_DEG while backing (a wheel caught or slipping), it stops
+  // where it is. No spin there.
+  static constexpr uint32_t PARK_SQUARE_WAIT_MS = 4000;
+  static constexpr float PARK_BACK_MAX_DRIFT_DEG = 6.0f;
+  // The one deviation from "don't mind the wall", with its measured cost: in the four complete floor
+  // parkings of 2026-11-19 (artifacts/janitor-run-2026-11-19) the rear reached the wall after
+  // 6340-6610 backing steps from the turn spot (wall 73.9-77.9 cm from the LiDAR there), so a
+  // full 8200 would push the rear 11-13 cm into the wall. While backing, a fresh scan of the
+  // parking wall that predicts the nearer rear corner within PARK_CONTACT_GUARD_CM of it at the
+  // stop ends the parking there, in the same single move: no stop, no measuring, no creeping.
+  // The prediction carries the scan's age at the floor's travel per step
+  // (PARK_FLOOR_STEPS_PER_CM, from those parkings: 146-149 steps per cm of wall distance)
+  // and the braking distance. A negative PARK_CONTACT_GUARD_CM switches it off: then the
+  // backing is exactly its steps, wall or not.
+  // PARK_REAR_EDGE_CM is the LiDAR-to-rear-edge distance, the same as the Pi's
+  // GARBY_CHASSIS_REAR_CM, and must be changed with it. Not measured with a tape: 22 since
+  // 2026-11-21 (owner: "Park near the wall and not 1 foot away"), the most the station
+  // recording allows (2026-11-14, artifacts/manual-disposal-hold-2026-11-14: the robot sat
+  // with the wall 22.1-22.3 cm behind the LiDAR, so nothing of it is further back). The 30 cm
+  // assumed before stopped it 8 cm or more short of the wall. A measured edge nearer the
+  // LiDAR parks it nearer still.
+  static constexpr float PARK_CONTACT_GUARD_CM = 0.5f;
+  static constexpr float PARK_FLOOR_STEPS_PER_CM = 147.0f;
+  static constexpr int32_t PARK_BRAKE_STEPS = 150;   // BACKING_SPEED to rest at the safety decel
+  static constexpr float PARK_REAR_EDGE_CM = 22.0f;
+  // How far the backing goes (2026-11-21, owner: "Park near the wall and not 1 foot away", both
+  // routes). Since 2026-11-20 the leaving straight stops at the hallway centre, so a turn spot
+  // can stand on the centre line, ~92 cm from the wall, and 8200 steps (56 cm) left the rear
+  // 14 cm or more off it. With the wall measured at the turn spot (the squaring pair, or a still
+  // pair for a continued parking) it backs until the contact guard ends it at the wall, at most
+  // the steps that measurement says reach the guard, PARK_BACK_SLIP of them and
+  // PARK_BACK_EXTRA_CM more (wheels covering up to 7% less per step than PARK_FLOOR_STEPS_PER_CM
+  // still reach the guard; a wall lost from view on the way cannot take it much further), and
+  // never more than the route's PARK_BACK_MAX_STEPS. A wall further than that, or none measured:
+  // the owner's PARK_BACK_BLIND_STEPS, as before.
+  static constexpr int32_t PARK_BACK_MAX_STEPS = 12000;
+  static constexpr int32_t PARK_BACK_BLIND_STEPS = 8200;
+  static constexpr float PARK_BACK_SLIP = 0.07f;
+  static constexpr float PARK_BACK_EXTRA_CM = 1.0f;
+  // Half the chassis width (the owner's 60 cm, GARBY_CHASSIS_WIDTH_CM): a chassis a
+  // degree off square brings one rear corner this x sin(skew) nearer the wall.
+  static constexpr float PARK_HALF_WIDTH_CM = 30.0f;
 
-  // ---- pre-run centring (2026-11-12, owner's idea) ----
-  // Before a long centred straight the robot stands still, measures where it is
-  // between the walls and fixes it there: face the hallway axis, then sidestep
-  // (turn toward the centre, drive the diagonal, turn back) until it is within
-  // PRECENTER_TOLERANCE_CM. The straight then starts centred and aligned, so the
-  // in-run centring (engages at CENTER_ENGAGE_CM) has nothing to correct and the
-  // robot does not weave down the hallway correcting a start error.
-  static constexpr int32_t PRECENTER_MIN_STEPS = 50000;   // only the long hallway runs
-  static constexpr float PRECENTER_TOLERANCE_CM = 3.0f;   // inside the 5 cm engage threshold
-  static constexpr float PRECENTER_MAX_CM = 60.0f;        // more is not this hallway's centre
-  static constexpr float PRECENTER_AGREE_CM = 3.0f;       // two scans must agree on the offset
-  static constexpr float PRECENTER_ANGLE_DEG = 35.0f;     // sidestep heading off the axis
-  static constexpr float PRECENTER_MIN_MOVE_CM = 2.0f;    // shorter diagonals are not worth a turn pair
-  static constexpr uint8_t PRECENTER_MAX_PASSES = 3;
-  static constexpr uint32_t PRECENTER_WAIT_MS = 2500;     // ~14 scans at 5.75 Hz
-  static constexpr float PRECENTER_LEARN_MIN_CM = 8.0f;   // learn the distance scale from bigger moves
+  // ---- leaving straight to the hallway centre (owner, 2026-11-20) ----
+  // "Instead of having the step for it with 8200 let's just make the lidar work for it. Make
+  // use of lidar to make sure that garby was center of the hallway for best accuracy. Keep the
+  // long hallway run as is, make the parking as is." The route's leaving straight
+  // (STEP_TO_CENTRE, RouteResume.h) ends where the LiDAR puts the hallway centre: the Pi fits
+  // the wall ahead and the wall behind and sends CX, the travel of the spin centre still to
+  // their midpoint (C lines). Each fresh scan pairs the wheels' mean position when it was
+  // taken (the 50 Hz history) with its CX. A straight line through those pairs gives where CX
+  // is zero, the centre in wheel steps, and its slope the floor's travel per step: wheel slip
+  // does not move the stop. Until the scans span LEAVING_CENTRE_LEARN_CM the travel per step is
+  // LEAVING_CENTRE_STEPS_PER_CM, the floor's while backing (2026-11-19, PARK_FLOOR_STEPS_PER_CM),
+  // and a learned one is kept within LEAVING_CENTRE_RATE_MIN/MAX of it. A scan more than
+  // LEAVING_CENTRE_AGREE_CM off the line is left out; LEAVING_CENTRE_RESEED_REJECTS in a row
+  // start the line again from the latest. LEAVING_CENTRE_CONFIRM_VIEWS agreeing scans confirm
+  // the centre (the straight looks for them standing still for at most LEAVING_CENTRE_WAIT_MS
+  // and keeps looking while it drives). Then it drives to the centre, the last
+  // LEAVING_CENTRE_SLOW_CM at LEAVING_CENTRE_SPEED_HZ so the scans keep moving the stop, even in
+  // the final ramp (never to a point the wheels could not brake for). Never further than the
+  // step's amount (8200, what the leaving straight drove before); no walls confirmed: all of
+  // it, as before.
+  static constexpr float LEAVING_CENTRE_STEPS_PER_CM = PARK_FLOOR_STEPS_PER_CM;
+  static constexpr float LEAVING_CENTRE_LEARN_CM = 8.0f;
+  static constexpr float LEAVING_CENTRE_RATE_MIN = 0.45f;   // x 147: below the header's no-slip 78.4
+  static constexpr float LEAVING_CENTRE_RATE_MAX = 2.0f;
+  static constexpr uint32_t LEAVING_CENTRE_SPEED_HZ = 1200;   // ~8 cm/s on the floor, ~1.4 cm per scan
+  static constexpr float LEAVING_CENTRE_SLOW_CM = 10.0f;
+  static constexpr float LEAVING_CENTRE_AGREE_CM = 6.0f;
+  static constexpr uint8_t LEAVING_CENTRE_CONFIRM_VIEWS = 2;
+  static constexpr uint8_t LEAVING_CENTRE_RESEED_REJECTS = 3;
+  static constexpr uint32_t LEAVING_CENTRE_WAIT_MS = 1500;   // ~8 scans at 5.75 Hz
+  static constexpr int32_t LEAVING_CENTRE_RETARGET_STEPS = 30; // a smaller move keeps the ramp's target
+
+  // ---- start of a long hallway run (owner, 2026-11-19 evening) ----
+  // "How about we run garby and while running, let's use the nudge to make it center of the
+  // hallway": the stand-still sidesteps of 2026-11-12 (centerBeforeLongRun) are gone and the
+  // straight's own wall centring brings the robot onto the centre line while it drives. The
+  // run checks only that it is lined up with its hallway: facing more than
+  // HALLWAY_START_MAX_ERROR_DEG off the route, or walls more than
+  // TURN_ALIGN_MAX_CORRECTION_DEG off it in two agreeing still scans (looked for during at
+  // most HALLWAY_CHECK_WAIT_MS), and the route stops with a fault instead of driving (since
+  // 2026-11-21 it also straightens itself first: HALLWAY_STRAIGHT_DEG). On
+  // 2026-11-19 16:47-16:49 a robot started away from its spot saw its walls 109 degrees off
+  // the route and drove on the MPU into a wall, front read-only on. No walls: it drives on
+  // the MPU and the nudge engages as soon as walls appear. LONG_RUN_MIN_STEPS keeps the check
+  // off a continued run's short tail.
+  static constexpr int32_t LONG_RUN_MIN_STEPS = 50000;
+  static constexpr uint32_t HALLWAY_CHECK_WAIT_MS = 2500;   // ~14 scans at 5.75 Hz
+  static constexpr float HALLWAY_START_MAX_ERROR_DEG = 20.0f;
+  // Straight before the run (owner, 2026-11-21: "Adjust itself to make sure garby was straight
+  // on its pathway regardless if it was centered as long as it was straight. Nudge itself on
+  // the run to make it centered, make use of lidars map reading", both routes). Standing still,
+  // a robot more than HALLWAY_STRAIGHT_DEG off the axis its walls give turns in place onto it
+  // (full turn gates; a hold waits, it never gives up the straightening), at most
+  // HALLWAY_STRAIGHT_MAX_SPINS spins, then the run's heading hold steers out what is left.
+  // Within HALLWAY_STRAIGHT_DEG it does not move. It never moves sideways: the straight's
+  // centring does that while it drives. The turn's own squaring gives up while anything holds
+  // the robot (align=HALTED on the 2026-11-21 13:23 run); this does not.
+  static constexpr float HALLWAY_STRAIGHT_DEG = 1.0f;
+  static constexpr uint8_t HALLWAY_STRAIGHT_MAX_SPINS = 3;
 
   enum class ProbeState : uint8_t { WAITING, BASELINE, PULSE, READY, FAILED };
 
@@ -190,6 +338,10 @@ class HeadingControl {
     }
     if (line[0] == 'D' && line[1] == ',') {
       handleRearLine(line, now);
+      return true;
+    }
+    if (line[0] == 'C' && line[1] == ',') {
+      handleCentreLine(line, now);
       return true;
     }
     if (line[0] != 'M' || line[1] != ',') return false;
@@ -245,7 +397,7 @@ class HeadingControl {
     lastSampleMs_ = now;
     haveSample_ = true;
     allow_ = allow;
-    pushHistory(now, continuous_);
+    pushHistory(now, continuous_, meanPosition(samplePos1_, samplePos2_));
     return true;
   }
 
@@ -297,6 +449,36 @@ class HeadingControl {
     return false;  // older than the history
   }
 
+  // Mean wheel position at a past moment (a scan's time), from the 50 Hz history and the
+  // wheels now. False without wheels or when the moment is older than the history.
+  bool meanPositionAt(uint32_t ms, uint32_t now, int32_t* out) const {
+    if (out == nullptr || !m1_ || !m2_) return false;
+    const int32_t current = meanPosition(m1_->getCurrentPosition(), m2_->getCurrentPosition());
+    if ((int32_t)(now - ms) <= 0) {
+      *out = current;
+      return true;
+    }
+    if (historyCount_ == 0) return false;
+    const HeadingPoint& newest = history_[(uint8_t)(historyNext_ + HISTORY - 1U) % HISTORY];
+    if ((int32_t)(ms - newest.ms) >= 0) {
+      const int32_t span = (int32_t)(now - newest.ms);
+      const float t = span > 0 ? (float)(int32_t)(ms - newest.ms) / (float)span : 1.0f;
+      *out = newest.pos + (int32_t)lroundf(t * (float)(current - newest.pos));
+      return true;
+    }
+    for (uint8_t i = 1; i < historyCount_; ++i) {
+      const HeadingPoint& later = history_[(uint8_t)(historyNext_ + HISTORY - i) % HISTORY];
+      const HeadingPoint& earlier = history_[(uint8_t)(historyNext_ + HISTORY - i - 1U) % HISTORY];
+      if ((int32_t)(ms - earlier.ms) >= 0) {
+        const int32_t span = (int32_t)(later.ms - earlier.ms);
+        const float t = span > 0 ? (float)(int32_t)(ms - earlier.ms) / (float)span : 0.0f;
+        *out = earlier.pos + (int32_t)lroundf(t * (float)(later.pos - earlier.pos));
+        return true;
+      }
+    }
+    return false;  // older than the history
+  }
+
   // ======================= route frame =======================
   void beginRoute(uint32_t now) {
     routeTarget_ = headingReady(now) ? continuous_ : estimatedHeading();
@@ -319,7 +501,7 @@ class HeadingControl {
     // Each straight is a new hallway (a turn came before it). The learned gyro
     // drift is a property of the sensor and is kept.
     axisKnown_ = lateralKnown_ = widthKnown_ = centerActive_ = false;
-    axisRejects_ = lateralRejects_ = 0;
+    axisRejects_ = lateralRejects_ = lateralAgreed_ = 0;
     centerTargetDeg_ = 0.0f;
     lastRealignDeg_ = 0.0f;
     segmentAxisUpdates_ = segmentWallScans_ = 0;
@@ -514,6 +696,19 @@ class HeadingControl {
   }
 
   // ======================= diagnostics =======================
+  // The latest fresh C line (the Pi's CX), heading-free: the travel still to the centre.
+  struct CentreView {
+    uint32_t acquisition = 0, scanMs = 0;
+    float offsetCm = 0.0f;
+  };
+  // A new Pi process numbers its scans from the start again.
+  void resetCentreEvidence() { centreValid_ = haveCentreAcquisition_ = false; }
+  bool centreViewSince(uint32_t sinceMs, uint32_t now, CentreView* out) const {
+    if (!centreValid_ || !out || (int32_t)(centre_.scanMs - sinceMs) < 0 ||
+        now - centre_.scanMs > WALL_MAX_AGE_MS) return false;
+    *out = centre_;
+    return true;
+  }
   struct RearView {
     uint32_t acquisition = 0, scanMs = 0;
     float distanceCm = 0.0f, axisDeg = 0.0f;
@@ -551,10 +746,87 @@ class HeadingControl {
     return deg;
   }
 
+  // Where the hallway centre lies on a leaving straight, as a mean wheel position (see
+  // LEAVING_CENTRE_* above): a straight line through (CX, wheel position) pairs. Measurement
+  // only: it never grants or holds motion.
+  class CentreGuide {
+   public:
+    // One fresh scan: the wheels' mean position when it was taken and the Pi's CX. True when
+    // it is a new acquisition.
+    bool addView(uint32_t acquisition, int32_t positionAtScan, float offsetCm) {
+      if (haveAcquisition_ && (int32_t)(acquisition - lastAcquisition_) <= 0) return false;
+      haveAcquisition_ = true;
+      lastAcquisition_ = acquisition;
+      ++views_;
+      lastOffsetCm_ = offsetCm;
+      if (n_ > 0) {
+        const float rate = stepsPerCm();
+        const float own = (float)(positionAtScan - origin_) + offsetCm * rate;  // this scan's centre
+        if (fabsf(own - centreFromOrigin()) > LEAVING_CENTRE_AGREE_CM * rate) {
+          ++rejected_;
+          if (++rejectsInRow_ < LEAVING_CENTRE_RESEED_REJECTS) return true;
+          ++reseeds_;
+          n_ = 0;  // three in a row agree with each other, not with the line: start again
+        }
+      }
+      if (n_ == 0) {
+        origin_ = positionAtScan;
+        sumX_ = sumY_ = sumXX_ = sumXY_ = 0.0;
+        minX_ = maxX_ = offsetCm;
+      }
+      rejectsInRow_ = 0;
+      const double x = offsetCm, y = (double)(positionAtScan - origin_);
+      ++n_;
+      sumX_ += x;
+      sumY_ += y;
+      sumXX_ += x * x;
+      sumXY_ += x * y;
+      if (offsetCm < minX_) minX_ = offsetCm;
+      if (offsetCm > maxX_) maxX_ = offsetCm;
+      return true;
+    }
+    bool confirmed() const { return n_ >= LEAVING_CENTRE_CONFIRM_VIEWS; }
+    // Wheel steps per centimetre of CX: learned from the scans once they span
+    // LEAVING_CENTRE_LEARN_CM, the floor's figure before that.
+    float stepsPerCm() const {
+      if (n_ < 3 || maxX_ - minX_ < LEAVING_CENTRE_LEARN_CM) return LEAVING_CENTRE_STEPS_PER_CM;
+      const double meanX = sumX_ / n_, meanY = sumY_ / n_;
+      const double spread = sumXX_ / n_ - meanX * meanX;
+      if (spread <= 1e-6) return LEAVING_CENTRE_STEPS_PER_CM;
+      float rate = (float)(-(sumXY_ / n_ - meanX * meanY) / spread);
+      const float low = LEAVING_CENTRE_STEPS_PER_CM * LEAVING_CENTRE_RATE_MIN;
+      const float high = LEAVING_CENTRE_STEPS_PER_CM * LEAVING_CENTRE_RATE_MAX;
+      if (!(rate >= low)) rate = low;   // also a NaN
+      if (rate > high) rate = high;
+      return rate;
+    }
+    int32_t centrePosition() const { return origin_ + (int32_t)lroundf(centreFromOrigin()); }
+    uint16_t views() const { return views_; }
+    uint16_t rejected() const { return rejected_; }
+    uint16_t reseeds() const { return reseeds_; }
+    float lastOffsetCm() const { return lastOffsetCm_; }
+
+   private:
+    // The line's wheel position where CX is zero, from the first used scan's position.
+    float centreFromOrigin() const {
+      if (n_ == 0) return 0.0f;
+      return (float)(sumY_ / n_ + (double)stepsPerCm() * (sumX_ / n_));
+    }
+    bool haveAcquisition_ = false;
+    uint32_t lastAcquisition_ = 0;
+    int32_t origin_ = 0;
+    uint16_t n_ = 0;
+    double sumX_ = 0.0, sumY_ = 0.0, sumXX_ = 0.0, sumXY_ = 0.0;
+    float minX_ = 0.0f, maxX_ = 0.0f;
+    uint8_t rejectsInRow_ = 0;
+    uint16_t views_ = 0, rejected_ = 0, reseeds_ = 0;
+    float lastOffsetCm_ = 0.0f;
+  };
+
  private:
   static constexpr uint8_t HISTORY = 64;  // 1.28 s at 50 Hz: covers the oldest fused scan
   static constexpr uint8_t WALL_LEFT = 0x01, WALL_RIGHT = 0x02, WALL_HEADING = 0x04;
-  struct HeadingPoint { uint32_t ms; float deg; };
+  struct HeadingPoint { uint32_t ms; float deg; int32_t pos; };  // pos: mean wheel position
   struct WallSample {
     bool valid = false;
     uint32_t acquisition = 0, scanMs = 0;
@@ -585,12 +857,16 @@ class HeadingControl {
   uint32_t lastRearAcquisition_ = 0;
   uint32_t rearGeneration_ = 0;
   float rearHeadingDeg_ = 0.0f;
+  CentreView centre_;
+  bool centreValid_ = false, haveCentreAcquisition_ = false;
+  uint32_t lastCentreAcquisition_ = 0;
   // fusion
   bool axisKnown_ = false, lateralKnown_ = false, widthKnown_ = false, centerActive_ = false;
   float axisDeg_ = 0.0f, driftDps_ = 0.0f, lateralCm_ = 0.0f, widthCm_ = 0.0f;
   float centerTargetDeg_ = 0.0f, lastRealignDeg_ = 0.0f;
   uint32_t axisAtMs_ = 0, lateralAtMs_ = 0, axisReseeds_ = 0;
   uint8_t axisRejects_ = 0, lateralRejects_ = 0;
+  uint8_t lateralAgreed_ = 0;   // consecutive gated wall updates since the lateral was (re)seeded
   uint16_t segmentAxisUpdates_ = 0, segmentWallScans_ = 0;
   // route
   float routeTarget_ = 0.0f;
@@ -616,8 +892,12 @@ class HeadingControl {
 
   bool lidarSteering() const { return centering_ && WALL_FUSION_ENABLED && axisKnown_; }
 
-  void pushHistory(uint32_t ms, float deg) {
-    history_[historyNext_] = {ms, deg};
+  static int32_t meanPosition(int32_t position1, int32_t position2) {
+    return (int32_t)(((int64_t)position1 + (int64_t)position2) / 2);
+  }
+
+  void pushHistory(uint32_t ms, float deg, int32_t pos) {
+    history_[historyNext_] = {ms, deg, pos};
     historyNext_ = (uint8_t)((historyNext_ + 1U) % HISTORY);
     if (historyCount_ < HISTORY) ++historyCount_;
   }
@@ -765,6 +1045,32 @@ class HeadingControl {
     rearHeadingDeg_ = angle * 0.01f;
   }
 
+  // C,<acq>,<age ms>,<valid>,<to centre mm>. A damaged line or one that is not valid
+  // withdraws the view; a repeated or older acquisition is ignored.
+  void handleCentreLine(const char* line, uint32_t now) {
+    char copy[96];
+    const size_t length = strnlen(line, sizeof(copy));
+    if (length >= sizeof(copy)) { centreValid_ = false; return; }
+    memcpy(copy, line, length + 1U);
+    char* field = checkedFields(copy);
+    unsigned long acquisition = 0, age = 0, valid = 0;
+    long offsetMm = 0;
+    if (!field || !parseUnsigned(&field, ',', &acquisition) ||
+        !parseUnsigned(&field, ',', &age) || !parseUnsigned(&field, ',', &valid) ||
+        !parseSigned(&field, '\0', &offsetMm) ||
+        valid > 1 || age > WALL_MAX_AGE_MS || offsetMm < -3000 || offsetMm > 3000) {
+      centreValid_ = false;
+      return;
+    }
+    if (haveCentreAcquisition_ && (int32_t)((uint32_t)acquisition - lastCentreAcquisition_) <= 0) return;
+    haveCentreAcquisition_ = true;
+    lastCentreAcquisition_ = (uint32_t)acquisition;
+    centreValid_ = valid != 0;
+    centre_.acquisition = (uint32_t)acquisition;
+    centre_.scanMs = now - (uint32_t)age;
+    centre_.offsetCm = offsetMm * 0.1f;
+  }
+
   void fuseWall(uint32_t now) {
     float headingThen = 0.0f;
     if (!headingAnchored_ || !headingAt(wall_.scanMs, &headingThen)) {
@@ -808,13 +1114,27 @@ class HeadingControl {
     if (left && right) {
       const float width = wall_.leftCm + wall_.rightCm;
       if (width >= WIDTH_MIN_CM && width <= WIDTH_MAX_CM) {
+        const bool widthAgrees = !widthKnown_ || fabsf(width - widthCm_) <= WIDTH_GATE_CM;
         if (!widthKnown_) {
           widthCm_ = width;
           widthKnown_ = true;
-        } else if (fabsf(width - widthCm_) <= WIDTH_GATE_CM) {
+        } else if (widthAgrees) {
           widthCm_ += WIDTH_GAIN * (width - widthCm_);
         }
         measuredLateral = 0.5f * (wall_.rightCm - wall_.leftCm);
+        // 2026-11-19: a width off the known one means one side is not the hallway
+        // wall here (a doorway or alcove reads farther, a post nearer). Halving the
+        // two walls then put the robot up to half that recess off its real place,
+        // and four such scans reseeded the estimate there: the centring then steered
+        // toward the other wall. Of the two-wall middle and each wall alone (with the
+        // known width), take the one nearest the current estimate; posts on both
+        // sides still give the middle.
+        if (!widthAgrees && lateralKnown(now)) {
+          const float fromLeft = 0.5f * widthCm_ - wall_.leftCm;
+          const float fromRight = wall_.rightCm - 0.5f * widthCm_;
+          if (fabsf(fromLeft - lateralCm_) < fabsf(measuredLateral - lateralCm_)) measuredLateral = fromLeft;
+          if (fabsf(fromRight - lateralCm_) < fabsf(measuredLateral - lateralCm_)) measuredLateral = fromRight;
+        }
         haveLateral = true;
       }
     } else if (left && widthKnown_) {
@@ -824,19 +1144,27 @@ class HeadingControl {
       measuredLateral = wall_.rightCm - 0.5f * widthCm_;
       haveLateral = true;
     }
-    if (!haveLateral) return;
+    if (!haveLateral) {
+      lateralAgreed_ = 0;
+      return;
+    }
     if (!lateralKnown(now)) {
       lateralCm_ = measuredLateral;
       lateralKnown_ = true;
       lateralRejects_ = 0;
+      lateralAgreed_ = 0;
     } else if (fabsf(measuredLateral - lateralCm_) <= LATERAL_GATE_CM) {
       lateralCm_ += LATERAL_GAIN * (measuredLateral - lateralCm_);
       lateralRejects_ = 0;
-    } else if (++lateralRejects_ >= LATERAL_RESEED_REJECTS) {
-      lateralCm_ = measuredLateral;
-      lateralRejects_ = 0;
+      if (lateralAgreed_ < 255) ++lateralAgreed_;
     } else {
-      return;  // a single odd scan neither moves nor refreshes the estimate
+      lateralAgreed_ = 0;
+      if (++lateralRejects_ >= LATERAL_RESEED_REJECTS) {
+        lateralCm_ = measuredLateral;
+        lateralRejects_ = 0;
+      } else {
+        return;  // a single odd scan neither moves nor refreshes the estimate
+      }
     }
     lateralAtMs_ = now;
   }
@@ -869,12 +1197,13 @@ class HeadingControl {
     const float speed1 = fabsf((float)m1_->getCurrentSpeedInMilliHz(false)) * 0.001f;
     const float speed2 = fabsf((float)m2_->getCurrentSpeedInMilliHz(false)) * 0.001f;
     const float forwardSteps = 0.5f * (speed1 + speed2) * (elapsedMs * 0.001f);
-    crossTrackSteps_ += forwardSteps * sinf((continuous_ - routeTarget_) * DEG_TO_RAD);
+    // Arduino's DEG_TO_RAD/RAD_TO_DEG are doubles: the conversions back to float are written out.
+    crossTrackSteps_ += forwardSteps * sinf((float)((continuous_ - routeTarget_) * DEG_TO_RAD));
     const float limit = 0.5f * (float)(base1_ + base2_) * MAX_CROSS_TRACK_S;
     crossTrackSteps_ = constrain(crossTrackSteps_, -limit, limit);
     if (lateralKnown(now)) {
       const float axis = axisKnown_ ? axisAt(now) : routeTarget_;
-      lateralCm_ += forwardSteps / STEPS_PER_CM * sinf((continuous_ - axis) * DEG_TO_RAD);
+      lateralCm_ += forwardSteps / STEPS_PER_CM * sinf((float)((continuous_ - axis) * DEG_TO_RAD));
     }
   }
 
@@ -887,15 +1216,33 @@ class HeadingControl {
       else if (centerActive_ && magnitude < CENTER_RELEASE_CM) centerActive_ = false;
       if (centerActive_) {
         const float excess = copysignf(fmaxf(magnitude - CENTER_DEADBAND_CM, 0.0f), lateralCm_);
-        desired = constrain(-atanf(excess / CENTER_LOOKAHEAD_CM) * RAD_TO_DEG,
-                            -MAX_CENTER_DEG, MAX_CENTER_DEG);
+        const float bound = centerBoundDeg();
+        desired = (float)constrain(-atanf(excess / CENTER_LOOKAHEAD_CM) * RAD_TO_DEG, -bound, bound);
       }
     } else {
       centerActive_ = false;
     }
-    const float step = CENTER_SLEW_DEG_PER_S * dt;
+    // The faster slew only while the nudge is stronger than the ordinary bound, and
+    // only toward a command no larger than now (easing off is never slower).
+    const bool strong = fabsf(desired) > MAX_CENTER_DEG || fabsf(centerTargetDeg_) > MAX_CENTER_DEG;
+    const float step = (strong ? CENTER_STRONG_SLEW_DEG_PER_S : CENTER_SLEW_DEG_PER_S) * dt;
     centerTargetDeg_ += constrain(desired - centerTargetDeg_, -step, step);
   }
+
+ public:
+  // The centring bound for the present lateral estimate: MAX_CENTER_DEG near the
+  // centre line, more the nearer a wall (2026-11-19), for a confirmed estimate only.
+  float centerBoundDeg() const {
+    const float magnitude = fabsf(lateralCm_);
+    if (lateralAgreed_ < CENTER_STRONG_CONFIRMATIONS || magnitude <= CENTER_STRONG_FROM_CM)
+      return MAX_CENTER_DEG;
+    const float fraction = fminf(1.0f, (magnitude - CENTER_STRONG_FROM_CM) /
+                                           (CENTER_STRONG_FULL_CM - CENTER_STRONG_FROM_CM));
+    return MAX_CENTER_DEG + fraction * (MAX_CENTER_NEAR_WALL_DEG - MAX_CENTER_DEG);
+  }
+  uint8_t lateralAgreed() const { return lateralAgreed_; }
+
+ private:
 
   void clearRateAverage(uint32_t now) {
     probeStartedMs_ = now;
@@ -1032,8 +1379,8 @@ class HeadingControl {
     } else {
       // Lead predicts where the heading is going; the slow trim cancels steady
       // wheel mismatch without an on/off threshold that weaves on long runs.
-      returnHeadingDeg = constrain(-atanf(crossTrackSteps_ / lookaheadSteps()) * RAD_TO_DEG,
-                                   -MAX_RETURN_HEADING_DEG, MAX_RETURN_HEADING_DEG);
+      returnHeadingDeg = (float)constrain(-atanf(crossTrackSteps_ / lookaheadSteps()) * RAD_TO_DEG,
+                                          -MAX_RETURN_HEADING_DEG, MAX_RETURN_HEADING_DEG);
     }
     const float targetHeading = steeringTarget(now);
     const float errorDeg = constrain(continuous_ - targetHeading - returnHeadingDeg, -30.0f, 30.0f);

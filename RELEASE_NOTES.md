@@ -1,5 +1,233 @@
 # GARBY release notes
 
+## Developer remote drive and RunStart — 2026-11-23
+
+- Phone arrows support hold-to-drive with an expiring cloud lease. A tap gives a short nudge.
+- RunStart accepts 10,000 steps/s, 8,500 steps/s² and 650,000 steps per entry on the Pi and both controllers.
+- The coordinated update uses build `RUNSTART-20261123` on the Pi, BLE bridge and executor.
+  Deploy the matching Pi folder and both sketches with the updated app and Firebase rules.
+
+## Live route progress on Home — 2026-11-22
+
+- The executor reports wheel travel and the Pi adds it to the operator status for Home. The route
+  bar advances along the hallway, pauses during holds and completes after a confirmed arrival.
+- The app's Home confirmations share an aligned layout. Activity keeps return reports and
+  readiness checks. Home offers Return to Base. The shutdown confirmation is red.
+- Pi and executor build `TRIP-20261122` supply the tracker. MCU upload is **Executor only**.
+  Deploy the entire `RasPi/` folder and use the updated
+  [Android app](https://github.com/YAKITORIHOSHI/Garby-Mobile-App).
+
+## No more ghost dots, rear holds only for someone coming at GARBY fast, no calibration bumps — 2026-11-21 (afternoon)
+
+- **Ghost dots:** a single LiDAR return that was not in the scans just before (sunlight from a
+  window on the LiDAR's camera) no longer shows on the map or stops GARBY. On the afternoon run
+  73 of the 115 front stops were a single return; one at the same spot held GARBY in the long
+  hallway for over a minute. A thin thing that is really there is still seen, about a third of a second later.
+- **Behind GARBY:** people walking along at its pace, walking slowly, or passing close beside it
+  no longer stop it or hold its turns. Someone coming straight at its back fast (1 m/s or faster
+  relative to GARBY) stops it within 1 m. Parking is unchanged.
+- **Routes:** the calibration bumps are off both routes (5 steps now: out to the hallway centre,
+  turn, hallway, turn, back into place). "Bump calibrate" stays in RunStart on the phone and the
+  monitor.
+- Executor and Pi `GHOST-20261121`; bridge unchanged. **MCU upload: Executor only**; deploy the
+  whole RasPi/ (new `scan_speckle.py`). Each part also works with the other's previous build.
+
+## LiDAR holds only for what is on the path and near; straight start, parking at the wall — 2026-11-21
+
+- **Moving people:** GARBY stops for a moving person or object only when it is on GARBY's path
+  and within 1 m of it (slows within 2 m). Someone walking past beside it, or still far away,
+  no longer stops or slows it. Someone walking up behind it holds it only while it backs into
+  its spot or is about to turn, and only within 1 m. Before, a walker 3-4 m away stopped it.
+- **Still things counted as moving:** the Pi took the motors' reported speed as nearly twice the
+  real floor speed, so every still thing seemed to move along with GARBY. It now uses the
+  floor's measured 147 steps per cm.
+- **Beside the front corners:** the 60 cm front-diagonal limit now counts only what is in front
+  of the body (its width plus 10 cm each side); a person or wall beside it no longer stops it.
+- **Log:** every front stop names what it saw (`Front stop: nearest return ...`).
+- **Straight before the hallway run** (both routes): after the turn onto the hallway GARBY turns
+  in place until the LiDAR walls say it is straight (within 1 degree), whether or not it is
+  centred, and never moves sideways; the centring happens while it drives. Already straight, it
+  does not move. A person nearby only pauses it.
+- **Parking near the wall** (both routes): GARBY now backs until its rear is at the wall, also
+  from a turn spot on the hallway centre line (about 92 cm from A's wall, which the fixed 8200
+  steps did not reach). The rear edge it stops by is 22 cm behind the LiDAR (it was 30), the most
+  the station recording allows; a measured value parks it nearer still. With no wall in view it
+  still backs the 8200 steps.
+- The fixed 95 cm front stop, the side limits and the spin sweep are unchanged. Executor and Pi
+  `STRAIGHT-20261121` (the Pi part includes `NEAR-20261121`); **MCU upload: Executor only**;
+  deploy the whole RasPi/.
+
+## Leaving straight stops at the hallway centre the LiDAR measures — 2026-11-20
+
+- **Going to the centre:** the straight out of a parking spot no longer drives a fixed 8200 steps
+  (2-21 cm past the centre on the 2026-11-19 floor runs). The Pi measures the wall ahead and the
+  wall behind and GARBY stops midway between them, slowing for the last 10 cm. Its own wheel slip
+  is measured from the scans on the way. 8200 steps remain the limit, and what it drives with no
+  walls in view.
+- **Reverse to start** drives back what the leaving straight really covered.
+- Long hallway run and parking unchanged.
+- Build `CENTRE-20261120` on all three parts; **MCU upload: Both** (the bridge forwards the new
+  measurement) + RasPi/.
+
+## Location-aware Go/Return, LiDAR-led turns, one-move parking, movers-only holds — 2026-11-19 evening
+
+- **Where GARBY is:** Go to the Collection area only from the remembered Base; Return to Base from
+  the remembered Collection area, also when GARBY is idle there after an emergency stop, a release
+  or a power cycle (`[RESET:<id>:B]`, `RasPi/route_policy.py`). Developer: set the place by hand,
+  test A -> B and B -> A.
+- **No more stand-still centring:** the nudge centres GARBY while it drives the long hallway; a
+  robot facing far off its route, or seeing its walls far off it, stops instead of driving.
+- **Turns** end where the LiDAR walls say square (the parking wall for the turn before parking).
+- **Parking:** square once, then one 8200-step reverse, stopping at the wall if it gets there
+  first (the floor's wall is about 6400 steps behind the turn spot). A person passing while it
+  squares up only pauses it: it still squares before backing (fixed 2026-11-20).
+- **Holds:** leaving a spot, turning and parking, only moving objects (and, leaving, anything
+  within 25 cm of the front) stop GARBY; the long hallway keeps every check. Sonar: long hallway
+  only (since `CHECKSON-20261119`).
+- **App:** Home for janitors (where, what, one action), an **i** guide, regrouped Controls,
+  Developer place and route tests.
+- Build `JANITOR-20261120` (the evening's `JANITOR-20261119` plus two parking fixes from the final
+  review on 2026-11-20); Executor only + RasPi/ + APK + rules.
+
+## Checks-on steering, persistent parking place, extra backing — 2026-11-19
+
+- **Checks-on steering:** front steering clearance covers the swept path instead of treating
+  a side wall in a diagonal as an obstacle directly ahead. Side vetoes, distance STOPs,
+  thin objects and missing/stale evidence remain. Confirmed wall offsets progressively allow
+  stronger centring, up to 15 degrees near a wall; doorways do not invent a new hallway width.
+- **Runs:** an unexpected wheel-ramp stop short of a straight's target resumes only the missing
+  travel behind the existing gates. Repeated stops without progress fault; rejected commands,
+  operator stops and heading failures retain their rules. Logs now show travel left/restarts.
+- **Parking:** 300 additional backward steps at creep speed after the previous finish, once
+  across holds/Continue. The contact guard may shorten them. Both final route budgets grow by
+  300; earlier route distances, turns and motor directions retain their calibration.
+- **Sonar:** obstacle holds/slowdown only during long hallway route travel; turns, centring,
+  leaving and parking use LiDAR. Developer tests keep their selected sensors.
+- **Location:** the Pi saves the last route-confirmed place across shutdowns and republishes
+  existing database fields, including reverse completion. No app rebuild is needed.
+- **MCU upload requirement: Executor only**, whole `MAIN_EXECUTOR_CODE` sketch, build
+  `CHECKSON-20261119`; deploy the whole `RasPi/` folder with the same ID. This incorporates prior
+  pending executor changes. No upload or service restart was performed by this software task.
+  Evidence and limits: `docs/checks-on-location-2026-11-19.md`.
+
+## Parking against the wall, the centre turn, phone alerts — 2026-11-19 (evening)
+
+- **Parking ends almost touching the wall:** about 1.5–2.5 cm off it in the model, against the
+  12–14 cm of today's floor runs. The robot backs in as before to about 6 cm off the wall, then
+  stands, measures the wall and creeps the rest with the travel per step it measured itself (the
+  wheels cover about half the distance the code assumed). Beside the wall it never spins: a
+  robot more than 2 degrees off square, or one that loses sight of the wall, parks where it
+  stands instead of waiting for good. The real gap depends on the LiDAR-to-rear-edge distance
+  (30 cm assumed, never measured).
+- **The turn at the hallway centre** after leaving a spot is no longer held by the far wall in
+  front. During that turn only a moving object or anything inside the circle the robot sweeps
+  holds it.
+- **People who stop for GARBY:** checked; it already goes on about a second after they stand
+  still, unless they stand in its way. No change.
+- **Phone app (prepared, not built):** the route line reads "Collection point → Base" while
+  returning, with an arrow marker; alerts for a blocked route, arrivals, the emergency stop, a
+  route fault and lost reports.
+- **MCU upload requirement: Executor only** (`PARKCLOSE-20261119`); the S3 is unchanged. Pi
+  `RasPi/` deployed by a service restart. Details: `docs/park-close-centre-turn-2026-11-19.md`.
+
+## Warnings rundown; Logs tab Copy, Clear and glass; Controls on the marble — 2026-11-19 (later)
+
+- **No warnings left in GARBY's own code** on any checked build: both ESP32 sketches, the host
+  firmware tests with MSVC (13 conversion/deprecation warnings written out or removed), Python
+  with all warnings on, and the app (Kotlin, Gradle, Lint). The robot's compiled machine code is
+  unchanged. Two motor/servo libraries still warn; see the report.
+- **App:** the Logs lines sit in a white liquid-glass container, with **Copy** and **Clear** in
+  its top bar. Clear only hides lines on that phone; the Pi's log is unchanged. Controls now uses
+  the same marble background as the other tabs.
+- **MCU upload requirement: None** for this change (executor `STATUS-20261119` still awaits its
+  own upload). No Pi deployment; a new APK. Details: `docs/warnings-rundown-2026-11-19.md`.
+
+## Activity-tab general status, phone logs, faster LiDAR plug-in — 2026-11-19
+
+- **The Activity tab ends with a general status:** RasPi (LiDAR, level and gas sensor) and MCU
+  (SIM module, MPU, motor drivers, load cell), each OK / Check / Problem / Unknown with the Pi's
+  own words, e.g. "Not connected: plug in its USB cable and power; it starts by itself". Home's
+  Robot link, LiDAR and Sensor board tiles were removed as duplicates. Display only.
+- **A Logs tab** shows the Pi's newest 200 log lines (All / Warnings / Errors), sent only while
+  the tab is open. The tabs are now Home · Controls · Map · Activity · Logs.
+- **A just-plugged LiDAR starts within seconds:** a port that is still silent when it appears is
+  checked again every 3 s for 20 s (it used to wait 30 s).
+- **MCU upload requirement: Executor only** (`STATUS-20261119`, includes the unflashed
+  `PARKTURN-20261118`). Pi `STATUS-20261119`; new APK and database rules. Details:
+  `docs/status-logs-2026-11-19.md`.
+
+## GARBY starts at boot without the LiDAR plugged in — 2026-11-18 (late)
+
+- **The boot service checks only the Pi itself.** Its pre-start check used to fail while the
+  LiDAR, the sensor board or Bluetooth power was missing, so GARBY did not start, the phone
+  saw "GARBY's Pi is not reporting" and the Danger tab's Reboot / Shut down stayed grey. Those
+  three are now `WAIT` lines: GARBY starts, reports to the phone, and finds each one when it is
+  plugged in and powered. Missing software (Python packages, the ROS LiDAR package) still
+  stops the start. Without scans nothing moves, as before. `--check-runtime --require-devices`
+  keeps the strict check for the bench.
+- **MCU upload requirement: None.** Pi only: `RasPi/check_runtime.py`. The installed service
+  picked it up by itself at 23:59 with nothing plugged in; no reinstall or sudo step.
+  Details: `docs/boot-start-without-devices-2026-11-18.md`.
+
+## Danger tab, start at boot, parking checked — 2026-11-18
+
+- **The app's Danger section** reboots or shuts down the Raspberry Pi (`sudo systemctl
+  reboot|poweroff`), and holds **Restart Pi and controllers**, moved from Controls. Each asks
+  first, needs the emergency stop on (confirmed by the controllers while they are connected)
+  and leaves it on. Shut down, then wait about 20 s before switching the power off. The
+  controllers and the bin/gas board are not restarted by the Pi-only buttons.
+- **GARBY starts at boot with one command:** `sudo python3 RasPi/install_startup.py`. It runs
+  headless, with its log in `~/garby-logs`, and also allows exactly the two power commands
+  without a password. `--remove` undoes both. The settings file is optional now.
+- **Parking and the A <-> B run were checked:** both routes turn left twice; parking squares
+  to the wall, watches the gap and stops 5 cm short. Those fixes are in the executor build
+  `PARKTURN-20261118`, which is still not on the board. One case can still hold GARBY at B
+  (an interruption in the last ~20 cm with more than 1 degree of drift); a fix is proposed,
+  not made.
+- **The LiDAR is found without a restart.** If it is not plugged in or not powered, GARBY keeps
+  looking every 2 s and starts it as soon as it streams; unplugged mid-run, it looks again at
+  once. The map and log say "no restart needed" instead of "failed" and an error per attempt.
+- **Heat and resets leave evidence now.** Today's records show a light load (3 % during the
+  floor run), a working fan, no kernel under-voltage message and one abrupt reset (14:05:55),
+  but the floor run kept no log. Every headless run now keeps `~/garby-logs/bridge.log`, with a
+  `Pi health` line every minute (temperature, CPU clock, fan, load, input voltage, throttling)
+  and a warning at 70/75/80/85 C or a new throttle state. The installer adds the robot account
+  to `video` so those readings work when GARBY is started by hand. Builds and checks on the Pi
+  run at low priority on two cores. Details: `docs/pi-heat-resets-2026-11-18.md`.
+- **MCU upload requirement for this change: None.** Deploy the entire `RasPi/` directory
+  (`DANGER-20261118`) and install the new APK; merge the example database rules (two new
+  actions). Still pending from earlier today: **Executor only** (`PARKTURN-20261118`). Nothing
+  was installed, uploaded or run on the robot. Details: `docs/danger-tab-startup-2026-11-18.md`.
+
+## Parking at both ends, 100-degree turns, first leg, +10% speed — 2026-11-18
+
+- **B -> A turns left twice**, like A -> B. GARBY leaves B driving forward, so retracing the
+  way it came takes the same turns. With two right turns it went the wrong way down the
+  hallway, or arrived facing the station wall. Its final reverse is a station step again.
+- **Parking squares itself to the wall after a long turn.** A turn of about 100 degrees left
+  the parking wall 10 degrees off. That was past the 8-degree limit, so GARBY stood frozen with
+  its back to its spot. Corrections now go up to 15 degrees over 4 measured passes. A result
+  within 1.5 degrees is accepted after that, and larger ones are retried every 5 s. The walls
+  square ordinary turns and the pre-run centring up to 15 degrees too.
+- **The wall behind a parking spot no longer stops the reverse.** During a route's backing
+  step, the Pi leaves the fitted parking wall out of the rear box. The executor stops 5 cm
+  short of that wall if the calibrated steps would go further. Anything else behind still holds.
+- **The first leg is not stopped by the far wall.** On the steps leaving a spot, the forward
+  sonar holds only inside the travel left before the turn (+25 cm; 25 cm always holds).
+- **Maximum route speed 6160 steps/s** (was 5600). Steering scales with it. Other speeds are
+  unchanged.
+- **MCU upload requirement for this change: Executor only** (`PARKTURN-20261118`). Also deploy
+  the entire `RasPi/` directory (`PARKTURN-20261118`). The bridge is unchanged. Nothing was
+  uploaded or run on the robot. Details: `docs/parking-turns-2026-11-18.md`.
+
+## Executor builds on the Windows flasher — 2026-11-18
+
+- The executor compiles as C++11 again, which is how the flasher's PlatformIO builds it on
+  Windows. A default value on the route step's `flags` made every route table entry an error
+  there. Behaviour is unchanged.
+- The firmware test runner now parses both sketches as C++11 before its host tests.
+  Evidence: `artifacts/cxx11-build-fix-2026-11-18/VERIFICATION.md`.
+
 ## Phone controls checked one by one — 2026-11-18
 
 - The phone's RunStart Continue/Reverse/Discard, its arrows and their Stop now reach the robot.

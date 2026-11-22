@@ -28,6 +28,12 @@ SENSOR_PROBE_S = 5.0
 # A silent port may belong to a board that is still booting. Retry it, but rarely,
 # since opening some USB adapters can still pulse their control lines.
 NEGATIVE_RETRY_S = 30.0
+# Except just after it appears (owner, 2026-11-19: keep watching for the LiDAR so no restart
+# is needed): a just-plugged X3 may still be spinning up and a sensor board booting at the
+# first probe, which then waited the whole 30 s. For FRESH_DEVICE_S after a device appears
+# (a re-plug is a new device) a silent port is listened to again every FRESH_RETRY_S.
+FRESH_DEVICE_S = 20.0
+FRESH_RETRY_S = 3.0
 
 _LIDAR_HEADER = b"\xaa\x55"
 _LIDAR_HEADER_BYTES = 10
@@ -195,10 +201,12 @@ class PortDetector:
     def _matches(self, real, port, role):
         record = self._records.get(real)
         if record is None:
-            record = {"identity": self._identify(real), "checked": {}}
+            record = {"identity": self._identify(real), "checked": {}, "seen": self._clock()}
             self._records[real] = record
         checked = record["checked"].get(role)
-        if checked is not None and self._clock() - checked < NEGATIVE_RETRY_S:
+        now = self._clock()
+        quiet = FRESH_RETRY_S if now - record["seen"] < FRESH_DEVICE_S else NEGATIVE_RETRY_S
+        if checked is not None and now - checked < quiet:
             return False
         baud, window, signature, done = self._probes[role]
         record["checked"][role] = self._clock()

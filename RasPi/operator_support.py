@@ -7,6 +7,8 @@ import tempfile
 import threading
 import time
 
+import pi_power
+
 
 class StopLatchStore:
     """A stop survives process/Pi restarts until an acknowledged explicit release."""
@@ -84,6 +86,8 @@ class OperatorControl:
     # REVERSE (2026-11-14) releases it into the way back to that route's start.
     ACTIONS = {"ESTOP", "RELEASE", "CONTINUE", "REVERSE", "SONAR_OFF", "SONAR_ON", "REBOOT"}
     RELEASING = ("RELEASE", "CONTINUE", "REVERSE")
+    # The Pi alone, from the phone's Danger tab (owner, 2026-11-18): never sent to a controller.
+    PI_POWER = {"PI_SHUTDOWN": "shutdown", "PI_REBOOT": "reboot"}
 
     def __init__(self, store=None):
         self._lock = threading.RLock()
@@ -113,6 +117,8 @@ class OperatorControl:
         self._message = ""
         self._rebooting = False
         self._reboot_error = None
+        # PI_SHUTDOWN / PI_REBOOT committed and not failed: nothing else may start meanwhile.
+        self._pi_power = None
 
     def _persist(self, stopped):
         try:
@@ -146,7 +152,7 @@ class OperatorControl:
 
     def blocks_motion(self):
         with self._lock:
-            return self.local_stop or self._estop is True or self._rebooting
+            return self.local_stop or self._estop is True or self._rebooting or bool(self._pi_power)
 
     def status(self, connected, now=None):
         now = self._now(now)
@@ -157,12 +163,15 @@ class OperatorControl:
                 self._message = "Action unconfirmed; waiting for controller status"
             supported = connected and self._fresh(self._status_at, now)
             idle = self._state == "IDLE" and self._fresh(self._state_at, now)
-            free = supported and not self._pending and not self._rebooting
+            free = supported and not self._pending and not self._rebooting and not self._pi_power
             stopped = self._estop if supported else None
             message = self._message
-            if self._pending:
+            if self._pi_power:
+                message = self._message
+            elif self._pending:
                 message = f"{self._pending['action']}: awaiting executor acknowledgement"
-            elif self._message.startswith(("Pi reboot failed:", "Stop state storage failed", "Request counter storage failed")):
+            elif self._message.startswith(("Pi reboot failed:", "Pi shutdown failed:", "Stop state storage failed",
+                                            "Request counter storage failed")):
                 message = self._message
             elif self.local_stop and stopped is not True:
                 message = "STOP requested locally; executor confirmation unavailable"
@@ -174,7 +183,7 @@ class OperatorControl:
                 message = f"Pi reboot failed: {self._reboot_error}; STOP remains latched"
             return {
                 "supported": bool(supported), "connected": bool(connected),
-                "pending": self._pending is not None or self._rebooting,
+                "pending": self._pending is not None or self._rebooting or bool(self._pi_power),
                 "emergency_stopped": stopped,
                 "ultrasonic_enabled": self._sonar if supported else None,
                 "can_configure": bool(free and idle),
@@ -186,6 +195,13 @@ class OperatorControl:
                                     and self._reverse is True),
                 "route_to_reverse": self._reverse if supported else None,
                 "can_reset": bool(free and stopped and self.local_stop and self._persistence_ok),
+                # Shut down / reboot the Pi alone (2026-11-18). With the controllers connected
+                # their confirmed stop is required, as for the restart. Without a controller
+                # link nothing can move the wheels (no path packets reach them) and the request
+                # latches the stop here, so it is applied once the link is back.
+                "can_power_pi": bool(not self._pending and not self._rebooting and not self._pi_power
+                                     and self._persistence_ok
+                                     and (not connected or (stopped is True and self.local_stop))),
                 "message": message or "Controller settings confirmed",
             }
 
@@ -351,14 +367,55 @@ class OperatorControl:
         with self._lock:
             return self._rebooting and self.local_stop and self._persistence_ok
 
+    def pi_power_request(self, action, connected, now=None):
+        """Commit to shutting down or rebooting the Pi alone: (True, "") or (False, reason).
+
+        Nothing is sent to the controllers. Once committed, no other operator action is taken
+        until ``pi_power_result`` reports a failure; the stop stays latched either way."""
+        if action not in self.PI_POWER:
+            raise ValueError("Unknown Pi power action")
+        word = self.PI_POWER[action]
+        now = self._now(now)
+        with self._lock:
+            status = self.status(connected, now)
+            if not status["can_power_pi"]:
+                if self._pending or self._rebooting or self._pi_power:
+                    return False, "another action is still in progress"
+                if not self._persistence_ok:
+                    return False, "stop state storage failed; the stop could not be kept latched"
+                if status["emergency_stopped"] is None:
+                    return False, "waiting for the controllers to confirm the emergency stop"
+                return False, "apply the emergency stop first; the controllers must confirm it"
+            if not connected and not self.local_stop:
+                # No controller link: latch here, so the stop reaches them when it returns.
+                self.local_stop = True
+                if not self._persist(True):
+                    return False, "stop state storage failed; the stop could not be kept latched"
+            self._pi_power = action
+            self._message = f"Pi {word} requested; STOP remains latched"
+            return True, ""
+
+    def pi_power_result(self, error):
+        """The OS refused the committed shutdown/reboot: other actions are possible again."""
+        with self._lock:
+            word = self.PI_POWER.get(self._pi_power or "", "power action")
+            self._pi_power = None
+            text = str(error)
+            if any(marker in text for marker in REBOOT_NEEDS_PERMISSION):
+                text = pi_power.SETUP_HINT
+            self._message = f"Pi {word} failed: {text[:150]}; STOP remains latched"
+
 
 # Ubuntu lets only the user at the Pi's own screen reboot without a password. From an
-# ssh session (the owner's ssh -Y, 2026-11-16) systemd answers this; a one-time rule
-# file (RasPi/49-garby-reboot.rules) allows the robot account to reboot.
-REBOOT_NEEDS_PERMISSION = ("Interactive authentication required", "Access denied")
+# ssh session (the owner's ssh -Y, 2026-11-16) or the boot service systemd answers this.
+# Either one-time permission file lets the robot account reboot: the sudo rule
+# (RasPi/garby-power.sudoers, 2026-11-18, installed by install_startup.py, also used by
+# the phone's Danger tab) or the older polkit rule (RasPi/49-garby-reboot.rules).
+REBOOT_NEEDS_PERMISSION = ("Interactive authentication required", "Access denied",
+                           "a password is required")
 REBOOT_PERMISSION_HINT = (
-    "the Pi does not allow a reboot from this ssh session. One-time fix: sudo install -m 644 "
-    "RasPi/49-garby-reboot.rules /etc/polkit-1/rules.d/ (see DEPLOYMENT_AND_ACCEPTANCE.md). "
+    "the Pi does not let GARBY reboot it. One-time setup on the Pi: sudo python3 "
+    "RasPi/install_startup.py (see DEPLOYMENT_AND_ACCEPTANCE.md). "
     "The bridge and executor restart by themselves")
 
 
@@ -370,8 +427,14 @@ def reboot_error_text(error):
 
 
 def reboot_pi():
-    """Orderly OS reboot. No shell, forced reboot, privilege changes or password prompt."""
-    result = subprocess.run(["systemctl", "--no-ask-password", "reboot"],
+    """Orderly OS reboot. No shell, forced reboot, privilege changes or password prompt.
+
+    ``sudo -n systemctl reboot`` when the sudo rule allows it, else ``systemctl`` itself
+    (allowed at the Pi's own screen, or with the polkit rule)."""
+    if pi_power.permitted("reboot"):
+        pi_power.power("reboot")
+        return
+    result = pi_power.run_power_command(["systemctl", "--no-ask-password", "reboot"],
                             capture_output=True, text=True, timeout=10, check=False)
     if result.returncode:
         raise RuntimeError((result.stderr.strip() or result.stdout.strip()

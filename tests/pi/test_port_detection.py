@@ -181,6 +181,50 @@ class PortDetectorTests(unittest.TestCase):
         bus.devices["/dev/ttyUSB0"] = SENSOR  # not re-plugged, so not re-examined
         self.assertIsNone(detector.find(SENSOR))
 
+    def test_a_just_plugged_lidar_that_is_still_starting_is_found_within_seconds(self):
+        # Owner, 2026-11-19: GARBY must keep watching for the LiDAR so no restart is needed.
+        # A just-plugged X3 can still be spinning up at its first probe; the 30 s quiet
+        # period then kept it waiting about half a minute (hot-plug simulation, 32 s).
+        bus = FakeBus({"/dev/ttyUSB0": None})
+        detector = bus.detector()
+        self.assertIsNone(detector.find(LIDAR))  # plugged in, not streaming yet
+        bus.devices["/dev/ttyUSB0"] = LIDAR      # it starts streaming
+        bus.now += 3.0
+        self.assertEqual(detector.find(LIDAR), "/dev/ttyUSB0")
+
+    def test_a_silent_port_is_retried_quickly_only_while_it_is_new(self):
+        # Every open can pulse an adapter's control lines (a sensor board may reset), so the
+        # quick retries last only FRESH_DEVICE_S after a device appears, and again after a
+        # re-plug; a port that stays silent is then listened to every NEGATIVE_RETRY_S.
+        bus = FakeBus({"/dev/ttyUSB0": None})
+        detector = bus.detector()
+        start = bus.now
+
+        def probe_times(seconds):
+            times = []
+            for _ in range(seconds):
+                bus.now += 1.0
+                before = len(bus.opened)
+                detector.find(LIDAR)
+                if len(bus.opened) > before:
+                    times.append(bus.now - start)
+            return times
+
+        detector.find(LIDAR)
+        times = probe_times(int(port_detection.FRESH_DEVICE_S + 3 * NEGATIVE_RETRY_S))
+        early = [t for t in times if t <= port_detection.FRESH_DEVICE_S]
+        late = [t for t in times if t > port_detection.FRESH_DEVICE_S]
+        self.assertGreaterEqual(len(early), 4)
+        self.assertTrue(all(b - a <= port_detection.FRESH_RETRY_S
+                            for a, b in zip([0.0] + early, early)))
+        self.assertTrue(all(b - a >= NEGATIVE_RETRY_S for a, b in zip(late, late[1:])))
+        self.assertLessEqual(len(late), 4)
+        # Re-plugged: a new device, so it gets quick retries again.
+        bus.identity["/dev/ttyUSB0"] = 2
+        start = bus.now
+        detector.find(LIDAR)
+        self.assertGreaterEqual(len(probe_times(int(port_detection.FRESH_DEVICE_S))), 4)
+
     def test_silent_port_is_retried_only_after_the_quiet_period(self):
         bus = FakeBus({"/dev/ttyUSB0": None})
         detector = bus.detector()

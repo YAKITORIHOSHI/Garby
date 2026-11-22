@@ -15,6 +15,9 @@
 //      one W line. The executor fuses it with the gyro (HeadingControl.h).
 //   3. forwards the unmasked rear fit RD/RH as a D line for parking only,
 //      including an explicit unavailable fit on acquisitions without that wall.
+//   4. forwards the Pi's CX (2026-11-20: on a leaving straight, the travel still to the
+//      midpoint between the wall ahead and the wall behind) as a C line, also explicitly
+//      unavailable on acquisitions without it. The executor ends the leaving straight there.
 // Its 50 Hz M line carries calibrated yaw and the permission bits. Neither line
 // is ACKed, refreshes path freshness, or can release a STOP.
 // All distances are centimetres from the Pi.
@@ -50,6 +53,8 @@ struct SteeringFrame {
   float wallLeft = 0, wallRight = 0, headingDeg = 0;   // WL, WR, H
   bool rearWallKnown = false;
   float rearDistance = 0, rearHeading = 0;            // RD, RH; parking only
+  bool centreKnown = false;
+  float centreOffset = 0;                             // CX; leaving straight only, - = past it
   bool ageKnown = false;
   uint32_t ageMs = 0;            // G
 };
@@ -112,6 +117,22 @@ inline bool formatRearWallLine(char* out, size_t size, uint32_t acquisition, uin
       (unsigned long)acquisition, (unsigned long)ageMs, valid ? 1U : 0U,
       valid ? lroundf(f.rearDistance * 10.0f) : 0L,
       valid ? lroundf(f.rearHeading * 100.0f) : 0L);
+  if (used <= 0 || (size_t)used >= sizeof(payload)) return false;
+  const int total = snprintf(out, size, "%s*%02X", payload, (unsigned)lineChecksum(payload));
+  return total > 0 && (size_t)total < size;
+}
+
+// C,<acquisition>,<age ms>,<valid 0|1>,<to centre mm>*<xor>
+// Sent for every acquisition, like D: one without CX withdraws the last. Measurement only:
+// it never authorizes wheel movement or refreshes path permission.
+inline bool formatCentreLine(char* out, size_t size, uint32_t acquisition, uint32_t ageMs,
+                             const SteeringFrame& f) {
+  if (!out || ageMs > MAX_WALL_AGE_MS) return false;
+  const bool valid = f.centreKnown && fabsf(f.centreOffset) <= 300.0f;
+  char payload[64];
+  const int used = snprintf(payload, sizeof(payload), "C,%lu,%lu,%u,%ld",
+      (unsigned long)acquisition, (unsigned long)ageMs, valid ? 1U : 0U,
+      valid ? lroundf(f.centreOffset * 10.0f) : 0L);
   if (used <= 0 || (size_t)used >= sizeof(payload)) return false;
   const int total = snprintf(out, size, "%s*%02X", payload, (unsigned)lineChecksum(payload));
   return total > 0 && (size_t)total < size;

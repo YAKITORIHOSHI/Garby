@@ -77,6 +77,7 @@ class RuntimeForwardOnlyTests(unittest.TestCase):
         node.scan_callback(scan)
         self.assertIn("F=O|B=O", node.build_status_packets()[0])
 
+    @unittest.skipUnless(RECORDING.is_file(), "Station recording is available in local artifacts")
     def test_the_real_base_spot_releases_a_forward_start(self):
         for read_only in (False, True):
             with self.subTest(read_only=read_only):

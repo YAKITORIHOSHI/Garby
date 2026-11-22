@@ -18,6 +18,54 @@ class DeveloperControlTests(unittest.TestCase):
         why, _ = DeveloperTestControl.run_program([("F", 100)], 2351, 4800)
         self.assertEqual(why, "")
 
+    def test_runstart_bounds_match_the_new_controller_limits(self):
+        self.assertEqual(DeveloperTestControl.run_program([("F", 650000)], 10000, 8500),
+                         ("", "F650000"))
+        for steps, speed, accel in ((650001, 10000, 8500), (650000, 10001, 8500),
+                                    (650000, 10000, 8501)):
+            self.assertTrue(DeveloperTestControl.run_program([("F", steps)], speed, accel)[0])
+
+    def test_phone_hold_refresh_keeps_one_drive_and_expires_before_ble_write(self):
+        lease = {"sessionId": "a" * 32, "by": "operator", "direction": "W", "fast": True,
+                 "startedAt": 2000001, "expiresAt": 2001510}
+        self.assertTrue(self.control.update_phone_hold(lease, True, True, 2000010))
+        start = self.control.next_packet(True, True)
+        self.assertRegex(start, r"^\[TEST:[0-9]+:W:4702:0\]$")
+        self.control.mark_sent(start)
+        test_id = start.split(":")[1]
+        keep = f"[TEST KEEP:{test_id}]"
+
+        self.now = 101.0
+        lease["expiresAt"] = 2002510
+        self.assertTrue(self.control.update_phone_hold(lease, True, True, 2001010))
+        self.assertEqual(keep, self.control.next_packet(True, True))
+        self.now = 102.51
+        self.assertFalse(self.control.can_send(keep, True, True))
+        self.assertEqual(f"[TEST END:{test_id}]", self.control.next_packet(True, True))
+
+        # A delayed renewal for the same press cannot start another motion.
+        lease["expiresAt"] = 2004010
+        self.assertFalse(self.control.update_phone_hold(lease, True, True, 2002520))
+
+    def test_phone_hold_release_and_estop_require_a_new_press(self):
+        lease = {"sessionId": "b" * 32, "by": "operator", "direction": "A", "fast": False,
+                 "startedAt": 2000001, "expiresAt": 2001510}
+        self.assertFalse(self.control.update_phone_hold(lease, True, False, 2000010))
+        self.assertFalse(self.control.update_phone_hold(lease, True, True, 2000011))
+        lease.update(sessionId="c" * 32, startedAt=2000020)
+        self.assertTrue(self.control.update_phone_hold(lease, True, True, 2000020))
+        self.assertFalse(self.control.update_phone_hold(None, True, True, 2000021))
+        self.assertIsNone(self.control.next_packet(True, True))
+        self.control.receive("[TEST READY:1]")
+        self.assertFalse(self.control.update_phone_hold(lease, True, True, 2000022))
+        lease.update(sessionId="d" * 32, startedAt=2000030)
+        self.assertTrue(self.control.update_phone_hold(lease, True, True, 2000030))
+        self.control.mark_sent(self.control.next_packet(True, True))
+        self.control.stopped_by_emergency()
+        self.assertIsNone(self.control.next_packet(True, True, stopped=True))
+        self.control.receive("[TEST READY:1]")
+        self.assertFalse(self.control.update_phone_hold(lease, True, True, 2000031))
+
     def setUp(self):
         self.now = 100.0
         self.control = DeveloperTestControl(clock=lambda: self.now, wall_clock=lambda: 2000)

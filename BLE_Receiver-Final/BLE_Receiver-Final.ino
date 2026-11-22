@@ -101,7 +101,7 @@ static uint32_t executorStateAtMs = 0;
 #define TRANSPORT_STATS_INTERVAL_MS   10000UL
 #define BRIDGE_CPU_FREQUENCY_MHZ         160
 #define BRIDGE_TX_POWER_DBM                9
-#define BRIDGE_FIRMWARE_ID       "TURNSCALE-20261116"
+#define BRIDGE_FIRMWARE_ID       "RUNSTART-20261123"
 
 // Steering is continuous in the executor (HeadingControl.h). Bridge steering
 // tunables, the permission rules and the W line format are in SteeringAssist.h.
@@ -570,7 +570,7 @@ static FieldParseStatus extractField(const String& s,
     int idx = s.indexOf(key, searchStart);
     if (idx < 0) return result;
     if (idx == 0 || s.charAt(idx - 1) == '|') {
-      int vStart = idx + strlen(key);  // points just after "KEY="
+      int vStart = (int)(idx + strlen(key));  // points just after "KEY="
       int vEnd   = s.indexOf('|', vStart);
       if (vEnd < 0) vEnd = s.length();
       String v = s.substring(vStart, vEnd);
@@ -679,6 +679,9 @@ static void evaluateSteeringFrame(const String& sidesVal) {
   // Rear orientation is independent of the hallway fit and of GO permission.
   f.rearWallKnown = extractField(sidesVal, "RD=", f.rearDistance) == FieldParseStatus::VALID &&
       extractField(sidesVal, "RH=", f.rearHeading) == FieldParseStatus::VALID;
+  // The travel still to the hallway centre on a leaving straight (2026-11-20). A damaged
+  // value only withdraws it: it is not steering evidence.
+  f.centreKnown = extractField(sidesVal, "CX=", f.centreOffset) == FieldParseStatus::VALID;
   f.clearanceValid =
     extractField(sidesVal, "CF=", f.clearFront) == FieldParseStatus::VALID &&
     extractField(sidesVal, "CL=", f.clearLeft) == FieldParseStatus::VALID &&
@@ -701,6 +704,8 @@ static void evaluateSteeringFrame(const String& sidesVal) {
   if (f.ageKnown) {
     char line[96];
     if (formatRearWallLine(line, sizeof(line), acquisition, totalAgeMs, f))
+      sendMcuLine(line, false);
+    if (formatCentreLine(line, sizeof(line), acquisition, totalAgeMs, f))
       sendMcuLine(line, false);
   }
 
@@ -808,7 +813,7 @@ static bool sequenceIsNewer(uint32_t seq, uint32_t previous) {
 static String extractSegment(const String& raw, const char* prefix) {
   int idx = raw.indexOf(prefix);
   if (idx < 0) return "";
-  int valStart = idx + strlen(prefix);
+  int valStart = (int)(idx + strlen(prefix));
   int valEnd = raw.indexOf('|', valStart);
   if (valEnd < 0) valEnd = raw.length();
   String val = raw.substring(valStart, valEnd);
@@ -843,7 +848,7 @@ static bool parsePathBody(const String& body, String& frontCode, String& backCod
   turnCode = "";
   rearCode = "";
   int start = 0;
-  while (start < body.length()) {
+  while ((unsigned)start < body.length()) {  // start is never negative
     int end = body.indexOf('|', start);
     if (end < 0) end = body.length();
     String token = body.substring(start, end);
@@ -1149,7 +1154,7 @@ static bool developerDecimal(const String& value, uint64_t* out, bool zero = fal
 // Minimum developer speed: ceil(30 cm/s * 1600 / (pi * 6.5)) = 2351 steps/s.
 static constexpr uint32_t DEVELOPER_MIN_SPEED_HZ = 2351;
 static constexpr uint32_t DEVELOPER_HOLD_MAX_SPEED_HZ = 2 * DEVELOPER_MIN_SPEED_HZ;
-// RunStart: [TEST:<id>:P:<speed 2351..8000>:<accel 100..20000>:<op><1..100000>,...], 1..20
+// RunStart: [TEST:<id>:P:<speed 2351..10000>:<accel 100..8500>:<op><1..650000>,...], 1..20
 // steps with op F, B, L, R or C, or [TEST:<id>:C|U:<saved list id>]. The executor checks
 // the same bounds again and owns the saved list.
 static bool validRunFields(const String& fields, char action) {
@@ -1157,15 +1162,15 @@ static bool validRunFields(const String& fields, char action) {
   if (action != 'P') return fields.indexOf(':') < 0 && developerDecimal(fields, &value);
   const int s = fields.indexOf(':'), t = fields.indexOf(':', s + 1);
   if (s < 0 || t < 0 || fields.indexOf(':', t + 1) >= 0) return false;
-  if (!developerDecimal(fields.substring(0, s), &value) || value < DEVELOPER_MIN_SPEED_HZ || value > 8000U) return false;
-  if (!developerDecimal(fields.substring(s + 1, t), &value) || value < 100U || value > 20000U) return false;
+  if (!developerDecimal(fields.substring(0, s), &value) || value < DEVELOPER_MIN_SPEED_HZ || value > 10000U) return false;
+  if (!developerDecimal(fields.substring(s + 1, t), &value) || value < 100U || value > 8500U) return false;
   int at = t + 1, count = 0;
   while (true) {
     if (++count > 20) return false;
     const int comma = fields.indexOf(',', at);
     const String item = fields.substring(at, comma < 0 ? (int)fields.length() : comma);
     if (item.length() < 2 || String("FBLRC").indexOf(item.charAt(0)) < 0 ||
-        !developerDecimal(item.substring(1), &value) || value > 100000U) return false;
+        !developerDecimal(item.substring(1), &value) || value > 650000U) return false;
     if (comma < 0) return true;
     at = comma + 1;
   }

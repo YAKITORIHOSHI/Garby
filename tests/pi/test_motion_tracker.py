@@ -11,14 +11,16 @@ import raspi_path  # noqa: F401  (puts the deployable RasPi/ folder on sys.path)
 import math
 from pathlib import Path
 import random
+import sys
+import motion_tracker
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 
 from hallway_geometry import ChassisGeometry, analyze_hallway
-from motion_tracker import (EgoMotion, EgoMotionState, MotionTracker, STOP_TTC_S,
-                            build_segments, detect_objects)
+from motion_tracker import (DRIVE_SPEED_SCALE, EgoMotion, EgoMotionState, MotionTracker,
+                            STOP_TTC_S, build_segments, detect_objects)
 from scan_frame import build_scan_frame
 
 SCAN_HZ = 5.75
@@ -268,17 +270,8 @@ class StillWorldTest(unittest.TestCase):
 
 
 class PeopleTest(unittest.TestCase):
-    def test_person_walking_toward_the_robot_is_stopped_for_metres_away(self):
-        world = Hallway()
-        world.add_person(700.0, 0.0, -140.0, 0.0)
-        history = run(world, seconds=6.0, robot_speed=71.0)
-        hit = first_stop(history, 700.0, -140.0)
-        self.assertIsNotNone(hit)
-        assert hit is not None
-        elapsed, gap = hit
-        print(f"INFO walker 1.4 m/s head-on: STOP after {elapsed:.2f} s, {gap / 100:.2f} m apart")
-        # The static box would act at 95 cm from the LiDAR; prediction must act far earlier.
-        self.assertGreater(gap, 300.0)
+    # How near a head-on walker is stopped for: NearOnlyTest (owner, 2026-11-21). Until then
+    # prediction stopped the robot for a walker 3-4 m away.
 
     def test_walker_is_still_stopped_when_the_robots_own_speed_is_unknown(self):
         # No [DRIVE] reports (older executor, or within 2 s of a reconnect).
@@ -288,19 +281,23 @@ class PeopleTest(unittest.TestCase):
         hit = first_stop(history, 700.0, -140.0)
         self.assertIsNotNone(hit)
         assert hit is not None
-        self.assertGreater(hit[1], 300.0)
+        self.assertGreater(person_gap_cm(hit[1], 0.0, 0.0), 0.0)
+        self.assertLessEqual(person_gap_cm(hit[1], 0.0, 0.0), 100.0)
 
-    def test_runner_is_stopped_while_still_far(self):
+    def test_runner_is_stopped_before_contact(self):
+        # The owner's 1 m (2026-11-21) leaves a runner closing at 4.9 m/s about 0.2 s.
         world = Hallway()
         world.add_person(760.0, 10.0, -450.0, 0.0)
-        history = run(world, seconds=3.0, robot_speed=71.0)
+        history = run(world, seconds=3.0, robot_speed=FLOOR_SPEED)
         hit = first_stop(history, 760.0, -450.0)
         self.assertIsNotNone(hit)
         assert hit is not None
-        elapsed, gap = hit
-        print(f"INFO runner 4.5 m/s head-on: STOP after {elapsed:.2f} s, {gap / 100:.2f} m apart")
-        # Stopping takes ~0.9 s (latency + braking); the runner closes at 5.2 m/s.
-        self.assertGreater(gap, 5.2 * 100.0 * 0.9)
+        elapsed, distance = hit
+        gap = person_gap_cm(distance, 10.0, 0.0)
+        print(f"INFO runner 4.5 m/s head-on: STOP after {elapsed:.2f} s, "
+              f"{gap / 100:.2f} m from the body")
+        self.assertGreater(gap, 0.0)
+        self.assertLessEqual(gap, 100.0)
 
     def test_person_crossing_into_the_robots_path_stops_it(self):
         # In the path from 0.2 s to 1.3 s; the robot's nose would reach that line at 1.1 s.
@@ -323,13 +320,13 @@ class PeopleTest(unittest.TestCase):
         self.assertFalse(any(r.stop or r.slow for _, _, r in history))
         self.assertGreater(max(r.moving_count for _, _, r in history), 0)
 
-    def test_person_passing_beside_the_robot_slows_it_but_does_not_stop_it(self):
+    def test_person_passing_beside_the_robot_neither_stops_nor_slows_it(self):
         # Centre 69 cm left: body edge 19 cm from the robot's side, 6 cm from the wall.
+        # Until 2026-11-21 any mover closing within 2.5 m slowed the robot.
         world = Hallway()
         world.add_person(650.0, 69.0, -130.0, 0.0)
         history = run(world, seconds=5.0, robot_speed=71.0)
-        self.assertFalse(any(r.stop for _, _, r in history))
-        self.assertTrue(any(r.slow for _, _, r in history))
+        self.assertFalse(any(r.stop or r.slow for _, _, r in history))
 
     def test_person_walking_against_the_wall_does_not_stop_the_robot(self):
         # Touching the wall the body merges with it in the scan until close; it
@@ -339,17 +336,21 @@ class PeopleTest(unittest.TestCase):
         history = run(world, seconds=6.0, robot_speed=71.0)
         self.assertFalse(any(r.stop for _, _, r in history))
 
-    def test_person_walking_toward_a_stopped_robot_keeps_it_stopped(self):
-        world = Hallway()
-        world.add_person(500.0, 5.0, -100.0, 0.0)
-        history = run(world, seconds=3.5, robot_speed=0.0)
-        self.assertTrue(any(r.stop for _, _, r in history[-6:]))
-
-    def test_person_catching_up_from_behind_does_not_stop_the_robot(self):
-        world = Hallway()
-        world.add_person(-300.0, 0.0, 160.0, 0.0)
-        history = run(world, seconds=3.0, robot_speed=71.0)
-        self.assertFalse(any(r.stop for _, _, r in history))
+    def test_person_catching_up_from_behind_holds_only_when_fast_and_near(self):
+        # Until 2026-11-21 nothing catching up from behind ever held a forward-driving robot.
+        # The owner's rear rule (RearMoversTest): one coming at it fast (1 m/s closing) does,
+        # within 1 m; 0.89 m/s closing never does.
+        for speed, stops in ((160.0, False), (200.0, True)):
+            with self.subTest(person_speed=speed):
+                world = Hallway()
+                world.add_person(-300.0, 0.0, speed, 0.0)
+                history = run(world, seconds=3.0, robot_speed=71.0)
+                t0 = history[0][0]
+                for t, robot_x, result in history:
+                    gap = person_gap_cm(-300.0 + speed * (t - t0), 0.0, robot_x)
+                    if gap > 100.0 + 2.0:
+                        self.assertFalse(result.stop, f"gap {gap:.0f} cm")
+                self.assertEqual(any(r.stop for _, _, r in history), stops)
 
     def test_stop_releases_once_the_person_has_passed(self):
         world = Hallway()
@@ -419,7 +420,10 @@ class RobotRotationTest(unittest.TestCase):
                       stop_on_stop=True)
         stop = first_stop(history, 900.0, -140.0)
         self.assertIsNotNone(stop)
-        self.assertGreater(stop[1], 300.0)
+        assert stop is not None
+        # Within 1 m of the body since 2026-11-21 (NearOnlyTest), before contact.
+        self.assertGreater(person_gap_cm(stop[1], 10.0, 0.0), 0.0)
+        self.assertLessEqual(person_gap_cm(stop[1], 10.0, 0.0), 100.0)
 
     def test_a_wall_fit_that_jumps_is_not_taken_for_a_rotation(self):
         tracker = MotionTracker(GEOMETRY)
@@ -624,7 +628,7 @@ class LikelyPersonTest(unittest.TestCase):
         classified = MotionTracker(GEOMETRY)
         generic = MotionTracker(GEOMETRY)
         had_person = had_stop = False
-        for k in range(18):
+        for k in range(22):   # within 1 m of the body (2026-11-21) from about scan 19
             t = 100.0 + k / SCAN_HZ
             scan = world.scan(0.0)
             arguments = dict(angle_min=ANGLE_MIN, angle_increment=STEP, range_min=0.10,
@@ -730,7 +734,7 @@ class EgoMotionStateTest(unittest.TestCase):
         clock = [10.0]
         state = EgoMotionState(clock=lambda: clock[0])
         self.assertTrue(state.update_from_line("[DRIVE:F:71]"))
-        self.assertEqual(state.snapshot(), EgoMotion("F", 71.0, 0.0, 10.0))
+        self.assertEqual(state.snapshot(), EgoMotion("F", 71.0 * DRIVE_SPEED_SCALE, 0.0, 10.0))
         self.assertTrue(state.update_from_line("[DRIVE:T:-48]"))
         self.assertEqual(state.snapshot().mode, "T")
         self.assertTrue(state.update_from_line("[DRIVE:S]"))
@@ -744,6 +748,221 @@ class EgoMotionStateTest(unittest.TestCase):
             self.assertFalse(state.update_from_line(bad), bad)
         state.invalidate()
         self.assertIsNone(state.snapshot().mode)
+
+    def test_drive_speed_is_taken_as_the_floor_speed(self):
+        # The executor turns its step rate into cm/s with the calculated 78.4 steps per cm
+        # (1600 steps/rev, 65 mm wheel); the floor takes 147 (2026-11-19 parkings 146-149,
+        # the 2026-11-21 13:23 leaving-centre fit 148.3). MAX_SPEED 6160 steps/s reports 79.
+        state = EgoMotionState(clock=lambda: 10.0)
+        self.assertTrue(state.update_from_line("[DRIVE:F:79]"))
+        self.assertAlmostEqual(state.snapshot().speed_cm_s, 6160 / 147.0, delta=0.4)
+        self.assertTrue(state.update_from_line("[DRIVE:F:-25]"))
+        self.assertAlmostEqual(state.snapshot().speed_cm_s, -25 * 78.36 / 147.0, delta=0.2)
+
+
+def person_gap_cm(person_x, person_y, robot_x, radius=20.0):
+    """True gap (cm) from a modelled torso to the 60 x 60 cm body around the LiDAR."""
+    x, y = person_x - robot_x, abs(person_y)
+    dx = max(0.0, x - GEOMETRY.front_cm, -GEOMETRY.rear_cm - x)
+    dy = max(0.0, y - GEOMETRY.half_width_cm)
+    return math.hypot(dx, dy) - radius
+
+
+# The robot's real floor speed at the executor's MAX_SPEED (6160 steps/s at the floor's 147
+# steps per cm, 2026-11-19 parkings and the 2026-11-21 leaving-centre fit).
+FLOOR_SPEED = 42.0
+
+
+class NearOnlyTest(unittest.TestCase):
+    """Owner, 2026-11-21: "Person walking beside was not walking on it's pathway yet it still
+    detects as obstacle problem ... the walking person on the rear of garby won't collide to
+    it so no need to stop or collide unless if the person was so near - if the person was not
+    on its pathway make still run. It keeps stopping even if there was no one blocking its way
+    or even the person was far away. Make the collision/obstacle break near like 1meter."
+
+    A moving object holds GARBY only on its path (the body width plus the front box's 10 cm
+    each side) and only within 1 m of the body; it slows it only on its path within 2 m.
+    """
+
+    def test_a_person_walking_past_beside_the_path_neither_stops_nor_slows_it(self):
+        # The owner's hallway is 183-189 cm wide with a 60 cm robot in the middle: a person
+        # passing walks 11-14 cm off the robot's side (torso 40 cm, 9-11 cm off the wall).
+        for y in (62.0, 64.0, -62.0, -64.0):
+            for seed in (7, 8):
+                with self.subTest(y=y, seed=seed):
+                    world = Hallway(seed=seed)
+                    world.add_person(650.0, y, -130.0, 0.0)
+                    history = run(world, seconds=6.0, robot_speed=FLOOR_SPEED)
+                    self.assertGreater(max(r.moving_count for _, _, r in history), 0)
+                    self.assertFalse(any(r.stop or r.slow for _, _, r in history))
+
+    def test_a_walker_head_on_is_stopped_only_once_within_a_metre(self):
+        for seed in (7, 8, 9):
+            with self.subTest(seed=seed):
+                world = Hallway(seed=seed)
+                world.add_person(700.0, 0.0, -140.0, 0.0)
+                history = run(world, seconds=6.0, robot_speed=FLOOR_SPEED)
+                hit = first_stop(history, 700.0, -140.0)
+                self.assertIsNotNone(hit)
+                assert hit is not None
+                gap = person_gap_cm(hit[1], 0.0, 0.0)
+                print(f"INFO walker 1.4 m/s head-on (seed {seed}): STOP "
+                      f"{gap / 100:.2f} m from the body")
+                self.assertLessEqual(gap, 100.0)
+                # One scan at 1.8 m/s closing is 32 cm: the first STOP lands inside 1 m.
+                self.assertGreater(gap, 100.0 - 35.0)
+
+    def test_a_walker_toward_a_stopped_robot_holds_it_only_within_a_metre(self):
+        world = Hallway()
+        world.add_person(500.0, 5.0, -100.0, 0.0)
+        history = run(world, seconds=4.5, robot_speed=0.0)
+        t0 = history[0][0]
+        circle = math.hypot(30.0, 30.0) + GEOMETRY.turn_margin_cm
+        for t, robot_x, result in history:
+            person_x = 500.0 - 100.0 * (t - t0)
+            gap = person_gap_cm(person_x, 5.0, robot_x)
+            if gap > 100.0 + 2.0:
+                self.assertFalse(result.stop, f"gap {gap:.0f} cm")
+            # A spin would be held from 1 m of the circle it sweeps (20 cm past the nose).
+            if math.hypot(person_x - robot_x, 5.0) - circle - 20.0 > 100.0 + 2.0:
+                self.assertFalse(result.turn_stop, f"gap {gap:.0f} cm")
+        self.assertTrue(any(r.stop for _, _, r in history))
+
+    def test_a_person_walking_up_behind_a_robot_about_to_turn_holds_only_within_a_metre(self):
+        # Standing still, about to spin: the spin circle is round the spin centre. 1.2 m/s is
+        # coming at it fast (REAR_MOVER_MIN_CLOSING_CM_S): since 2026-11-21 it also stops
+        # the robot, from 1 m of the body (until then nothing behind ever did).
+        world = Hallway()
+        world.add_person(-450.0, 0.0, 120.0, 0.0)
+        history = run(world, seconds=3.8, robot_speed=0.0)
+        t0 = history[0][0]
+        for t, robot_x, result in history:
+            person_x = -450.0 + 120.0 * (t - t0)
+            gap = abs(person_x) - GEOMETRY.turn_radius_cm - 20.0
+            if gap > 100.0 + 2.0:
+                self.assertFalse(result.turn_stop, f"gap {gap:.0f} cm")
+            if person_gap_cm(person_x, 0.0, robot_x) > 100.0 + 2.0:
+                self.assertFalse(result.stop)
+        self.assertTrue(any(r.turn_stop for _, _, r in history))
+        self.assertTrue(any(r.stop for _, _, r in history))
+
+    def test_a_person_behind_a_backing_robot_holds_it_only_within_a_metre(self):
+        # Reverse parking: the robot is the one closing in, so a walker behind it counts,
+        # but only near (the executor's BACKING_SPEED is about 13 cm/s on the floor).
+        world = Hallway()
+        world.add_person(-420.0, 0.0, 90.0, 0.0)
+        history = run(world, seconds=4.5, robot_speed=-13.0)
+        t0 = history[0][0]
+        for t, robot_x, result in history:
+            gap = person_gap_cm(-420.0 + 90.0 * (t - t0), 0.0, robot_x)
+            if gap > 100.0 + 2.0:
+                self.assertFalse(result.stop, f"gap {gap:.0f} cm")
+        self.assertTrue(any(r.stop for _, _, r in history))
+
+    def test_a_person_crossing_two_metres_ahead_does_not_stop_the_robot(self):
+        world = Hallway()
+        world.add_person(260.0, 90.0, 0.0, -120.0)
+        history = run(world, seconds=3.0, robot_speed=FLOOR_SPEED)
+        self.assertFalse(any(r.stop for _, _, r in history))
+
+
+class RearMoversTest(unittest.TestCase):
+    """Owner, 2026-11-21: "Rear lidar reading should not consider those was moving slow and
+    only the one who walks fast. Some people was walking on the same phase as garby while
+    others walks faster than garby. Regardless, please work on the rear and it was okay if the
+    person was near and only consider that one that goes the going towards garby."
+
+    Behind the spin centre a mover holds GARBY only on a course into the body itself while it
+    closes on it (the spin circle, for a turn) at REAR_MOVER_MIN_CLOSING_CM_S (1 m/s) or faster
+    relative to GARBY, and then only within 1 m (slow: 2 m). Backing into a parking spot keeps
+    its own rule.
+    """
+
+    def never_held(self, history):
+        self.assertFalse(any(r.stop or r.slow or r.turn_stop for _, _, r in history))
+
+    def test_a_person_walking_behind_at_garbys_pace_never_holds_it(self):
+        # 66 cm from the rear edge and 1.2 m: near, but going nowhere relative to GARBY.
+        for gap_behind in (110.0, 160.0):
+            with self.subTest(behind=gap_behind):
+                world = Hallway()
+                world.add_person(-gap_behind, 0.0, FLOOR_SPEED, 0.0)
+                history = run(world, seconds=6.0, robot_speed=FLOOR_SPEED)
+                self.never_held(history)
+
+    def test_a_slow_walker_behind_a_standing_garby_never_holds_it_even_near(self):
+        # 0.75 m/s at its back, from 3 m to 40 cm from the rear edge: a mover to the tracker,
+        # but slow. Until 2026-11-21 it held the spin from 1 m of the circle.
+        world = Hallway()
+        world.add_person(-300.0, 0.0, 75.0, 0.0)
+        history = run(world, seconds=3.2, robot_speed=0.0)
+        self.assertGreater(max(r.moving_count for _, _, r in history), 0)
+        self.never_held(history)
+
+    def test_a_walker_faster_than_garby_but_not_fast_never_holds_it(self):
+        # 0.95 m/s behind GARBY at 42 cm/s: 53 cm/s closing.
+        world = Hallway()
+        world.add_person(-300.0, 0.0, 95.0, 0.0)
+        history = run(world, seconds=5.0, robot_speed=FLOOR_SPEED)
+        self.assertGreater(max(r.moving_count for _, _, r in history), 0)
+        self.assertFalse(any(r.stop or r.slow for _, _, r in history))
+
+    def test_a_faster_walker_passing_close_beside_the_rear_half_does_not_stop_it(self):
+        # 1.4 m/s overtaking with its torso 2-12 cm off the 60 cm body's side (inside the
+        # path's 10 cm margin): near, but going past GARBY, not at it. Until 2026-11-21 it
+        # stopped GARBY as it drew level with the rear half.
+        for y in (52.0, -52.0, 58.0, 62.0):
+            with self.subTest(y=y):
+                world = Hallway()
+                world.add_person(-250.0, y, 140.0, 0.0)
+                history = run(world, seconds=4.0, robot_speed=FLOOR_SPEED)
+                self.assertGreater(max(r.moving_count for _, _, r in history), 0)
+                self.assertFalse(any(r.stop for _, _, r in history))
+
+    def test_a_fast_walker_coming_straight_at_its_back_stops_it_within_a_metre(self):
+        # 1.6 m/s behind GARBY driving at 42 cm/s: 1.2 m/s closing.
+        for seed in (7, 8):
+            with self.subTest(seed=seed):
+                world = Hallway(seed=seed)
+                world.add_person(-400.0, 0.0, 160.0, 0.0)
+                history = run(world, seconds=3.5, robot_speed=FLOOR_SPEED)
+                t0 = history[0][0]
+                for t, robot_x, result in history:
+                    gap = person_gap_cm(-400.0 + 160.0 * (t - t0), 0.0, robot_x)
+                    if gap > 100.0 + 2.0:
+                        self.assertFalse(result.stop, f"gap {gap:.0f} cm")
+                self.assertTrue(any(r.stop for _, _, r in history))
+
+    def test_a_backing_robot_keeps_its_parking_rule(self):
+        # Reverse parking: a walker behind closing slower than the rear rule's 1 m/s is still
+        # held for, near (GARBY is the one closing in).
+        world = Hallway()
+        world.add_person(-300.0, 0.0, 75.0, 0.0)
+        history = run(world, seconds=4.5, robot_speed=-13.0)
+        self.assertTrue(any(r.stop for _, _, r in history))
+
+    def test_a_parking_step_keeps_its_rule_while_it_stands_between_moves(self):
+        # [DRIVE:S] between the squaring spin and the backing move, or held: a 0.75 m/s walker
+        # at its back is held for near, as while it backs (motion_tracker.parking).
+        for parking, stops in ((True, True), (False, False)):
+            with self.subTest(parking=parking):
+                world = Hallway()
+                world.add_person(-300.0, 0.0, 75.0, 0.0)
+                tracker = MotionTracker(GEOMETRY)
+                tracker.parking = parking
+                with patch.object(sys.modules[__name__], "MotionTracker", lambda geometry: tracker):
+                    history = run(world, seconds=3.2, robot_speed=0.0)
+                self.assertEqual(any(r.stop for _, _, r in history), stops)
+
+    def test_body_closing_counts_only_motion_toward_the_outline(self):
+        tracker = MotionTracker(GEOMETRY)
+        # Behind: motion along the robot. Beside: sideways motion only.
+        self.assertAlmostEqual(tracker._body_closing(-80.0, 0.0, 90.0, 0.0), 90.0)
+        self.assertAlmostEqual(tracker._body_closing(-80.0, 0.0, 0.0, 0.0), 0.0)
+        self.assertAlmostEqual(tracker._body_closing(-10.0, 52.0, 140.0, 0.0), 0.0)
+        self.assertAlmostEqual(tracker._body_closing(-10.0, 52.0, 0.0, -50.0), 50.0)
+        self.assertAlmostEqual(tracker._body_closing(-10.0, -52.0, 0.0, -50.0), -50.0)
+        self.assertEqual(motion_tracker.REAR_MOVER_MIN_CLOSING_CM_S, 100.0)
 
 
 RECORDING = (raspi_path.ROOT /

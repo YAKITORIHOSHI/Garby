@@ -10,7 +10,9 @@
 //
 // This file uses no new executor names, so it also builds against the code from
 // before the change, where CONTINUE is an unknown action and these checks fail.
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("O1")
+#endif
 #include "stubs/Arduino.h"
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.cpp"
 #include "../../MAIN_EXECUTOR_CODE/pointsRun.ino"
@@ -86,9 +88,9 @@ static std::string lastOpStatus() {
   return ESP_Serial.tx.substr(at, ESP_Serial.tx.find(']', at) - at + 1);
 }
 
-// The outbound route opens with 500 steps of calibration bumps and an
-// 8000-step straight, then turns left 90 degrees.
-static const long FIRST_LEG_END = 500 + 8000;
+// The outbound route opens with its 8200-step leaving straight (no calibration bumps since
+// 2026-11-21), then turns left 90 degrees.
+static const long FIRST_LEG_END = 8200;
 
 static void checkContinueMidStraightAndParked() {
   freshRobot();
@@ -96,7 +98,7 @@ static void checkContinueMidStraightAndParked() {
   bool stopped = false;
   long atFirstSpin = LONG_MIN;
   tickHook = [&]() {
-    if (!stopped && meanPosition() > 500 + 3000) {
+    if (!stopped && meanPosition() > 3000) {
       stopped = true;
       ESP_Serial.rx += "[OP:" + std::to_string(++nextOperatorId) + ":ESTOP]\n";
     }
@@ -115,11 +117,11 @@ static void checkContinueMidStraightAndParked() {
   check(runLoopUntil([]() { return outboundComplete; }, 400000),
         "the continued route completes to the destination");
   tickHook = nullptr;
-  check(sent("[ROUTE CONTINUE:1/13]"),
-        "the route continues at the interrupted straight (step 1 of 13), not from the start");
+  check(sent("[ROUTE CONTINUE:0/5]"),
+        "the route continues at the interrupted straight (step 0 of 5), not from the start");
   std::printf("INFO stopped at mean step %ld; first turn began at %ld (expected %ld)\n",
               stoppedAt, atFirstSpin, FIRST_LEG_END);
-  check(stoppedAt > 3500 && stoppedAt < FIRST_LEG_END && atFirstSpin == FIRST_LEG_END,
+  check(stoppedAt > 3000 && stoppedAt < FIRST_LEG_END && atFirstSpin == FIRST_LEG_END,
         "the straight drives only what was left: the first turn begins exactly at its calibrated end");
   check(std::fabs(hallway_sim::Plant::wrap(plant.thetaDeg - 180.0)) < 2.0,
         "the continued route ends facing its final direction (every turn made once)");
@@ -143,7 +145,7 @@ static void checkContinueMidStraightAndParked() {
   bool returnStopped = false;
   const long returnStart = meanPosition();
   tickHook = [&]() {
-    if (!returnStopped && garbyState == GarbyState::RETURNING && meanPosition() > returnStart + 500 + 3000) {
+    if (!returnStopped && garbyState == GarbyState::RETURNING && meanPosition() > returnStart + 3000) {
       returnStopped = true;
       ESP_Serial.rx += "[OP:" + std::to_string(++nextOperatorId) + ":ESTOP]\n";
     }
@@ -163,7 +165,7 @@ static void checkContinueMidStraightAndParked() {
   check(sent("[OP ACK:" + returnId + ":CONTINUE]") && garbyState == GarbyState::RETURNING &&
         sent("[RETURNING]"),
         "Continue on the return route resumes returning");
-  check(runLoopUntil([&]() { return drove && stoppedAtIdle(); }, 60000) && sent("[ROUTE CONTINUE:1/13]"),
+  check(runLoopUntil([&]() { return drove && stoppedAtIdle(); }, 60000) && sent("[ROUTE CONTINUE:0/5]"),
         "the return route continues at its interrupted straight");
   check(!returnComplete && !sent("[RETURN COMPLETE]"),
         "an interrupted return is not station arrival even when it unwinds to IDLE");
@@ -283,7 +285,7 @@ static double alongHallwayAtSecondTurn(long stopAfter, double shiftCm = 0.0) {
       plant.enterHallway(0.0);  // the first turn put the robot in the long hallway
     }
     wasSpinning = spinInProgress;
-    if (interrupt && !stopped && firstTurnDone && meanPosition() > FIRST_LEG_END + 500 + stopAfter) {
+    if (interrupt && !stopped && firstTurnDone && meanPosition() > FIRST_LEG_END + stopAfter) {
       stopped = true;
       ESP_Serial.rx += "[OP:" + std::to_string(++nextOperatorId) + ":ESTOP]\n";
     }
@@ -305,18 +307,20 @@ static double alongHallwayAtSecondTurn(long stopAfter, double shiftCm = 0.0) {
 static void checkContinueInLongHallway() {
   const double straight = alongHallwayAtSecondTurn(0);
   const double continued = alongHallwayAtSecondTurn(200000);
-  const bool recentred = sent("[HEADING CENTER");
+  // Since 2026-11-19 evening a long run only checks it is lined up with its hallway (no
+  // sidesteps): a continued long run checks again, and still ends where it would have.
+  const bool rechecked = sent("[HEADING HALLWAY");
   std::printf("INFO long hallway: %.1f cm uninterrupted, %.1f cm stopped and continued\n",
               straight, continued);
-  check(straight > 7000.0 && continued > 7000.0 && std::fabs(continued - straight) < 3.0 && recentred,
-        "a long hallway stopped part way and continued (centring again) ends where it would have");
-  // Stopped 1500 steps before the end and pushed 20 cm off centre: a 20 cm sidestep
-  // pass would itself travel ~2240 steps forward, more than the tail, so the tail is
-  // driven with the straight's own centring instead of pre-run centring.
+  check(straight > 7000.0 && continued > 7000.0 && std::fabs(continued - straight) < 3.0 && rechecked,
+        "a long hallway stopped part way and continued (checked against its walls again) ends where it would have");
+  // Stopped 1500 steps before the end and pushed 20 cm off centre: the short tail is
+  // driven with the straight's own centring, without the start check.
   const double tail = alongHallwayAtSecondTurn(594000, 20.0);
   std::printf("INFO long hallway tail: %.1f cm after a stop 1500 steps from its end\n", tail);
-  check(tail > 7000.0 && std::fabs(tail - straight) < 3.0 && !sent("[HEADING CENTER"),
-        "a short continued tail of the long hallway skips pre-run centring and ends where it would have");
+  check(tail > 7000.0 && std::fabs(tail - straight) < 3.0 && !sent("[HEADING HALLWAY") &&
+        !sent("[HEADING CENTER"),
+        "a short continued tail of the long hallway skips the start check and ends where it would have");
 }
 
 // Reverse parking (2026-11-16): an emergency stop while backing into the destination,
@@ -340,14 +344,18 @@ static void checkContinueWhileBackingIn() {
         "the backing scope ends with the stop, and the route can continue");
   ESP_Serial.tx.clear();
   operatorAction("CONTINUE");
-  check(runLoopUntil([]() { return outboundComplete; }, 60000) && sent("[ROUTE CONTINUE:12/13]") &&
-        sent("[BACK:START]") && sent("[LEG:OF:12/13:K:0]"),
+  check(runLoopUntil([]() { return outboundComplete; }, 60000) && sent("[ROUTE CONTINUE:4/5]") &&
+        sent("[BACK:START]") && sent("[LEG:OF:4/5:K:0]"),
         "Continue resumes the backing step itself");
   tickHook = nullptr;
   std::printf("INFO backing began at %ld, stopped at %ld, parked at %ld\n", backStart, stoppedAt, meanPosition());
-  check(stoppedAt < backStart - 4000 && stoppedAt > backStart - 11100 &&
-        meanPosition() == backStart - 11100,
-        "it backs only what was left: 11100 steps from where backing began, in total");
+  // Owner, 2026-11-19 evening: the backing is a fixed 8200 steps ("just reverse it 8200
+  // steps too"), with no measured creep or extra steps.
+  check(stoppedAt < backStart - 4000 && stoppedAt > backStart - 8200 &&
+        meanPosition() == backStart - 8200 && !sent("[PARK rear=CORRECTING") &&
+        sent("[PARK back=START steps=") && sent("square=CONTINUED"),
+        "it backs only what was left: 8200 steps from where backing began, in total, with no "
+        "squaring spin beside the wall");
   check(std::fabs(hallway_sim::Plant::wrap(plant.thetaDeg - 180.0)) < 2.0,
         "and is parked facing the route's final direction");
   operatorAction("ESTOP");

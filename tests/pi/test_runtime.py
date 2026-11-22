@@ -59,7 +59,10 @@ def load_runtime(*, lidar_reflection="0"):
         "GARBY_STATUS_FILE": str(Path(runtime._test_operator_state.name) / "bridge-status.json"),
         # Neither read the robot's learned LiDAR mounting error nor write one.
         "GARBY_WALL_HEADING_OFFSET_FILE":
-            str(Path(runtime._test_operator_state.name) / "wall-heading-offset.json")}
+            str(Path(runtime._test_operator_state.name) / "wall-heading-offset.json"),
+        # Nor read or write the robot's remembered route place (2026-11-19).
+        "GARBY_ROUTE_PLACE_FILE":
+            str(Path(runtime._test_operator_state.name) / "route-place.json")}
     if lidar_reflection is not None:
         environment["GARBY_LIDAR_REFLECT_LEFT_RIGHT"] = lidar_reflection
     with patch.dict(sys.modules, replacements), patch.dict("os.environ", environment):
@@ -118,19 +121,23 @@ class RuntimeTests(unittest.TestCase):
         finally:
             self.runtime.front_disabled.clear()
 
-    def test_an_object_approaching_fast_is_stopped_before_the_static_box(self):
+    def test_an_object_approaching_fast_is_stopped_within_a_metre_before_the_static_box(self):
+        # Owner, 2026-11-21: "Make the collision/obstacle break near like 1meter". Until then
+        # this object was stopped for while still 3 m away.
         node = self.runtime.LidarDistanceReader(None, None)
         last_path = ""
         distance = 4.5
-        for k in range(9):
+        for k in range(20):
             ranges = [7.9] * 360
             distance = 4.5 - 1.5 * 0.12 * k        # 1.5 m/s toward the robot
             for ray in range(176, 185):          # ~40 cm wide straight ahead
                 ranges[ray] = distance
             node.scan_callback(self.scan(ranges))
             last_path = node.build_status_packets()[0]
+            if distance > 1.6:                   # over 1.1 m from the body's front edge
+                self.assertNotIn("F=O", last_path, f"{distance:.2f} m")
             time.sleep(0.12)
-        self.assertGreater(distance, 3.0)        # far outside the 95 cm static box
+        self.assertGreater(distance, 0.95)       # still outside the 95 cm static box
         self.assertIn("F=O", last_path)
         self.assertIn("MOVING_STOP", node._active_zones())
 
@@ -247,7 +254,8 @@ class RuntimeTests(unittest.TestCase):
                     clock.return_value = t
                     wall_clock.return_value = int(t * 1e9)
                     runtime.ego_motion._clock = lambda now=t: now
-                    runtime.ble_notify_handler("[DRIVE:F:71]")
+                    # The executor's figure for 71 cm/s on the floor (147 vs 78.4 steps/cm).
+                    runtime.ble_notify_handler("[DRIVE:F:133]")
                     # The robot holds a true heading of -2 deg: the measured H is 0.
                     scan = self.hallway_scan(world, x)
                     scan.ranges = world.scan(x, y, -2.0 + 2.0)
@@ -513,7 +521,7 @@ class RuntimeTests(unittest.TestCase):
             for program in (None, "", "F0", "X10", "F10,,L2", "F1234567", 5):
                 self.assertEqual(phone("DEV_RUN_START", program=program, speed=2351, accel=4800),
                                  ("failed", "The step list is not valid."), program)
-            status, reason = phone("DEV_RUN_START", program="F10", speed=9000, accel=4800)
+            status, reason = phone("DEV_RUN_START", program="F10", speed=10001, accel=4800)
             self.assertEqual(status, "failed")
             self.assertIn("Max speed", reason)
             status, reason = phone("DEV_RUN_START", program="F10", speed=2351, accel=99)
@@ -523,9 +531,9 @@ class RuntimeTests(unittest.TestCase):
             status, reason = phone("DEV_RUN_START", program=",".join(["F10"] * 21), speed=2351,
                                    accel=4800)
             self.assertEqual(status, "failed")
-            self.assertEqual(phone("DEV_RUN_START", program="F10,L980,C100000", speed=4000,
-                                   accel=4800), ("accepted", ""))
-            self.assertTrue(pending_packet().endswith(":P:4000:4800:F10,L980,C100000]"))
+            self.assertEqual(phone("DEV_RUN_START", program="F10,L980,C650000", speed=10000,
+                                   accel=8500), ("accepted", ""))
+            self.assertTrue(pending_packet().endswith(":P:10000:8500:F10,L980,C650000]"))
             self.assertEqual(phone("DEV_RUN_START", program="F10", speed=2351, accel=4800),
                              ("failed", "A test or list is still running."))
             self.assertEqual(phone("DEV_CANCEL"), ("accepted", ""))
@@ -572,6 +580,68 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(node.cloud_map_frame(10))
         with patch.object(runtime, "_lidar_node_ref", node):
             self.assertEqual(runtime.build_operator_mirror()["objects"], 0)
+
+    def test_trip_position_is_bound_to_the_current_route_and_leg(self):
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        runtime.ble_notify_handler("[RUNNING]")
+        runtime.ble_notify_handler("[LEG:OF:2/5:H:0]")
+        self.assertEqual(runtime.build_operator_mirror()["trip"],
+                         {"direction": "OF", "step": 2, "count": 5, "op": "H", "current": True})
+        runtime.ble_notify_handler("[TRIP:OF:2:465]")
+        sample = runtime.build_operator_mirror()["trip"]
+        self.assertEqual(sample["position"], 465)
+        self.assertGreater(sample["reportedAt"], 0)
+        for invalid in ("[TRIP:RF:2:555]", "[TRIP:OF:1:555]", "[TRIP:OF:2:1000]",
+                        "[TRIP:OF:2:-1]", "[TRIP:OF:2:15.5]"):
+            runtime.ble_notify_handler(invalid)
+            self.assertEqual(runtime.build_operator_mirror()["trip"], sample)
+        runtime.ble_notify_handler("[LEG:OF:3/5:L:0]")
+        self.assertEqual(runtime.build_operator_mirror()["trip"], {**sample, "current": False})
+        runtime.ble_notify_handler("[TRIP:OF:2:975]")
+        self.assertEqual(runtime.build_operator_mirror()["trip"], {**sample, "current": False})
+        runtime.ble_notify_handler("[TRIP:OF:3:981]")
+        turn = runtime.build_operator_mirror()["trip"]
+        self.assertEqual(turn["op"], "L")
+        self.assertEqual(turn["position"], 981)
+        self.assertTrue(turn["current"])
+
+    def test_trip_retains_its_own_time_through_a_hold_and_clears_on_arrival(self):
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        runtime.ble_notify_handler("[RETURNING]")
+        runtime.ble_notify_handler("[LEG:RF:4/5:K:1]")
+        runtime.ble_notify_handler("[TRIP:RF:4:991]")
+        sample = runtime.build_operator_mirror()["trip"]
+        runtime.ble_notify_handler("[MOTION:STOP:BACK]")
+        self.assertEqual(runtime.build_operator_mirror()["trip"], sample)
+        runtime.ble_notify_handler("[LEG:0]")
+        runtime.ble_notify_handler("[IDLE]")
+        stopped = runtime.build_operator_mirror()
+        self.assertEqual(stopped["trip"], {**sample, "current": False})
+        self.assertEqual(stopped["route"]["place"], "IN_TRANSIT")
+        runtime.ble_notify_handler("[RETURN COMPLETE]")
+        parked = runtime.build_operator_mirror()
+        self.assertNotIn("trip", parked)
+        self.assertEqual(parked["route"]["place"], "POINT_A")
+
+    def test_a_new_trip_or_executor_restart_clears_the_previous_sample(self):
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        runtime.ble_notify_handler("[RUNNING]")
+        runtime.ble_notify_handler("[LEG:OF:2/5:H:0]")
+        runtime.ble_notify_handler("[TRIP:OF:2:465]")
+        runtime.ble_connected.clear()
+        runtime.publish_robot_state("UNKNOWN")
+        self.assertFalse(runtime.build_operator_mirror()["trip"]["current"])
+        runtime.ble_connected.set()
+        runtime.ble_notify_handler("[REVERSING]")
+        runtime.ble_notify_handler("[LEG:OB:2/5:H:0]")
+        self.assertNotIn("position", runtime.build_operator_mirror()["trip"])
+        runtime.ble_notify_handler("[TRIP:OB:2:401]")
+        self.assertEqual(runtime.build_operator_mirror()["trip"]["position"], 401)
+        runtime.ble_notify_handler("[MCU READY]")
+        self.assertNotIn("trip", runtime.build_operator_mirror())
 
     def test_the_phone_control_loop_polls_mirrors_and_publishes_only_under_a_lease(self):
         from test_scene_objects import clear_world
@@ -622,13 +692,69 @@ class RuntimeTests(unittest.TestCase):
         run(1.2)
         self.assertLessEqual(len(cloud.frames) - published, 1)   # the lease ran out
 
+    def test_part_reports_reach_the_phone_mirror_and_a_missing_lidar_is_named(self):
+        # Owner, 2026-11-19: the app reports what is missing (Activity tab general status).
+        runtime = self.runtime
+        runtime.lidar_healthy.clear()
+        runtime.lidar_driver_status.set("searching", "Looking for the LiDAR")
+        runtime.ble_connected.set()
+        self.addCleanup(runtime.ble_connected.clear)
+        runtime.ble_notify_handler("[PARTS SIM=X MOT=1 LOAD=0]")
+        runtime.ble_notify_handler("[TEST DATA:M=1:Y=5:W=0:H=0]")
+        parts = runtime.build_operator_mirror()["parts"]
+        self.assertEqual(parts["pi"]["lidar"]["state"], "fault")
+        self.assertIn("no restart needed", parts["pi"]["lidar"]["detail"])
+        self.assertEqual({name: value["state"] for name, value in parts["mcu"].items()},
+                         {"link": "ok", "sim": "fault", "mpu": "ok", "motors": "ok",
+                          "loadCell": "fault"})
+        runtime.ble_connected.clear()
+        self.assertEqual(runtime.build_operator_mirror()["parts"]["mcu"]["sim"]["state"], "unknown")
+
+    def test_the_log_reaches_the_phone_only_while_its_logs_tab_holds_a_lease(self):
+        runtime = self.runtime
+        buffer = runtime.log_support.WindowLogHandler()
+        for index in range(3):
+            buffer.emit(logging.LogRecord("combined_app", logging.WARNING, __file__, 1,
+                                          "LiDAR not found %d", (index,), None))
+
+        class Cloud:
+            def __init__(self):
+                self.commands, self.logs = {}, []
+            def cloud_health(self): return {"state": "Online", "online": True}
+            def get_commands(self, device_id): return self.commands
+            def update_operator_mirror(self, device_id, mirror): pass
+            def update_map_frame(self, device_id, frame): pass
+            def update_logs(self, device_id, paths): self.logs.append(paths)
+        cloud = Cloud()
+
+        def run(seconds):
+            stop = threading.Event()
+            worker = threading.Thread(target=runtime.firebase_control_loop, args=(stop,))
+            with patch.object(runtime, "firebase", cloud), patch.object(runtime, "_log_buffer", buffer):
+                worker.start()
+                time.sleep(seconds)
+                stop.set()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+        run(0.6)
+        self.assertEqual(cloud.logs, [])                         # nobody is reading
+        cloud.commands = {"logs": {"leaseAt": int(time.time() * 1000)}}
+        run(0.6)
+        self.assertEqual(len(cloud.logs), 1)
+        written = {path: value for path, value in cloud.logs[0].items() if value}
+        self.assertEqual(sorted(written), ["lines/1", "lines/2", "lines/3", "updatedAt"])
+        self.assertEqual(written["lines/3"]["level"], "W")
+        self.assertIn("[WARNING] LiDAR not found 2", written["lines/3"]["text"])
+
     def test_drive_lines_feed_the_prediction_and_stay_out_of_the_gui_log(self):
         runtime = self.runtime
         while not runtime.ble_recv_queue.empty():
             runtime.ble_recv_queue.get_nowait()
         runtime.ble_notify_handler("[DRIVE:F:71]")
-        self.assertEqual((runtime.ego_motion.snapshot().mode, runtime.ego_motion.snapshot().speed_cm_s),
-                         ("F", 71.0))
+        # Kept as floor speed (2026-11-21): 71 at the executor's 78.4 steps/cm is 37.8 cm/s.
+        self.assertEqual(runtime.ego_motion.snapshot().mode, "F")
+        self.assertAlmostEqual(runtime.ego_motion.snapshot().speed_cm_s, 71.0 * 78.36 / 147.0,
+                               delta=0.05)
         self.assertTrue(runtime.ble_recv_queue.empty())
         runtime.ble_notify_handler("[DRIVE:bogus]")
         self.assertEqual(runtime.ego_motion.snapshot().mode, "F")
@@ -800,6 +926,7 @@ class RuntimeTests(unittest.TestCase):
     def test_manual_start_uses_end_to_end_readiness_without_sensor_values(self):
         runtime = self.runtime
         runtime.ble_connected.set()
+        runtime.place_record.set_by_operator("POINT_A")  # Go starts only from the Base
         self.assertFalse(runtime.request_manual_start()["enabled"])
         with self.assertRaises(queue.Empty):
             runtime.ble_send_queue.get_nowait()
@@ -828,6 +955,7 @@ class RuntimeTests(unittest.TestCase):
             with self.subTest(reset=reset):
                 runtime = load_runtime()
                 runtime.ble_connected.set()
+                runtime.place_record.set_by_operator("POINT_A")  # Go starts only from the Base
                 runtime.ble_notify_handler("[SYSTEM READY]")
                 runtime.ble_notify_handler("[IDLE]")
                 runtime.request_manual_start()
@@ -854,6 +982,7 @@ class RuntimeTests(unittest.TestCase):
             gui = self.runtime.init_gui()(None, queue.Queue(), queue.Queue())
         runtime = self.runtime
         runtime.ble_connected.set()
+        runtime.place_record.set_by_operator("POINT_A")  # Go starts only from the Base
         runtime.ble_notify_handler("[SYSTEM READY]")
         runtime.ble_notify_handler("[IDLE]")
         runtime.request_manual_start()
@@ -1462,6 +1591,8 @@ class RuntimeTests(unittest.TestCase):
             def wait(self, delay):
                 self.count+=1; now[0]+=70
                 runtime._reset_feedback[requested]="ACK" if self.count<3 else "DONE"
+        # A return is taken only from the destination or the remembered collection area (2026-11-19).
+        runtime.publish_robot_state("AT_DESTINATION")
         runtime.firebase=Firebase(); runtime.ble_connected.set()
         with patch.object(runtime.time,"time",side_effect=lambda:now[0]), patch.object(runtime.time,"monotonic",side_effect=lambda:now[0]):
             runtime.firebase_reset_command_loop(Stop())
@@ -1472,6 +1603,7 @@ class RuntimeTests(unittest.TestCase):
         now=[1000.0]; requested=int(now[0]*1000); polls=[]; outcomes=[]
         runtime._reset_feedback[requested]="ACK"
         runtime.ble_connected.set()
+        runtime.publish_robot_state("AT_DESTINATION")  # where a return is taken (2026-11-19)
         class Firebase:
             def get_reset_command(self, device): return {"requestedAt":requested,"status":"ack"}
             def mark_reset_done(self, device, request): outcomes.append(request); return True
@@ -1653,9 +1785,13 @@ class PiHealthTests(unittest.TestCase):
                 patch.object(self.runtime, "_read_cpu_temperature_c", return_value=50.0), \
                 self.assertLogs("combined_app", level="INFO") as logs:
             self.runtime.raspi_heartbeat_loop(Stop())
-        changes = [line for line in logs.output if "Pi health" in line]
-        self.assertEqual(len(changes), 2, changes)
-        self.assertIn("undervoltage-now", changes[0])
+        # 2026-11-18: one line when it starts (and every minute), one per change.
+        changes = [line for line in logs.output if "Pi health" in line or "Pi throttle" in line]
+        self.assertEqual(len(changes), 3, changes)
+        self.assertIn("throttling: none", changes[0])
+        self.assertIn("WARNING", changes[1])
+        self.assertIn("undervoltage-now", changes[1])
+        self.assertIn("throttling: none", changes[2])
 
     def test_cloud_heartbeat_keeps_its_slower_period(self):
         class Firebase:
@@ -1738,28 +1874,92 @@ class DriverOwnershipTests(unittest.TestCase):
             self.waits+=1
             return self.is_set()
 
-    def test_supervisor_tells_the_map_why_the_lidar_is_unavailable(self):
+    def test_supervisor_tells_the_map_why_the_lidar_driver_failed(self):
         phases=[]
-        def no_port(stop_event,node):
+        def fails(stop_event,node,port=None):
             phases.append(self.runtime.lidar_driver_status.snapshot()["phase"])
-            raise RuntimeError("No serial port is streaming LiDAR data; check its USB cable and power")
-        with patch.object(self.runtime,"start_lidar_driver",side_effect=no_port),self.assertLogs("combined_app",level="ERROR"):
+            raise RuntimeError("/scan topic publisher never appeared")
+        with patch.object(self.runtime,"find_lidar_port",return_value="/fake-lidar"),\
+                patch.object(self.runtime,"start_lidar_driver",side_effect=fails),self.assertLogs("combined_app",level="ERROR"):
             self.runtime.LidarDriverSupervisor(self.TwoWaits()).run()
         self.assertEqual(phases[0],"searching")
         status=self.runtime.lidar_driver_status.snapshot()
         self.assertEqual(status["phase"],"failed")
-        self.assertIn("No serial port is streaming LiDAR data",status["message"])
+        self.assertIn("publisher never appeared",status["message"])
+
+    def test_a_missing_lidar_is_looked_for_until_it_appears_without_a_restart(self):
+        # Owner, 2026-11-18: "continuous scanning for LiDar if was not connected so that
+        # restart wont be needed". Not plugged in is not a failure: no ERROR, no backoff.
+        ports=iter([None,None,None,"/dev/ttyUSB0"])
+        started=[];waits=[]
+        process=types.SimpleNamespace(returncode=3,poll=lambda:3)
+        class Stop:
+            def __init__(s): s.n=0
+            def is_set(s): return s.n>=5
+            def wait(s,delay=None):
+                waits.append(delay);s.n+=1
+                return s.is_set()
+        def start(stop_event,node,port=None):
+            started.append(port)
+            return process
+        supervisor=self.runtime.LidarDriverSupervisor(Stop())
+        with patch.object(self.runtime,"find_lidar_port",side_effect=lambda:next(ports)),\
+                patch.object(self.runtime,"start_lidar_driver",side_effect=start),\
+                patch.object(self.runtime,"_terminate_process"),\
+                self.assertLogs("combined_app",level="INFO") as logs:
+            supervisor.run()
+        self.assertEqual(waits[:3],[supervisor.SEARCH_POLL_S]*3)       # every 2 s, no backoff
+        self.assertEqual(started,["/dev/ttyUSB0"])                      # the port found is used
+        searching=[line for line in logs.output if "LiDAR not found" in line]
+        self.assertEqual(len(searching),1)                               # said once
+        self.assertIn("WARNING",searching[0]);self.assertIn("no restart needed",searching[0])
+        self.assertTrue(any("LiDAR found on /dev/ttyUSB0" in line for line in logs.output))
+        self.assertFalse(any("startup failed" in line for line in logs.output))
+
+    def test_still_looking_is_repeated_rarely_and_the_map_says_it_starts_by_itself(self):
+        clock=[0.0]
+        supervisor=self.runtime.LidarDriverSupervisor(self.TwoWaits())
+        with patch.object(self.runtime,"find_lidar_port",return_value=None),\
+                patch.object(self.runtime.time,"monotonic",side_effect=lambda:clock[0]),\
+                self.assertLogs("combined_app",level="INFO") as logs:
+            for t in (0.0,2.0,299.0,301.0,303.0):
+                clock[0]=t
+                self.assertIsNone(supervisor._find())
+        self.assertEqual(len([l for l in logs.output if "LiDAR not found" in l]),1)
+        self.assertEqual(len([l for l in logs.output if "Still looking" in l]),1)
+        status=self.runtime.lidar_driver_status.snapshot()
+        self.assertEqual(status["phase"],"searching")
+        self.assertIn("starts by itself",status["message"])
+
+    def test_an_unplugged_lidar_is_looked_for_again_at_once(self):
+        process=types.SimpleNamespace(returncode=None,poll=lambda:None)
+        ports=iter(["/dev/ttyUSB0",None])
+        class Stop:
+            def __init__(s): s.n=0
+            def is_set(s): return s.n>=3
+            def wait(s,delay=None):
+                s.n+=1
+                return s.is_set()
+        with patch.object(self.runtime,"find_lidar_port",side_effect=lambda:next(ports)),\
+                patch.object(self.runtime,"start_lidar_driver",return_value=process),\
+                patch.object(self.runtime,"_terminate_process") as terminate,\
+                patch.object(self.runtime.os.path,"exists",return_value=False),\
+                self.assertLogs("combined_app",level="WARNING") as logs:
+            self.runtime.LidarDriverSupervisor(Stop()).run()
+        self.assertTrue(any("LiDAR disconnected (/dev/ttyUSB0 is gone)" in l for l in logs.output))
+        terminate.assert_any_call(process)
+        self.assertEqual(self.runtime.lidar_driver_status.snapshot()["phase"],"searching")
 
     def test_supervisor_reports_running_then_a_driver_exit(self):
         seen=[]
         process=types.SimpleNamespace(returncode=3,poll=lambda:3)
-        def started(stop_event,node):
+        def started(stop_event,node,port=None):
             return process
         original=self.runtime.lidar_driver_status.set
         def record(phase,message):
             seen.append(phase)
             original(phase,message)
-        with patch.object(self.runtime,"start_lidar_driver",side_effect=started),patch.object(self.runtime,"_terminate_process"),patch.object(self.runtime.lidar_driver_status,"set",side_effect=record),self.assertLogs("combined_app",level="ERROR"):
+        with patch.object(self.runtime,"find_lidar_port",return_value="/fake-lidar"),patch.object(self.runtime,"start_lidar_driver",side_effect=started),patch.object(self.runtime,"_terminate_process"),patch.object(self.runtime.lidar_driver_status,"set",side_effect=record),self.assertLogs("combined_app",level="ERROR"):
             self.runtime.LidarDriverSupervisor(self.TwoWaits()).run()
         self.assertEqual(seen,["searching","running","failed"])
         self.assertIn("exited (code 3)",self.runtime.lidar_driver_status.snapshot()["message"])
@@ -1886,6 +2086,7 @@ class BleWriteTests(unittest.IsolatedAsyncioTestCase):
     async def test_developer_pending_request_blocks_route_start_and_estop_ends_its_lease(self):
         runtime = self.runtime
         runtime.ble_connected.set()
+        runtime.place_record.set_by_operator("POINT_A")  # Go starts only from the Base
         runtime.ble_notify_handler("[SYSTEM READY]")
         runtime.ble_notify_handler("[IDLE]")
         runtime.ble_notify_handler("[OP STATUS:1:ESTOP=0:SONAR=1]")
@@ -1977,6 +2178,7 @@ class BleWriteTests(unittest.IsolatedAsyncioTestCase):
 
         service._client = client = types.SimpleNamespace(is_connected=True, write_gatt_char=fail)
         runtime.ble_connected.set()
+        runtime.place_record.set_by_operator("POINT_A")  # Go starts only from the Base
         runtime.ble_notify_handler("[SYSTEM READY]")
         runtime.ble_notify_handler("[IDLE]")
         runtime.request_manual_start()
@@ -1992,6 +2194,7 @@ class BleWriteTests(unittest.IsolatedAsyncioTestCase):
         service._write_lock = asyncio.Lock()
         service._write_char = object()
         runtime.ble_connected.set()
+        runtime.place_record.set_by_operator("POINT_A")  # Go starts only from the Base
         runtime.ble_notify_handler("[SYSTEM READY]")
         runtime.ble_notify_handler("[IDLE]")
         runtime.request_manual_start()
@@ -2037,6 +2240,7 @@ class BleWriteTests(unittest.IsolatedAsyncioTestCase):
 
         service._client = client = types.SimpleNamespace(is_connected=True, write_gatt_char=receive)
         runtime.ble_connected.set()
+        runtime.place_record.set_by_operator("POINT_A")  # Go starts only from the Base
         runtime.ble_notify_handler("[SYSTEM READY]")
         runtime.ble_notify_handler("[IDLE]")
         runtime.request_manual_start()

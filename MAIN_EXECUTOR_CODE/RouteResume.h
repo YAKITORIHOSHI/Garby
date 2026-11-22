@@ -42,16 +42,37 @@ enum class RouteOp : uint8_t { BUMPS, STRAIGHT, LONG_HALLWAY, TURN_LEFT, TURN_RI
 static constexpr uint8_t STEP_STATION = 0x01;
 static constexpr uint8_t STEP_WALL_AHEAD_FWD = 0x02;
 static constexpr uint8_t STEP_WALL_AHEAD_REV = 0x04;
+// CENTRE_TURN (owner, 2026-11-19: "the lidar detects the wall as a problem when
+// going center ... it will turn and will not crash to the wall"): never in a route
+// table. The executor adds it to the [LEG:..] notice of a turn that comes right
+// after a route's leaving steps, the turn at the hallway centre. While that notice
+// is fresh the Pi's front distance limits do not hold the spin; its spin sweep and
+// a moving object still do. Telemetry: the executor itself does nothing with it.
+static constexpr uint8_t STEP_CENTRE_TURN = 0x08;
+// TO_CENTRE (owner, 2026-11-20: "instead of having the step for it with 8200 let's just make
+// the lidar work for it. Make use of lidar to make sure that garby was center of the hallway"):
+// the leaving straight ends where the LiDAR puts the hallway centre, the midpoint between the
+// wall ahead and the wall behind (the Pi's CX, the bridge's C line). Its amount is the most it
+// may drive, and what it drives when no walls are seen. Forward runs only: the way back of a
+// reverse run retraces the travel actually driven. The flag is in the [LEG:..] notice too; the
+// Pi measures CX only while it is fresh.
+static constexpr uint8_t STEP_TO_CENTRE = 0x10;
 
+// A plain aggregate with no default member values: the owner's Windows flasher
+// (PlatformIO, ESP32 Arduino 2.x) compiles as C++11, where "flags = 0" here made
+// every {op, amount} route table entry a compile error (2026-11-18). A table entry
+// that leaves out flags still gets 0: omitted aggregate members are zeroed.
 struct RouteStep {
   RouteOp op;
-  int32_t amount;     // wheel steps, or degrees for a turn
-  uint8_t flags = 0;  // STEP_* bits
+  int32_t amount;  // wheel steps, or degrees for a turn
+  uint8_t flags;   // STEP_* bits
 };
 
 class RouteResume {
  public:
   enum Route : uint8_t { NONE = 0, OUTBOUND = 1, RETURN = 2 };
+  // Steps whose undriven travel is remembered (the routes have 7).
+  static constexpr uint8_t MAX_STEPS = 16;
 
   struct Point {
     uint8_t route = NONE;
@@ -62,15 +83,38 @@ class RouteResume {
     uint32_t reanchors = 0;     // heading reference count when it stopped
     bool reversed = false;      // stopped on the way back of a reverse run
     float anchorFromTarget = 0.0f;  // route start heading minus the route target, degrees
+    // Completed straight steps: travel of the step's amount left undriven (2026-11-20: a
+    // LiDAR-led leaving straight ends at the hallway centre, short of its amount). The way
+    // back of a reverse run drives amount - shortBy, what the robot really covered.
+    int32_t shortBy[MAX_STEPS] = {};
+    int32_t driven(uint8_t index, int32_t amount) const {
+      const int32_t left = index < MAX_STEPS ? shortBy[index] : 0;
+      if (left <= 0) return amount;
+      return left >= amount ? 0 : amount - left;
+    }
   };
 
   // ---- live progress (the route runner) ----
-  void beginRoute(uint8_t route, bool reverse = false) {
+  void beginRoute(uint8_t route, bool reverse = false, const RouteStep* steps = nullptr,
+                  uint8_t count = 0) {
     live_ = Live();
     live_.route = route;
     live_.reverse = reverse;
+    live_.steps = steps;
+    live_.count = count;
   }
   void endRoute() { live_ = Live(); }
+  // A continued or reversed route keeps what the steps before it left undriven.
+  void carryShortfalls(const Point& point) {
+    for (uint8_t i = 0; i < MAX_STEPS; ++i) live_.shortBy[i] = point.shortBy[i];
+  }
+  // A forward step finished: remember how much of its leg was left undriven (0 for a step
+  // that drove all of it, as every step but the LiDAR-led leaving straight does).
+  void stepEnded(long position1, long position2) {
+    if (live_.route == NONE || live_.reverse || !live_.legActive || live_.step >= MAX_STEPS) return;
+    const int64_t left = (int64_t)live_.legSteps - legDone(position1, position2);
+    live_.shortBy[live_.step] = left > 0 ? (int32_t)left : 0;
+  }
   void anchored() { live_.anchored = true; }
   // anchorFromTarget: the route's start heading minus the route target while
   // this step runs (before a turn step adds its angle). stepTurn: the angle a
@@ -131,6 +175,32 @@ class RouteResume {
     return left < 0 ? 0 : (int32_t)left;
   }
 
+  // Estimate position from the original route's start, weighting each straight
+  // by its planned wheel travel. Turns do not advance the marker. On the way
+  // back, the travel still to undo is the position in that straight. The known
+  // endpoints are reserved for the executor's separate completion reports.
+  int16_t tripPosition(long position1, long position2) const {
+    if (!live_.steps || live_.step >= live_.count) return -1;
+    int64_t total = 0;
+    int64_t travelled = 0;
+    for (uint8_t i = 0; i < live_.count; ++i) {
+      const RouteStep& step = live_.steps[i];
+      if (step.op == RouteOp::TURN_LEFT || step.op == RouteOp::TURN_RIGHT || step.amount <= 0) continue;
+      total += step.amount;
+      if (i < live_.step) travelled += step.amount;
+      if (i == live_.step) {
+        const int64_t left = live_.legActive
+            ? (int64_t)live_.legSteps - legDone(position1, position2) : live_.planned;
+        const int64_t forward = live_.legActive && live_.reverse ? left : (int64_t)step.amount - left;
+        if (forward > 0) travelled += forward < step.amount ? forward : step.amount;
+      }
+    }
+    if (total == 0) return -1;
+    const int16_t position = (int16_t)(travelled * 1000 / total);
+    if (position >= 1000) return 999;
+    return live_.reverse && position < 1 ? 1 : position;
+  }
+
   // ---- the operator's emergency stop ----
   // Save what is left of the live route. With no live route, an armed point
   // (Continue accepted, route not yet restarted) is kept for another Continue.
@@ -150,6 +220,7 @@ class RouteResume {
     // A committed turn already added its angle to the route target.
     point.anchorFromTarget =
         live_.anchorFromTarget - (live_.turnCommitted ? live_.stepTurn : 0.0f);
+    for (uint8_t i = 0; i < MAX_STEPS; ++i) point.shortBy[i] = live_.shortBy[i];
     if (live_.legActive) {
       int64_t left = (int64_t)live_.legSteps - legDone(position1, position2);
       if (left < 0) left = 0;
@@ -230,6 +301,8 @@ class RouteResume {
   struct Live {
     uint8_t route = NONE;
     uint8_t step = 0;
+    const RouteStep* steps = nullptr;
+    uint8_t count = 0;
     int32_t planned = -1;
     int32_t amount = 0;         // the step's whole straight travel
     bool anchored = false;
@@ -242,6 +315,7 @@ class RouteResume {
     bool reverse = false;       // the way back of a reverse run
     float anchorFromTarget = 0.0f;
     float stepTurn = 0.0f;
+    int32_t shortBy[MAX_STEPS] = {};  // see Point::shortBy
   };
   Live live_;
   Point saved_;

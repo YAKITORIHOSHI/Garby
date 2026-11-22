@@ -190,6 +190,24 @@ class SonarSweep {
     return false;
   }
 
+  // sideBlocking() for a leaving step (2026-11-18): a blocking side bearing counts
+  // only while its echo lies within `aheadCm` of the sonar, plus `cmPerMs` for every
+  // millisecond since that echo (the robot has driven closer since), and never
+  // further than the ordinary stop distance.
+  bool sideBlockingWithin(uint32_t now, float aheadCm, float cmPerMs) const {
+    for (int i = 0; i < count_; ++i) {
+      const Slot& s = slots_[i];
+      if (s.offsetDeg == 0 || !s.blocking) continue;
+      if (!(abs(s.offsetDeg) <= FAN_OFFSET_DEG || now - s.ms <= WIDE_FRESH_MS)) continue;
+      const float limit = aheadCm + cmPerMs * (float)(now - s.ms);
+      // A missed echo is not yet a confirmed clear bearing, and a horizon at least
+      // the stop distance keeps the ordinary latch (clear confirmations included).
+      if (!s.echo || limit >= STOP_AHEAD_CM) return true;
+      if (inPath(s.offsetDeg, s.cm, limit)) return true;
+    }
+    return false;
+  }
+
   // A fresh side echo inside the caution distance of the path.
   bool sideSlow(uint32_t now) const {
     for (int i = 0; i < count_; ++i) {
@@ -252,14 +270,15 @@ class SonarSweep {
   // Can an echo at this bearing and range lie in the robot's path within
   // `aheadCm` of the sonar? Uses the beam edge nearest straight ahead.
   static bool inPath(int offsetDeg, float cm, float aheadCm) {
-    const float edge = fmaxf(0.0f, fabsf((float)offsetDeg) - BEAM_EDGE_DEG) * DEG_TO_RAD;
+    // Arduino's DEG_TO_RAD is a double: the conversion back to float is written out.
+    const float edge = (float)(fmaxf(0.0f, fabsf((float)offsetDeg) - BEAM_EDGE_DEG) * DEG_TO_RAD);
     const float lateral = cm * sinf(edge);
     const float ahead = cm * cosf(edge);
     return lateral <= HALF_WIDTH_CM + CORRIDOR_MARGIN_CM && ahead <= aheadCm;
   }
   // Can it lie inside the circle the body sweeps when spinning in place?
   static bool insideSpin(int offsetDeg, float cm) {
-    const float edge = fminf(180.0f, fabsf((float)offsetDeg) + BEAM_EDGE_DEG) * DEG_TO_RAD;
+    const float edge = (float)(fminf(180.0f, fabsf((float)offsetDeg) + BEAM_EDGE_DEG) * DEG_TO_RAD);
     const float s = SONAR_AHEAD_OF_CENTRE_CM;
     const float d2 = s * s + cm * cm + 2.0f * s * cm * cosf(edge);
     return d2 <= SPIN_RADIUS_CM * SPIN_RADIUS_CM;

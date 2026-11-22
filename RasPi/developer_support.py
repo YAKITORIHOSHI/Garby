@@ -24,11 +24,10 @@ TURN90_FIRMWARE = "TURNSCALE-20261116"
 # ends the drive, so a frozen window or a dropped ssh session cannot keep it going.
 HOLD_ACTIONS = ("W", "S", "A", "D")
 HOLD_SLOW_HZ, HOLD_FAST_HZ = DEVELOPER_MIN_SPEED_HZ, 2 * DEVELOPER_MIN_SPEED_HZ
-# The phone's arrows (owner, 2026-11-18: "Tap = short nudge"). The phone reaches the Pi
-# through Firebase, polled once a second, so it cannot keep saying "held". Each tap is a
-# held drive the Pi itself lets go of this long after sending it: about 18 cm Slow, 36 cm
-# Fast. A slow or lost internet link cannot make it longer; the KEEP lease still applies.
+# The phone can tap for a short nudge or refresh a hold with an absolute expiry.
 PHONE_NUDGE_S = 0.6
+PHONE_HOLD_LEASE_MS = 1500
+PHONE_HOLD_CLOCK_TOLERANCE_MS = 250
 # Backward (owner, 2026-11-16) is new in this build on both boards; older boards drop it.
 BACKWARD_FIRMWARE = "BACKTEST-20261116"
 REMOTE_FIRMWARE = "TURNSCALE-20261116"  # both boards accept the new 30/60 cm/s settings
@@ -36,11 +35,11 @@ REMOTE_FIRMWARE = "TURNSCALE-20261116"  # both boards accept the new 30/60 cm/s 
 # then turn left 980. No LiDAR, sonar or gyro check and no time limit, by the owner's choice;
 # the 800 ms KEEP lease and the emergency stop still end it. The executor keeps the list
 # and its exact place, so after a stop it can continue (C) or go back to its start (U).
-RUNSTART_FIRMWARE = "TURNSCALE-20261116"  # 2351..8000 steps/s lists (owner, 2026-11-16)
+RUNSTART_FIRMWARE = "RUNSTART-20261123"
 RUN_OPS = {"F": "Forward", "B": "Backward", "L": "Turn left", "R": "Turn right",
            "C": "Bump calibrate"}
-RUN_MAX_STEPS, RUN_MAX_STEP = 20, 100000
-RUN_SPEED_RANGE, RUN_ACCEL_RANGE = (DEVELOPER_MIN_SPEED_HZ, 8000), (100, 20000)
+RUN_MAX_STEPS, RUN_MAX_STEP = 20, 650000
+RUN_SPEED_RANGE, RUN_ACCEL_RANGE = (DEVELOPER_MIN_SPEED_HZ, 10000), (100, 8500)
 RUN_DEFAULT_SPEED, RUN_DEFAULT_ACCEL = DEVELOPER_MIN_SPEED_HZ, 4800
 RUN_ACTIONS = ("P", "C", "U")
 _RUN_ITEM = re.compile(r"([FBLRC])([1-9][0-9]{0,5})")
@@ -125,6 +124,7 @@ class DeveloperTestControl:
         self.store = store
         self._clock = clock or time.monotonic
         self._wall_clock = wall_clock or time.time
+        self._last_phone_press = int(self._wall_clock() * 1000)
         self._ready_at = self._data_at = None
         self._ever_ready = False
         self._pending = None
@@ -203,7 +203,10 @@ class DeveloperTestControl:
             return
         now = self._clock()
         name = self._name()
-        if pending["sent"] is None and now - pending["at"] > self.QUEUE_S:
+        phone = pending.get("phone")
+        if phone and not pending["ending"] and now >= phone["deadline"]:
+            self.release()
+        elif pending["sent"] is None and now - pending["at"] > self.QUEUE_S:
             self.cancel(f"{name} could not be sent in time. Try again.")
         elif pending.get("end_sent_at") is not None and now - pending["end_sent_at"] > self.ACK_S:
             self.cancel(f"{name}: the robot did not confirm it stopped. A held drive also "
@@ -306,12 +309,12 @@ class DeveloperTestControl:
                 return False
         return True
 
-    def _begin(self, packet, action, hold=False, run=False, pulse_s=None):
+    def _begin(self, packet, action, hold=False, run=False, pulse_s=None, phone=None):
         self._pending = {"id": str(self._id), "packet": packet, "at": self._clock(),
                          "sent": None, "acked": False, "keep_at": float("-inf"),
                          "action": action, "hold": hold, "held_at": self._clock(),
                          "ending": False, "end_sent_at": None, "run": run,
-                         "pulse_s": pulse_s}
+                         "pulse_s": pulse_s, "phone": phone}
         self._message = f"Sending {self._name()} to the robot…"
         if run:
             self._run_message = self._message
@@ -395,7 +398,7 @@ class DeveloperTestControl:
             self._say_run("Forgetting the saved list…")
             return True
 
-    def request_hold(self, action, fast, connected, eligible, pulse_s=None):
+    def request_hold(self, action, fast, connected, eligible, pulse_s=None, phone=None):
         """Remote control: one held arrow. No sensor gates (mask 0), Slow or Fast.
 
         With pulse_s (the phone's nudge) nobody holds the arrow: the Pi lets go by itself
@@ -410,13 +413,47 @@ class DeveloperTestControl:
                 return None
             speed = HOLD_FAST_HZ if fast else HOLD_SLOW_HZ
             return self._begin(f"[TEST:{self._id}:{action}:{speed}:0]", action, hold=True,
-                               pulse_s=pulse_s)
+                               pulse_s=pulse_s, phone=phone)
+
+    def update_phone_hold(self, lease, connected, eligible, now_ms=None, can_keep=True):
+        """Start a press once and renew only that press while its cloud lease is fresh."""
+        with self._lock:
+            self._expire()
+            now_ms = int(self._wall_clock() * 1000) if now_ms is None else now_ms
+            current = self._pending and self._pending.get("phone")
+            lease = lease if isinstance(lease, dict) else {}
+            session, owner, action, fast, started, expires = (
+                lease.get(key) for key in ("sessionId", "by", "direction", "fast", "startedAt", "expiresAt")
+            )
+            valid = (isinstance(session, str) and re.fullmatch(r"[a-f0-9]{32}", session)
+                     and isinstance(owner, str) and 0 < len(owner) <= 128
+                     and action in HOLD_ACTIONS and type(fast) is bool
+                     and type(started) is int and type(expires) is int and started < expires
+                     and started <= now_ms + PHONE_HOLD_CLOCK_TOLERANCE_MS
+                     and 0 < expires - now_ms <= PHONE_HOLD_LEASE_MS + PHONE_HOLD_CLOCK_TOLERANCE_MS)
+            key = (session, owner, action, fast, started)
+            if current and (not valid or key != current["key"] or not connected or not can_keep):
+                self.release()
+            if not valid:
+                return False
+            deadline = self._clock() + min(expires - now_ms, PHONE_HOLD_LEASE_MS) / 1000
+            if current and key == current["key"]:
+                if not connected or not can_keep or not self._pending or self._pending["ending"]:
+                    return False
+                if expires > current["expires"]:
+                    current.update(expires=expires, deadline=deadline)
+                return True
+            if (started <= self._last_phone_press or now_ms - started >= PHONE_HOLD_LEASE_MS):
+                return False
+            self._last_phone_press = started
+            return bool(can_keep and self.request_hold(action, fast, connected, eligible,
+                        phone={"key": key, "expires": expires, "deadline": deadline}))
 
     def still_held(self):
         """The window still shows the arrow pressed; called every 100 ms while held."""
         with self._lock:
             pending = self._pending
-            if pending and pending["hold"] and not pending["ending"]:
+            if pending and pending["hold"] and not pending["ending"] and pending.get("phone") is None:
                 pending["held_at"] = self._clock()
 
     def release(self):
@@ -487,7 +524,7 @@ class DeveloperTestControl:
                         pending["ending"] = True
                         self._message = f"{self._name()}: nudge over, stopping…"
                         return f"[TEST END:{pending['id']}]"
-                elif self._clock() - pending["held_at"] > self.HOLD_ALIVE_S:
+                elif pending.get("phone") is None and self._clock() - pending["held_at"] > self.HOLD_ALIVE_S:
                     return None  # the window stopped saying "held": let the lease end it
                 if self._clock() - pending["keep_at"] >= self.HOLD_KEEP_S:
                     return f"[TEST KEEP:{pending['id']}]"
@@ -590,7 +627,7 @@ class DeveloperTestControl:
                             (" Continue run or Reverse to start picks it up from there." if resumable else ""))
             return True
 
-    _RUN_SAVED = re.compile(r"\[RUN SAVED:(?:0|([1-9][0-9]{0,15}):([0-9]{1,2}):([0-9]{1,6}):([0-9]{1,4}):"
+    _RUN_SAVED = re.compile(r"\[RUN SAVED:(?:0|([1-9][0-9]{0,15}):([0-9]{1,2}):([0-9]{1,6}):([0-9]{1,5}):"
                             r"([0-9]{1,5}):([FBLRC][1-9][0-9]{0,5}(?:,[FBLRC][1-9][0-9]{0,5}){0,19}))\]")
 
     def _receive_run(self, line):

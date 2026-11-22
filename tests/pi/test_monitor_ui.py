@@ -139,6 +139,14 @@ class AvailabilityTests(unittest.TestCase):
                                           driver={"phase": "running"})
         self.assertEqual((mode, title), ("unavailable", "LiDAR not available"))
         self.assertIn("No LiDAR scan received in 45 s", detail)
+        # Still searching after the timeout (2026-11-18): plugging it in is enough.
+        view = monitor_ui.LidarAvailability(timeout_s=45)
+        view.update(10, scan_recent=False, stream_ok=True, driver={"phase": "searching"})
+        mode, title, detail = view.update(56, scan_recent=False, stream_ok=True,
+                                          driver={"phase": "searching"})
+        self.assertEqual((mode, title), ("unavailable", "LiDAR not available"))
+        self.assertIn("No LiDAR found for 46 s", detail)
+        self.assertIn("no restart needed", detail)
 
     def test_reported_failure_stays_shown_through_retries_until_a_live_scan(self):
         view = monitor_ui.LidarAvailability()
@@ -874,6 +882,7 @@ class DashboardTests(unittest.TestCase):
         thread.start()
         self.assertTrue(worker_ready.wait(1))
         try:
+            runtime.place_record.set_by_operator("POINT_A")  # Go starts only from the Base
             with patch.object(monitor_ui.messagebox, "askyesno", return_value=True):
                 gui.start_btn.invoke()
             self.assertTrue(gui.start_btn.instate(["disabled"]))

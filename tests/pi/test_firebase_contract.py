@@ -120,31 +120,34 @@ class FirebaseContractTests(unittest.TestCase):
         self.assertFalse(result[prefix + 'isAtStation'])
         self.assertEqual(result[prefix + 'lastArrival']['point'], 'POINT_B')
 
-    def test_only_explicit_arrival_can_mark_station_and_all_motion_clears_it(self):
+    def test_only_explicit_arrival_marks_station_and_route_motion_clears_it(self):
         prefix = 'devices/garby-bin-01/status/'
-        for state in ('OUTBOUND', 'RETURNING', 'REVERSING', 'TESTING'):
-            with self.subTest(state=state):
+        self.runtime.firebase = self.manager
+        for notice in ('[RUNNING]', '[RETURNING]', '[REVERSING]'):
+            with self.subTest(notice=notice):
                 updates = []
                 with patch.object(self.manager, '_update', side_effect=lambda data, **kw: updates.append(data)):
-                    self.manager.update_robot_state('IDLE')
-                    self.manager.update_return_arrival()
+                    self.runtime.ble_notify_handler('[IDLE]')
+                    self.runtime.ble_notify_handler('[RETURN COMPLETE]')
                     self.assertTrue(updates[-1][prefix + 'isAtStation'])
-                    self.manager.update_robot_state(state)
-                    self.manager.update_return_arrival()  # a delayed old event cannot override motion
-                self.assertEqual(updates[-1][prefix + 'location'], 'IN_TRANSIT')
-                self.assertFalse(updates[-1][prefix + 'isAtStation'])
+                    self.runtime.ble_notify_handler(notice)
+                    self.runtime.ble_notify_handler('[RETURN COMPLETE]')  # delayed old event
+                result = {key: value for batch in updates for key, value in batch.items()}
+                self.assertEqual(result[prefix + 'location'], 'IN_TRANSIT')
+                self.assertFalse(result[prefix + 'isAtStation'])
                 self.assertFalse(any('/commands/' in path for batch in updates for path in batch))
 
     def test_repeated_status_preserves_the_original_arrival_confirmation_time(self):
         prefix = 'devices/garby-bin-01/status/'
         updates = []
+        self.runtime.firebase = self.manager
         with patch.object(self.manager, '_update', side_effect=lambda data, **kw: updates.append(data)):
-            with patch.object(self.runtime.time, 'time', return_value=1000.0):
-                self.manager.update_robot_state('IDLE')
-                self.manager.update_return_arrival()
-            with patch.object(self.runtime.time, 'time', return_value=1010.0):
-                self.manager.update_robot_state('IDLE')
-                self.manager.update_return_arrival()
+            with patch.object(self.runtime.place_record, '_clock', return_value=1000.0):
+                self.runtime.ble_notify_handler('[IDLE]')
+                self.runtime.ble_notify_handler('[RETURN COMPLETE]')
+            with patch.object(self.runtime.place_record, '_clock', return_value=1010.0):
+                self.runtime.ble_notify_handler('[IDLE]')
+                self.runtime.ble_notify_handler('[RETURN COMPLETE]')
         result = {key: value for batch in updates for key, value in batch.items()}
         self.assertEqual(result[prefix + 'lastArrival']['confirmedAt'], 1000000)
         self.assertNotIn(prefix + 'lastArrival', updates[-1])
@@ -155,8 +158,8 @@ class FirebaseContractTests(unittest.TestCase):
             self.runtime.ble_notify_handler(notice)
         result = self.snapshot()
         prefix = 'devices/garby-bin-01/status/'
-        self.assertEqual(result[prefix + 'location'], 'UNKNOWN')
-        self.assertFalse(result[prefix + 'isAtStation'])
+        self.assertNotIn(prefix + 'location', result)
+        self.assertNotIn(prefix + 'isAtStation', result)
         self.assertNotIn(prefix + 'lastArrival', result)
 
     def test_idle_alone_cannot_claim_station_and_return_completion_is_replayed(self):
@@ -182,19 +185,92 @@ class FirebaseContractTests(unittest.TestCase):
         self.runtime.ble_notify_handler('[IDLE]')
         result = self.snapshot()
         prefix = 'devices/garby-bin-01/status/'
-        self.assertEqual(result[prefix + 'location'], 'UNKNOWN')
+        self.assertEqual(result[prefix + 'location'], 'IN_TRANSIT')
         self.assertFalse(result[prefix + 'isAtStation'])
         self.assertNotIn(prefix + 'lastArrival', result)
 
-    def test_motion_and_disconnect_invalidate_current_location_but_keep_last_arrival(self):
-        self.manager.update_robot_state('AT_DESTINATION')
-        self.manager.update_robot_state('RETURNING')
-        self.manager.update_robot_state('UNKNOWN')
+    def test_motion_and_disconnect_preserve_in_transit_and_last_arrival(self):
+        self.runtime.firebase = self.manager
+        self.runtime.ble_notify_handler('[OUTBOUND COMPLETE]')
+        self.runtime.ble_notify_handler('[RETURNING]')
+        self.runtime.publish_robot_state('UNKNOWN')
         result = self.snapshot()
         prefix = 'devices/garby-bin-01/status/'
-        self.assertEqual(result[prefix + 'location'], 'UNKNOWN')
+        self.assertEqual(result[prefix + 'location'], 'IN_TRANSIT')
         self.assertFalse(result[prefix + 'isAtStation'])
         self.assertEqual(result[prefix + 'lastArrival']['point'], 'POINT_B')
+
+    def test_parked_location_survives_generic_idle_and_unknown_on_restart(self):
+        self.runtime.firebase = self.manager
+        self.runtime.ble_notify_handler('[OUTBOUND COMPLETE]')
+        from route_place import RoutePlace
+        self.runtime.place_record = RoutePlace(self.runtime.place_record.path)
+        for notice in ('[MCU READY]', '[IDLE]', '[TESTING]', '[IDLE]'):
+            self.runtime.ble_notify_handler(notice)
+        result = self.snapshot()
+        prefix = 'devices/garby-bin-01/status/'
+        self.assertEqual(result[prefix + 'location'], 'POINT_B')
+        self.assertFalse(result[prefix + 'isAtStation'])
+        self.assertEqual(result[prefix + 'lastArrival']['source'], 'OUTBOUND_COMPLETE')
+
+    def test_failed_first_place_read_can_recover_without_erasing_database_arrival(self):
+        prefix = 'devices/garby-bin-01/status/'
+        arrival = {'point': 'POINT_B', 'confirmedAt': 123000, 'source': 'OUTBOUND_COMPLETE'}
+        updates = []
+        with patch.object(self.manager, '_update', side_effect=lambda data, **kw: updates.append(data)), \
+                patch.object(self.manager, 'get_route_place',
+                             side_effect=[OSError('offline'), ('POINT_B', arrival, 123000)]):
+            self.manager.update_robot_state('UNKNOWN')
+            with self.assertRaises(OSError):
+                self.manager.refresh_route_place_if_unknown()
+            self.assertFalse(any(prefix + 'location' in update for update in updates))
+            self.assertTrue(self.manager.refresh_route_place_if_unknown())
+        result = {key: value for batch in updates for key, value in batch.items()}
+        self.assertEqual(result[prefix + 'location'], 'POINT_B')
+        self.assertEqual(result[prefix + 'locationUpdatedAt'], 123000)
+        self.assertEqual(result[prefix + 'lastArrival']['confirmedAt'], 123000)
+
+    def test_cloud_place_read_cannot_override_route_evidence_that_arrives_during_it(self):
+        def read_then_route():
+            self.runtime.publish_robot_state('OUTBOUND')
+            return 'POINT_B', {'point': 'POINT_B', 'confirmedAt': 100}, 100
+        with patch.object(self.manager, 'get_route_place', side_effect=read_then_route), \
+                patch.object(self.manager, 'update_route_place') as publish:
+            self.assertFalse(self.manager.refresh_route_place_if_unknown())
+        publish.assert_not_called()
+        self.assertEqual(self.runtime.place_record.point, 'IN_TRANSIT')
+
+    def test_cloud_place_read_leaves_an_existing_local_record_in_charge(self):
+        self.runtime.place_record.on_return_complete()
+        with patch.object(self.manager, 'get_route_place') as read:
+            self.assertFalse(self.manager.refresh_route_place_if_unknown())
+        read.assert_not_called()
+        self.assertEqual(self.runtime.place_record.point, 'POINT_A')
+
+    def test_connection_worker_retries_initial_place_read_without_other_workers(self):
+        waits = []
+        class Stop:
+            stopped = False
+            def is_set(self):
+                return self.stopped
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                if timeout is None:
+                    self.stopped = True
+                return self.stopped
+        arrival = {'point': 'POINT_B', 'confirmedAt': 123000, 'source': 'OUTBOUND_COMPLETE'}
+        with patch.object(self.runtime, 'firebase_admin', types.SimpleNamespace()), \
+                patch.object(self.runtime, 'FirebaseManager', return_value=self.manager), \
+                patch.object(self.manager, 'get_route_place', side_effect=[
+                    OSError('offline'), ('POINT_B', arrival, 123000)]) as read, \
+                patch.object(self.manager, 'get_raspi_launch_time', return_value='already-set'):
+            self.runtime.firebase_connection_loop(Stop())
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(waits, [30.0, None])
+        result = self.snapshot()
+        prefix = 'devices/garby-bin-01/status/'
+        self.assertEqual(result[prefix + 'location'], 'POINT_B')
+        self.assertEqual(result[prefix + 'lastArrival']['confirmedAt'], 123000)
 
     def test_terminal_or_replaced_return_requests_are_not_overwritten(self):
         for current in ({'requestedAt': 20, 'status': 'pending'},

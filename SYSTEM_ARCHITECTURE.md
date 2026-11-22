@@ -187,6 +187,25 @@ At least three samples must exist in each front, rear, and side sector.
 An invalid side sector blocks both directions. Invalid angular/range metadata
 cannot crash the ROS callback or become CLEAR.
 
+**Lone ghost returns (2026-11-21, `RasPi/scan_speckle.py`,
+[report](docs/ghost-rear-bumps-2026-11-21.md)).** Owner: a green dot in front of GARBY on the
+phone map with nothing there, "a window reflection". The floor log of that afternoon held the
+long hallway run for minutes on FRONT stops of ONE ray (0.62-0.76 m at +19 deg standing, then
+0.13-0.85 m at +4..+14 deg driving). The X3 triangulates, and bright light in its camera gives a
+return at a false range; it stands alone and does not stay put. Right after the scan is converted,
+before any consumer (sectors, zones, prediction, hallway objects, walls, the station mask, both
+maps), the scan is cut into segments (`motion_tracker.segment_scan`): a segment of one return
+counts once each of the two scans before had a return within 6 cm of it (after the robot's own
+motion from `[DRIVE]`, half of it allowed as error; any spin up to 120 deg/s and 75 cm/s without
+a report), two returns once the scan before did, three or more at once. A return that does not
+count reads NaN (as a ray with no return) and is not drawn. No history (the first scan, a gap over
+0.6 s) keeps everything; a fault keeps everything. Logged once a minute as `LiDAR ghost returns:
+N lone return(s) within 2 m left out ... nearest X m at Y deg`. Cost: a thin thing returning one
+ray (narrower than ~1.4 cm at 1 m) holds two scans (~0.35 s) later, two rays one scan later; a
+ghost that stays put three scans is not told from a thin rod. On 977 recorded scans of real
+scenes it took out 0.004-0.45 % of the returns within 2 m and no FRONT stop; a turn-sweep
+return came one scan late twice (the first scan of an object entering the circle).
+
 The monitor also receives an optional immutable `LidarMapSnapshot` from
 `RasPi/lidar_map.py`, containing at most 360 measured endpoints in robot-relative
 forward/left coordinates. It retains the nearest finite hit in each 1° bin at
@@ -239,12 +258,18 @@ logged and shown in the monitor footer; the eight sector readings do not show th
 A zone that appears is logged at once; one that clears is logged after 2 s without
 another line, so an object on a zone boundary cannot print a line per scan.
 
-The front diagonals use a shorter limit because they also see hallway walls: a
-wall W cm to the side reads about 1.08 W. At 60 cm the robot stops when a wall is
-closer than about 55 cm, which passes a 164 cm gap up to about 26 cm off center.
-Nothing inside the 22 cm side envelope loses the 95 cm limit, because 60 cm at the
-22.5 degree sector edge is already 23 cm to the side. Under 60 cm the bridge
-withdraws steering permission, so do not lower this limit without reviewing both.
+The front diagonals stop the robot at 60 cm, counting only their returns in the lane the
+body sweeps forward: the body width plus the front box's 10 cm each side
+(`hallway_geometry.front_diagonal_lane_cm`, owner 2026-11-21: "if the person was not on its
+pathway make still run"). Counting the whole sector, the limit reached 12-25 cm beside the
+front corners: everyone passing in the owner's 1.85 m hallway, and a wall that near, which held
+the robot for good once stand-still centring was gone (2026-11-19). In the first 30 cm ahead of
+the LiDAR, beside the FRONT sector and inside the assumed (unmeasured) outline where the front
+box does not look, the lane limit is the only stop, so it stays. Beside the lane the side bands
+(2 cm) and the 22 cm side limit hold, and the whole diagonal sectors still feed CL/CR, which
+veto steering toward that side. If the lane cannot be computed, the whole sectors hold.
+`Front stop: nearest return 0.72 m at +8 deg (+ = left), 3 ray(s) there` is logged once per
+FRONT sector stop (diagnostic only; "inside the assumed body outline" when it is).
 
 One sensor-data subscription with depth 1 avoids a backlog of old scans.
 Scan history and path snapshots share a lock. Periodic and urgent path messages
@@ -258,18 +283,36 @@ the Pi 5). It segments the scan (adaptive breakpoint), ignores segments over 90 
 (structure), Kalman-tracks the rest with **ground** velocity (the executor's `[DRIVE:..]`
 lines remove the robot's own motion; without them the robot speed is taken as anywhere in
 0-75 cm/s and only objects closing faster than 1 m/s count), and calls a track moving only after 3 measured updates (2 above 1.5 m/s) with a
-significant speed and ≥20 cm of real travel. Time to contact with the footprint grown by
-20/15/10 cm (front/sides/rear) plus the object's radius:
+significant speed and ≥20 cm of real travel. `[DRIVE:F]` is the executor's step rate over its
+calculated 78.4 steps/cm; the Pi takes it as floor speed with the floor's measured 147 steps/cm
+(`GARBY_FLOOR_STEPS_PER_CM`, 2026-11-21): taken as reported, every still object seemed to move
+along with the robot at nearly half the reported speed. Time to contact with the path: the
+body grown by 20 cm ahead, the front box's 10 cm each side and 10 cm behind, plus the object's
+radius. Near-only since 2026-11-21 (owner: "Make the collision/obstacle break near like
+1meter"); gaps are from the object's near edge to the body outline (to the spin circle for
+`T=O`):
 
 | Prediction | Path code | Bypassed by the read-only front group |
 | --- | --- | --- |
-| contact ≤2.0 s | `F=O` (`BLOCKED{MOVING}`) | yes |
-| contact ≤4.0 s, or a mover closing within 2.5 m ahead | `F=W` | yes |
-| a mover reaching the spin circle ≤2.0 s | `T=O` | yes |
+| contact ≤2.0 s and within 1 m of the body | `F=O` (`BLOCKED{MOVING}`) | yes |
+| contact ≤4.0 s and within 2 m of the body | `F=W` | yes |
+| reaching the spin circle ≤2.0 s and within 1 m of it | `T=O` | yes |
+
+Until 2026-11-21 a walker was stopped for about 3.6 m away, the 15 cm side margin took in
+everyone passing in a 1.85 m hallway, and any mover closing within 2.5 m slowed the robot. The
+cost of 1 m: a walker closing at 1.8 m/s is stopped for about 0.5 s before reaching the robot,
+a runner at 5 m/s 0-0.2 s before; the robot stops, a person who walks on can still walk into it.
 
 It only adds evidence, held 0.6 s (STOP) / 1.0 s (slow) after the last positive scan; a fault
-in it resets it and leaves the sectors and zones in charge. Things catching up from behind and
-things already abeam or moving off are not contacts. The LiDAR on top of the bin sees
+in it resets it and leaves the sectors and zones in charge. Things already abeam or moving off
+are not contacts. Behind the spin centre (owner, 2026-11-21: "only consider that one that goes
+towards garby", "only the one who walks fast"; `REAR_MOVER_MIN_CLOSING_CM_S`): a mover stops or
+slows GARBY only on a course into the body itself (not the path's 10 cm margins) while closing on
+it at 1 m/s or faster relative to GARBY, and holds a turn only while closing that fast on the spin
+circle; the 1 m / 2 m gaps still apply. Followers at GARBY's pace, slow walkers and people passing
+close beside never hold it; a fast walker straight at its back now does (until then nothing
+catching up from behind ever held a forward or standing robot). A route's parking step keeps the
+backing rule below for the whole step (`MotionTracker.parking`, from the fresh `[LEG:..:K]`). The LiDAR on top of the bin sees
 torsos, nothing below its plane. Logged as
 `Moving-object prediction: ...`; zones `MOVING_STOP`, `MOVING_SLOW`, `MOVING_TURN` in the footer.
 
@@ -311,13 +354,65 @@ return more than 0.8 cm off its line, up to three rounded-corner returns at each
 a leftover of at most 8 cm between two wall pieces. The map still draws every return.
 `GARBY_STATION_WALL_MIN_GAP_CM` (default 0) keeps a wall that close ahead of the front edge.
 
+Leaving steps (2026-11-18): on a forward station step of a forward run, the straight out of a
+parking spot to the hallway centre, the executor's forward sonar holds a confirmed echo only
+inside the travel left before the route's turn plus 25 cm (`LEAVING_SONAR_MARGIN_CM`) and the
+travel since that echo at `MAX_SPEED`, never beyond its 60 cm stop distance; the 25 cm
+emergency echo always holds. The far wall no longer stops the robot short of the centre of a
+narrow hallway; the turn still surveys its own spin circle first.
+
+Movers-only steps (owner, 2026-11-19 evening, `docs/janitor-run-2026-11-19.md`): on the leaving
+steps, both route turns and the backing step of a forward run (fresh `[LEG:..]`, link up, route
+running, `[DRIVE]` agreeing) only a predicted mover, the spin sweep `T=` for a spin, missing/stale
+scans and, while leaving, a return within `LEAVING_CONTACT_CM` (25) ahead of the front edge hold
+GARBY; sector limits, zones, hallway objects and side/rear bands do not. Zones
+`LEAVING_MOVERS_ONLY`, `TURN_MOVERS_ONLY`, `PARKING_MOVERS_ONLY`. It widens the earlier rule of
+that afternoon, kept here as history. The centre turn (2026-11-19): the station rule ends with the leaving straight, so at the centre
+the far hallway wall inside the 95 cm front box held the turn (floor log 14:55:11, until the
+operator stopped the route). The executor now adds `STEP_CENTRE_TURN` (8) to the notice of the
+turn right after a route's leaving steps (`[LEG:OF:2/7:L:8]`, `[LEG:RF:2/7:L:8]`). While that
+notice is fresh, the link is up, a route runs and the latest `[DRIVE]` says stopped or spinning,
+`_front_status()` holds only on a moving object predicted to reach the footprint
+(`BLOCKED{MOVING}`); the front sectors, the front box and the slow zone do not hold the spin,
+and the zone list showed `CENTRE_TURN_FRONT_IGNORED` (now `TURN_MOVERS_ONLY`). The spin sweep `T=` is computed on the
+whole scan, walls included, so a wall inside the 50.4 cm circle still holds the turn; so did
+side clearance and the sonar's spin-circle survey then (neither holds a route turn since the
+evening of 2026-11-19), and missing or stale scans still do. A straight drive
+(`[DRIVE:F]`), a lost or stale notice or missing `[DRIVE]` restores the ordinary limits.
+
+### Leaving straight to the hallway centre (2026-11-20)
+
+Owner: "instead of having the step for it with 8200 let's just make the lidar work for it. Make
+use of lidar to make sure that garby was center of the hallway for best accuracy. Keep the long
+hallway run as is, make the parking as is" (`docs/leaving-centre-2026-11-20.md`). Each route's
+leaving straight carries `STEP_TO_CENTRE` (16; notice `[LEG:OF:1/7:S:21]`, `[LEG:RF:1/7:S:21]`).
+While that notice is fresh (forward run, op `S`), the Pi fits the wall ahead like the rear wall
+(`rear_wall.fit_front_wall`, unmasked scan) and sends `CX`, the travel of the spin centre still
+to the midpoint between the wall ahead and the wall behind (`crossing_centre_cm`: both walls,
+parallel within 3 degrees, 120-450 cm apart; `(FD - RD) / (2 cos skew) - GARBY_ROTATION_X_CM`).
+The bridge forwards it as a `C` line with its total age, an explicit `valid 0` on scans without
+it. The executor (`driveToHallwayCentre`, `driveStraight`, `HeadingControl::CentreGuide`) pairs
+each fresh scan's CX with the wheels' mean position at the scan's time and fits a straight line:
+where CX is zero is the centre in wheel steps and the slope the floor's steps per cm (147 until
+the scans span 8 cm, kept within 0.45-2.0 x 147). A scan more than 6 cm off the line is left out,
+three in a row start it again. Two agreeing scans confirm the centre: it looks for them standing
+still for at most 1.5 s, then keeps looking while it drives. It drives at route speed, the last
+10 cm at 1200 steps/s, and the scans keep moving the stop, also in the final ramp, never closer
+than the wheels can brake and never beyond the step's 8200 steps. No centre confirmed: the whole
+8200 steps, as before. Log: `[HEADING CENTRE end=LIDAR|LIMIT|NO_WALLS steps= of= left_cm= cx= spc=
+views= rejected= reseeds=]`. Every hold of the leaving step is unchanged; CX is position evidence
+only, never clearance or permission. Reverse to start drives back what each completed step really
+covered (`RouteResume::Point::shortBy`, also kept through Continue), not its amount.
+
 ### Reverse parking (2026-11-16)
 
 Both routes end by backing into their parking spot (`RouteOp::BACKING`, op `K` in the leg
 notice): the last turn faces away from the spot at the same place, and the robot reverses
-the travel it used to drive forward (outbound 11100 steps, return 7500), at
-`BACKING_SPEED` (2000 steps/s, ~25 cm/s), both wheels the same remaining steps. Travel
-counts remain calibrated; parking orientation comes from the rear wall as follows.
+its calibrated travel (10100 steps on both 7-step routes since the owner's 2026-11-18
+edit), at `BACKING_SPEED` (2000 steps/s, ~25 cm/s), both wheels the same remaining steps.
+Travel counts remain calibrated; parking orientation comes from the rear wall as follows.
+Both routes turn left twice (2026-11-18): the robot leaves its spot forward, so B -> A
+retraces A -> B with the same turns; the return's backing is a station step.
 
 The Pi fits the original rear returns before station masking (`RasPi/rear_wall.py`),
 using the existing mount rotation/reflection. A rear plane must span at least 80 cm
@@ -329,20 +424,77 @@ duplicates cannot refresh it. A new Pi session resets rear scan numbering in the
 without resetting the continuous heading.
 
 Before any backing travel, two stationary scans must agree within 1 degree and 3 cm;
-alignment must be within 1 degree. A correction is at most 8 degrees and uses full
-turn clearance/sonar plus MPU supervision, with another fresh pair AFTER the turn gate
-and after the correction. At most two completed corrections are tried; an unconfirmed
-angle holds in low power rather than repeatedly spinning. The final approach turn
-skips side-wall alignment on both routes. During backing, missing/stale rear fits or
-more than 2 degrees of rear-relative drift brakes the robot and rechecks it outside
-the backing scope, preserving remaining mean travel. There is no final gyro-only spin.
-The gyro timestamps/supervises movement; the rear plane chooses the parking direction.
+alignment must be within 1 degree. A correction is at most 15 degrees (8 until
+2026-11-18, when a ~100-degree floor turn left the wall ~10 degrees off and the robot
+froze beside its spot) and uses full turn clearance/sonar plus MPU supervision, with
+another fresh pair AFTER the turn gate and after the correction. Up to four completed
+corrections are tried; after them 1.5 degrees is accepted, and anything larger held in
+low power and got a fresh measured attempt every 5 s (until the evening of 2026-11-19: now
+the robot backs on the heading the turn gave, below). A wall more than 15 degrees off
+is never taken. The final approach turn skips side-wall alignment on both routes. Until the
+evening of 2026-11-19, during backing, missing/stale rear fits or more than 2 degrees of
+rear-relative drift braked the robot and rechecked it outside the backing scope, preserving
+remaining mean travel (now: the MPU drift limit and the contact guard, below).
+There is no final gyro-only spin. The gyro timestamps/supervises movement; the rear
+plane chooses the parking direction.
+
+The parking wall itself does not hold the backing (owner, 2026-11-18): during a route's
+backing step (fresh `[LEG:..:K]`, link up, route running) the Pi leaves returns within
+4 cm of the fitted rear-wall line out of the rear box and, since 2026-11-19, out of the
+bands beside the rear half (`parking_wall_points`, `rear_band_hits`); anything else in the
+box or the bands, side clearance and movers still hold. Since the evening of 2026-11-19 a
+route's backing step is a movers-only step (above) while its `[DRIVE]` report agrees; this
+rule remains for a missing or disagreeing report.
+
+Parking since the evening of 2026-11-19 (owner: "just reverse it 8200 steps too without
+hesitation if the condition were met such as no person nearby and don't mind the wall", build
+`JANITOR-20261120`, `docs/janitor-run-2026-11-19.md`; it replaces that day's measured creep to
+1.5 cm and the extra 300 steps, kept in `docs/park-close-centre-turn-2026-11-19.md` and
+`docs/checks-on-location-2026-11-19.md` as history):
+
+1. The turn before parking is led by the parking wall (`TurnLead::REAR`): its last 25 degrees run
+   at `TURN_LIDAR_SPEED_HZ` and each fresh `D` scan moves the stop to square.
+2. `alignRearForParking()` squares the rear from two still scans (up to 15 degrees, 4 passes,
+   then 1.5 degrees accepted). A wall not measured within `PARK_SQUARE_WAIT_MS` (4 s) or more
+   than 15 degrees off leaves the heading the turn gave (`[PARK rear=NO_WALL|UNCONFIRMED]`).
+   Time the gate holds a correction spin (a mover near the spot) does not count against the
+   4 s (2026-11-20: a 6 s hold had left the model backing 6 degrees off square).
+3. One backing move at `BACKING_SPEED`, both wheels the same steps, behind GO:BACK. How far
+   (2026-11-21, owner: "Park near the wall and not 1 foot away", both routes): the route step is
+   `PARK_BACK_MAX_STEPS` (12000). With the wall measured at the turn spot (the squaring pair, or
+   a still pair on a Continue) and within that reach, it backs until the contact guard below ends
+   it, at most the measured travel to the guard + `PARK_BACK_SLIP` (7%) + `PARK_BACK_EXTRA_CM`
+   (1 cm); a wall beyond reach, or none, gives `PARK_BACK_BLIND_STEPS` (8200, the owner's figure;
+   a continued step keeps that total). Since the leaving straight stops at the hallway centre
+   (2026-11-20) the return's turn spot can stand ~92 cm from A's wall, which 8200 steps did not
+   reach. A hold (GO:BACK withdrawn, path
+   data or heading lost) brakes and resumes the rest (`PARK:HELD`); wheels that will not move
+   fault after three tries. A Continue part-way in skips step 2 (no spin beside the wall).
+4. Contact guard, the one deviation from "don't mind the wall": the four complete floor
+   parkings of 2026-11-19 reached the wall after 6340-6610 steps from the turn spot, so the full
+   8200 would push the rear 11-13 cm into it. A fresh `D` scan predicting the nearer rear corner
+   (LiDAR distance less `PARK_REAR_EDGE_CM` x cos(skew) and `PARK_HALF_WIDTH_CM` x sin(skew))
+   within `PARK_CONTACT_GUARD_CM` (0.5 cm) of the wall once braked (scan age and
+   `PARK_BRAKE_STEPS` at `PARK_FLOOR_STEPS_PER_CM` = 147, the floor's) ends the same move there
+   (`[PARK back=WALL_GUARD gap=.. left=..]`). A negative value switches it off.
+5. More than `PARK_BACK_MAX_DRIFT_DEG` (6) of MPU turn while backing stops it where it stands
+   (`[PARK back=DRIFTED]`). Lines: `[PARK back=START steps=<planned> of=<left of the step>
+   wall=<cm, -1 none> square=WALL|TURN_NO_WALL|TURN_OFF_WALL|CONTINUED]`,
+   `[HEADING BACK steps=<planned> err=.. mpu=.. left=..]`.
+
+During a route's backing step the Pi holds `R=` only for a mover predicted to reach the body
+(movers-only steps, below). `PARK_REAR_EDGE_CM` (22) must match `GARBY_CHASSIS_REAR_CM`; both
+decide where the guard really stops. 22 since 2026-11-21 is the most the station recording
+allows (2026-11-14: the robot sat with the wall 22.1-22.3 cm behind the LiDAR); the 30 cm before
+stopped it 8 cm or more short. Not tape-measured: a nearer real edge parks it that much further
+off, never into the wall.
 
 The Pi computes the rear-travel code `R=` for every scan, whatever the robot is doing:
 `S` without a current scan; `O` for side clearance, a return within 2 cm beside the rear
 half (rear edge to spin centre, never bypassed), a return in the corridor-wide box up to
 `backing_stop_cm` (35 cm) behind the rear edge, or a mover predicted to reach the body
-(while backing, a mover catching up from behind counts); `C` otherwise. A read-only back
+(while backing, a mover catching up from behind counts, and a route's parking step keeps that
+rule while it stands between moves); `C` otherwise. A read-only back
 group bypasses the box and the mover. Returns inside the body outline are the robot itself.
 The back sectors' 35 cm limit is not part of `R=`. Station mode applies on the return's
 backing step (it is a station step), so the station wall behind the robot does not hold it;
@@ -388,8 +540,9 @@ P:<uint32-seq>|F=<C|W|O|H|S>|B=<C|O|H|S>|T=<C|O|S>|R=<C|O|S>
    (W: clear to the stop, caution zone ahead; T: spin-sweep clearance, gated only in turns;
     R: rear-travel clearance, gated only while backing: rear box, bands beside the rear
     half, side clearance, a mover predicted to reach the body; 2026-11-16)
-S:<same-seq>|L=..|R=..|F=..|B=..|FL=..|FR=..|BL=..|BR=..|CF=..|CL=..|CR=..|A=<uint32>[|WL=..][|WR=..][|H=..][|RD=..|RH=..]|G=<ms>|T=..
+S:<same-seq>|L=..|R=..|F=..|B=..|FL=..|FR=..|BL=..|BR=..|CF=..|CL=..|CR=..|A=<uint32>[|WL=..][|WR=..][|H=..][|RD=..|RH=..][|CX=..]|G=<ms>|T=..
    (WL/WR: wall distances from the centreline, cm; H: heading vs walls, deg, + = left;
+    CX: leaving straight only, travel still to the hallway centre, cm, - = past it;
     G: scan age refreshed immediately before the Pi's GATT write, ms; T: legacy tilt, ignored)
 S:<same-seq>|STABLE
 SENSOR:US=..|MQ4=..|MQ137=..|MQ135=..
@@ -408,6 +561,7 @@ M,<seq>,<heading cdeg>,<rate cdeg/s>,<epoch>,<allow bits>*<xor hex>   (50 Hz, no
 MPU:FAULT                                                            (no valid heading)
 W,<acq>,<age ms>,<flags>,<left mm>,<right mm>,<H cdeg>*<xor hex>      (per LiDAR scan, no ACK)
 D,<acq>,<age ms>,<valid 0|1>,<rear mm>,<rear H cdeg>*<xor hex>       (rear alignment only, no ACK; never GO)
+C,<acq>,<age ms>,<valid 0|1>,<to centre mm>*<xor hex>                (leaving straight's centre, 2026-11-20; no ACK; never GO)
 SENSOR:...
 [HEALTH:1:UUUUU]
 [BLE CONNECTION ESTABLISHED]
@@ -440,7 +594,14 @@ Main -> Pi through bridge notifications:
 [LEG:<O|R><F|B>:<step>/<steps>:<B|S|H|L|R|K>:<flags>] / [LEG:0]
                                   (route step in progress, every 2 s; K = backing into the parking
                                    spot; flags bit0 = station step, bit1/bit2 = station wall ahead
-                                   forward / on the way back)
+                                   forward / on the way back, bit3 = the centre turn after the
+                                   leaving steps, notice only, 2026-11-19)
+[TRIP:<O|R><F|B>:<step>:<0..999>]  (route position estimate from wheel steps, at leg start and
+                                   once per second during it. A reverse leg stays above zero.)
+[PARK back=START steps=<n> square=<how>]   (the single backing move, 2026-11-19 evening)
+[PARK back=WALL_GUARD gap=<cm> left=<steps>] / [PARK back=DRIFTED err=<deg> left=<steps>]
+[PARK rear=SKEWED err=<deg> gap=<cm>] / [PARK rear=NEAR_WALL_LOST last_gap=<cm> left=<steps>]
+                                  (beside the wall: parked where it stands, no spin)
 [HEADING BACK steps=<n> err=<deg> mpu=<0|1>]   (after a backing move; a spin squares it up
                                    if the error is over 1 degree)
 [MOTION:<CLEAR|WAITING_FOR_PATH|CONFIRMING_CLEARANCE|LOCAL_OBSTACLE|MOTORS_UNAVAILABLE|ROUTE_FAULT|STOP[:reason]>]
@@ -670,7 +831,7 @@ of steps, driven in order with no LiDAR, MPU or sonar gate and no time limit.
 
 ```text
 Pi -> bridge -> executor:
-[TEST:<id>:P:<speed 2351..8000>:<accel 100..20000>:<op><steps>,...]   op F|B|L|R|C, 1..100000, 1..20 steps
+[TEST:<id>:P:<speed 2351..10000>:<accel 100..8500>:<op><steps>,...]   op F|B|L|R|C, 1..650000, 1..20 entries
 [TEST:<id>:C:<saved-id>]     Continue run: from where the saved list stands to its end
 [TEST:<id>:U:<saved-id>]     Reverse to start: back to where the list began
 [TEST KEEP:<same-id>]        every 200 ms; executor lease 800 ms, no time limit
@@ -762,7 +923,8 @@ finite, within the 20 kg plausibility limit, and no older than one second.
 Invalid/stale data resets the IDLE filter and confirmation streak; two distinct
 valid samples are still required for a load trigger. Gas triggering is independent.
 
-MCU telemetry sends `LOAD_CELL:-1.00` when weight is unavailable. The Pi publishes
+MCU telemetry sends `LOAD_CELL:-1.00` when weight is unavailable (idle only, once a second);
+every status reply also carries `[PARTS .. LOAD=0|1]` for the app's general status (2026-11-19). The Pi publishes
 that sentinel with `updatedAt=0` for modern and legacy fields; Android displays
 unavailable weight rather than a negative kilogram value. A restored converter
 can finish taring and resume valid samples without holding up motion safety.
@@ -777,14 +939,14 @@ Full design, calibration and acceptance: `docs/navigation-2026-11-11.md`.
 | Reader | MPU6050 6-axis, I2C 100 kHz, 25 ms bus timeout; yaw = gyro vector . measured up |
 | Sample / maximum allowed gap | 10 ms / 100 ms |
 | Range / low-pass filter | ±250°/s / 20 Hz |
-| Scale | `GYRO_SCALE` (1.0 until calibrated) |
+| Scale | `GYRO_SCALE` 100/90, provisional (owner's estimate, `TURNSCALE-20261116`) |
 | Bias | boot (2 s still); refreshed while held: ≤0.2°/s per 1.5 s window, ≤1°/s total |
 | Heading stream | M line every 20 ms; one continuous reference, new epoch only on re-reference |
 | Turn | MPU target with immediate wheel-queue abort, tolerance 1°, ≤5 passes, wrong-way swap once, step limit 1.5x |
-| Turn wall alignment | 2 scans agreeing within 1.5°, within 8° of command, tolerance 0.75°, ≤2 passes |
+| Turn wall alignment | 2 scans agreeing within 1.5°, within 15° of command (8° until 2026-11-18), tolerance 0.75°, ≤2 passes |
 | Hallway axis filter | alpha 0.15 / beta 0.01 per scan, gate 4°, ≤15° from the route frame |
 | Lateral | gain 0.5, gate 15 cm, dead reckoning ≤8 s between wall measurements |
-| Centring | deadband 2 cm, engage 5 / release 2 cm, -atan(excess / 120 cm), ≤5°, 4°/s slew |
+| Centring | deadband 2 cm, engage 5 / release 2 cm, -atan(excess / 120 cm); ordinary bound 5°, 4°/s slew; after 3 agreeing scans, bound rises from 5° at 10 cm offset to 15° at 35 cm, strong slew 8°/s |
 | Inner heading hold | 2.5/s on error + 0.28 s rate lead, ≤30% one-wheel cut, 1.5%/20 ms |
 | Steering permission | none if CF/F ≤60 cm or a wall median ≤22 cm; per side ≤40 cm (CL/L/FL/BL) |
 
@@ -821,6 +983,22 @@ gyro carries the axis and step travel the lateral estimate. Without walls the
 target is the route frame with step-based cross-track return. At the end of a
 centred straight the measured axis becomes the route frame.
 
+Checks-on refinement (owner, 2026-11-19, `CHECKSON-20261119`): CF is the minimum of the
+front sector and every valid return ahead inside the chassis-width swept corridor. A wall
+outside that corridor stays in CL/CR without suppressing all steering via a front diagonal.
+All three front sectors still need current coverage; a geometry failure omits CF. Single
+thin returns are kept, with the same three-acquisition minimum history. PATH distance limits
+and all STOP/freshness gates are unchanged. On a width mismatch, the executor uses the
+two-wall midpoint or the single-wall estimate nearest its current lateral estimate, keeping
+the learned width. Enhanced centring needs three consecutive agreeing lateral updates;
+rejects/reseeds do not authorize the stronger bound. It eases back as the offset shrinks.
+
+An otherwise permitted straight that stops short restarts toward the same wheel targets
+(or remaining mean distance for a steered straight), instead of immediately failing the
+route. Three repeated restarts without progress fail. Rejected commands, operator stop,
+reset, path/heading holds and developer-test termination keep their existing behavior.
+`[HEADING STRAIGHT ... left=.. restarts=..]` distinguishes this condition in future logs.
+
 Permission bits from the bridge only veto steering toward an unsafe side; with
 none, both wheels run at base speed. A repeated acquisition A refreshes nothing.
 Every motion start/resume requires heading readiness. Missing heading brakes
@@ -836,17 +1014,36 @@ Ordinary obstacle holds with continuous valid heading remain indefinite;
 ordinary wall gaps do not trigger recovery verification. Turns never fall back
 to step counting.
 
-Pre-run centring (2026-11-12): before each long hallway run (`runLongHallway`) the
-robot stands still; two wall scans agreeing within 3 cm / 1.5° give its offset and the
-hallway axis. Within 3 cm it only faces the axis; otherwise it sidesteps (spin 35° toward
-the centre, drive `|offset| / sin 35°`, spin back and wall-align), at most 3 times, learning
-the real wheel distance from the first (`learn k=`), stopping on a wrong-way result. The
-sidesteps' travel along the hallway is taken off the run. No walls skips it. `[MCU ALIVE]` changes nothing and
+The long hallway run since the evening of 2026-11-19 (owner: "let's use the nudge to make it
+center of the hallway"; the 2026-11-12 pre-run sidesteps, `centerBeforeLongRun()`, are gone):
+`checkHallwayBeforeLongRun()` stands still once and faults the route when the robot faces more
+than `HALLWAY_START_MAX_ERROR_DEG` (20) off its route or two agreeing wall scans lie more than
+15 degrees off it (`[HEADING HALLWAY fault=FACING_OFF_ROUTE|WALLS_OFF_ROUTE]`), else adopts the
+wall axis (`[HEADING HALLWAY ok walls=.. hdg=.. spins=..]`; no walls: `walls=NONE`, it drives
+on the MPU). Since 2026-11-21 (owner: "make sure garby was straight on its pathway regardless if it
+was centered", both routes) a robot more than `HALLWAY_STRAIGHT_DEG` (1) off that axis first
+spins in place onto it (`[HEADING HALLWAY straightening hdg=..]`, full turn gates, a hold waits,
+the walls re-measured after each spin, at most `HALLWAY_STRAIGHT_MAX_SPINS` = 3); it never moves
+sideways. The route turn's own squaring gives up while anything holds the robot
+(`align=HALTED`, the 2026-11-21 13:23 run started the hallway 1.5 degrees off); this one does not.
+The straight's own centring then brings the robot onto the centre line while it drives. Route
+turns are led by the walls (`TurnLead::HALLWAY`, `TURN_LIDAR_WINDOW_DEG` 25,
+`TURN_LIDAR_SPEED_HZ` 650): each fresh `W` scan in the window moves the stop to square, at most
+15 degrees from the command; `[HEADING TURN ... lidar=<scans>]` counts them. `[MCU ALIVE]` changes nothing and
 `[MCU READY]` restarts only the executor's frame. Ultrasonic side steering stays
 disabled (`ENABLE_ULTRASONIC_SIDE_NUDGE=0`). Model checks:
 `tests/firmware/test_navigation.cpp` (kinematic, not physical).
 
 ## Local sonar and recovery
+
+Owner scope, 2026-11-19 (`CHECKSON-20261119`): obstacle sonar holds and slows route motion
+only within `safeMoveDistance(..., isNudgeEnabled=true, isADJ=false)`, the long hallway run
+and its reverse-to-start traversal. Its scope encloses the movement gate and all waits.
+Leaving steps, turns, parking (and calibration bumps, on no route since 2026-11-21) use LiDAR without
+sonar holds, slowdowns or pre-spin surveys. Pings/sweep telemetry continue. Developer tests
+keep their own selected sensor mask; SONAR_OFF still parks the servo. The sonar ranges and
+confirmation counts below apply when sonar is selected for that motion. Earlier references
+to a route turn's sonar spin survey are superseded by this owner scope.
 
 Updated 2026-11-12 ([report](docs/obstacle-sweep-hold-2026-11-12.md)). Servo commands: right 0,
 forward 70, left 140. The servo **sweeps** (`SonarSweep.h`); before 2026-11-12 it was only ever
@@ -908,7 +1105,7 @@ steering uses the proven side. See `docs/motor-direction-2026-11-09.md` and
 
 | Parameter | Value |
 | --- | ---: |
-| Normal / caution / turn speed | 5600 / 3900 / 3000 steps/s |
+| Normal / caution / turn speed | 6160 / 3900 / 3000 steps/s (normal was 5600 until 2026-11-18) |
 | Normal acceleration | 4800 steps/s² |
 | Gentle / safety stop deceleration | 6500 / 14000 steps/s² |
 | Wheel steps/rev / diameter / wheelbase | 1600 / 65 mm / 150 mm (unverified; 4900 steps per 90° implies otherwise, see navigation report) |
@@ -923,7 +1120,11 @@ described above; obstacle holds and heading-loss/wrong-way/step-limit exits keep
 their existing stop paths.
 
 `pointsRun.ino` contains physically calibrated turn/distance sequences, including
-long positive moves in outbound and return. Signs and numbers were preserved,
+long positive moves in outbound and return. Since 2026-11-21 (owner: "disregard the bump
+calibrate ... remove on the actual run and preserve its function for future use") both routes
+have 5 steps: leaving straight to the hallway centre, left turn, long hallway, left turn,
+backing into place. The two calibration-bump steps are gone (the long hallway starts 500 steps,
+~3.4 cm, earlier); `RouteOp::BUMPS`, `runCalibrationBumps` and RunStart's "Bump calibrate" stay. Signs and numbers were preserved,
 including through the November 9 polarity correction. The physical route direction is hardware-unverified
 and must not be inferred from function names. Wheel pulse counts cannot detect
 lost steps or wheel slip.
@@ -936,7 +1137,7 @@ the Pi heartbeat is every 30 s. The modem initializes and submits SMS from one
 persistent background owner. Parser, motion and GUI paths only enqueue bounded
 notices. No modem UART debug passthrough competes with its transactions.
 
-### Completed-route location telemetry (2026-11-17)
+### Completed-route location telemetry (2026-11-17; persisted 2026-11-19)
 
 Executor/Pi build `ARRIVAL-20261117` records route endpoints in
 `devices/<id>/status`. `[OUTBOUND COMPLETE]` sets `location = POINT_B` (disposal area),
@@ -948,13 +1149,22 @@ motion, by an ordinary reset or by controller boot. Continued returns use the sa
 path and report arrival only after the remaining steps finish.
 
 `locationUpdatedAt` is the Pi's confirmation time in epoch milliseconds. `lastArrival` is
-`{point, name, confirmedAt, source}`, where source is `OUTBOUND_COMPLETE` or `RETURN_COMPLETE`.
-Repeated unchanged status does not refresh its confirmation time. Motion states set current
-location to `IN_TRANSIT`; faults/link uncertainty set it to `UNKNOWN`; IDLE preserves an
-already confirmed stationary endpoint. `lastArrival` remains historical telemetry across
-later motion, faults and process restart. All changes use the existing asynchronous coalesced
-root updater and retries, never the command or GO paths. Neither wheel steps nor this record
-prove physical position, slip-free travel or parking accuracy.
+`{point, name, confirmedAt, source}`, where source is `OUTBOUND_COMPLETE`, `RETURN_COMPLETE`
+or `REVERSE_COMPLETE`. `RasPi/route_place.py` serializes it with the current point to
+`~/.local/state/garby/route-place.json` (`GARBY_ROUTE_PLACE_FILE` overrides it), using an
+atomic replacement. A failed save is retried on repeated evidence without renewing the
+arrival time. Route states OUTBOUND/RETURNING/REVERSING record `IN_TRANSIT`; boot, IDLE,
+disconnect, faults and developer tests preserve the last record. A reverse completion
+identifies its start from that session's reverse LEG route (O -> A, R -> B); terminal or
+unknown state invalidates an unfinished reverse identity. Repeated unchanged status never
+refreshes the confirmation time. Last arrival remains available during later route travel.
+
+With no local record, the Pi adopts the existing database place and timestamps. Failed reads
+are retried every 30 s in the connection worker; UNKNOWN is omitted from writes during
+recovery. Local route evidence always wins a racing database read. The current app's existing
+fields are retained, so this change needs no APK update. All publications use the existing
+asynchronous coalesced root updater and retries, never the command or GO paths. This is
+route history, not localization: carrying GARBY or wheel slip cannot be detected by it.
 
 The bridge's generic UART-to-BLE forwarding already carries `[RETURN COMPLETE]`; no bridge
 source/firmware change is required for this telemetry addition. See
@@ -975,13 +1185,28 @@ Front/back/side read-only requests set the same events as the monitor's toggles,
 `ALLOW_RUNTIME_SAFETY_DISABLE` is true. Developer requests (`DEV_*`, 2026-11-18) go to
 `cloud_developer_action`, which calls the Developer window's own functions and finishes the
 request `accepted` when the Pi took it, or `failed` with the window's "Not available" reason.
-Bench tests carry the request's `sensors` mask; phone arrows are Pi-timed nudges
-(`PHONE_NUDGE_S`); `DEV_CANCEL` is `DeveloperTestControl.stop()`; RunStart Continue/Reverse
+Bench tests carry the request's `sensors` mask. Phone taps are Pi-timed nudges (`PHONE_NUDGE_S`).
+Holding a phone arrow writes a short lease to `commands/nudge`. The Pi polls faster while the
+lease is active and keeps one executor request alive at the chosen speed. The Pi checks the
+lease's absolute expiry, the session and the stop state before continuing the drive. It ends
+the drive on expiry or removal and consumes each press once. The controller's 500 ms lease
+still applies if the Pi goes quiet. `DEV_CANCEL` calls `DeveloperTestControl.stop()`. RunStart Continue/Reverse
 release a latched stop first, as the window's buttons do; `DEV_RUN_START` carries the phone's
 list (`program` "F4000,L980", `speed`, `accel`), read by `parse_run_program`, checked by
 `run_program` and refused while a list stands part-way, then sent by `request_run`. How each one went follows in the
 mirror's `developerMessage`/`developerResult`/`developerRun`
 (`docs/phone-controls-rundown-2026-11-18.md`).
+
+`PI_REBOOT` / `PI_SHUTDOWN` (the phone's Danger tab, 2026-11-18, `RasPi/pi_power.py`) go to
+`cloud_pi_power`: `sudo -n -l` must list a password-free root rule for
+`/usr/bin/systemctl reboot|poweroff`, then
+`OperatorControl.pi_power_request` commits (stop latched, confirmed by the executor while the
+link is up; without a link it latches and stores the stop itself). The request is finished
+`accepted` first; `sudo -n systemctl <verb>` runs 2 s later, after the outcome write even if
+that write failed. Until a failure is reported (`pi_power_result`) no other operator action
+is taken. Nothing is sent to the controllers. The mirror's `canPowerPi` is the Pi's rule and
+`launcher.bootStart` says whether `garby-bridge.service` is enabled. Boot startup and the sudo
+rule are installed by `RasPi/install_startup.py` (`docs/danger-tab-startup-2026-11-18.md`).
 
 `build_operator_mirror()` writes `devices/<id>/operator` on change and every 10 s, and the
 same document to the status file `run_headless.sh status` reads. While
@@ -990,6 +1215,34 @@ current scan (before any station wall is taken out) and its markers to
 `devices/<id>/map/frame`, at most every 0.5 s (1 s on a hot Pi), never from a scan older than
 0.8 s. `RasPi/map_frame_golden.json` is also the Android decoder's test input. Details, rules
 and first-use steps: `docs/phone-control-headless-2026-11-15.md`.
+
+The Home trip tracker uses `operator.trip` from `RasPi/trip_progress.py`. Its `direction` matches
+the executor's route and travel mode, `step` is zero-based, `count` is the number of legs, and
+`op` names the leg. When `[TRIP]` matches the current route and leg, `position` holds thousandths
+of the route from the original start and `reportedAt` holds the Pi's receipt time in epoch
+milliseconds. On a hold, the wheel count stays at the stopped position. On a new leg, interrupted
+trip or BLE outage, `current=false` marks a retained sample until another report arrives. A Pi
+with older executor firmware can still report the leg. The phone expires the live position after
+6 seconds. The estimate uses planned translation lengths and wheel travel. Turns contribute
+no distance, and early LiDAR stops can shorten a leg. The marker reaches the arrival endpoint
+on the existing route-completion evidence. The bridge relays the line through its existing
+notification channel. The estimate is display data only.
+
+General status and the phone log (owner, 2026-11-19, `docs/status-logs-2026-11-19.md`). The
+mirror carries `parts = {pi: {lidar, sensors}, mcu: {link, sim, mpu, motors, loadCell}}`, each
+`{state: ok|caution|fault|unknown, detail}`, from `RasPi/part_status.py`: the LiDAR supervisor's
+phase and fresh scans, the sensor board's link and per-sensor validity, the executor's
+`[PARTS SIM=R|N|X|? MOT=0|1 LOAD=0|1]` (sent in every status reply, about every 5 s; SIM R
+registered, N answering without a network, X not answering, ? not tried yet; MOT both step
+outputs created; LOAD a valid HX711 sample under `LOAD_SAMPLE_MAX_AGE_MS`), `[TEST DATA:M=..]`
+(the heading stream at the executor) and the S3's `[BRIDGE MPU VALID|INVALID]` /
+`[BRIDGE DIAG .. mpu=<problem>/..]`. A report older than 20 s, an `[MCU READY]` or a down link
+reads unknown. Details carry no changing numbers, so they do not rewrite the mirror. The app's
+Activity tab shows it at the bottom; Home keeps only connections and Pi health. While
+`commands/logs.leaseAt` is under 45 s old, `cloud_control.LogPublisher` writes the run's log
+buffer (`log_support.WindowLogHandler`, now kept in headless runs) to `devices/<id>/logs/lines/<seq
+% 200>` = `{seq, level: I|W|E, text}`: every slot on a new lease (empty ones deleted), then only
+new lines, at most every 2 s, plus `logs/updatedAt`. Both are display/telemetry only.
 
 ### Health notices and cellular SMS
 
@@ -1094,3 +1347,14 @@ then Android. Follow `DEPLOYMENT_AND_ACCEPTANCE.md` with wheels lifted. A hardwi
 emergency stop and measured stopping distance are required before claiming safe
 operation around people. All changes to motion, protocol, or timing must update
 this architecture and its maintainer reference copy in the same release.
+
+## Route policy (2026-11-19 evening)
+
+`RasPi/route_policy.py` decides from the remembered place (`route_place.py`) which route the
+operator may start: Go (A -> B) only from the Base with the executor IDLE; Return to Base from the
+Collection area, as `[RESET:<id>:B]` when the executor is IDLE there (after an emergency stop, a
+release or a power cycle) or `[RESET:<id>]` over OUTBOUND COMPLETE. The executor turns
+`[RESET:<id>:B]` into its parked-at-B state with the return queued, or answers
+`[RESET FAILED:<id>]` with no side effect. The operator mirror carries `route`; the Developer's
+`DEV_PLACE_*` set the place by hand and `DEV_ROUTE_TO_*` run a route from a place they set first.
+Request gating only: it never grants motion.
