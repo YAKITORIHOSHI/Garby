@@ -511,7 +511,7 @@ int main(){
   fakeNow += AUTO_START_RETRY_MS;
   for (int i = 0; i < 20; ++i) { fakeNow += 20; wireUart(); }
   path(false);
-  check(automaticRunFromPi("SENSOR:US=90.00|AUTO=1|Q=10") &&
+  check(automaticRunFromPi("SENSOR:US=40.00|AUTO=1|Q=10") &&
         notifications().find("[AUTO DISPOSAL:BIN_LEVEL]") != std::string::npos,
         "the new bin offer and accepted route cause traverse the existing bridge");
   bridge::pNotifyChar->notifications.clear();

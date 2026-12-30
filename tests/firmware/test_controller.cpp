@@ -457,17 +457,17 @@ int main() {
   check(checkLoad(), "a calibrated 4.00 kg reading meets the unchanged 4 kg threshold");
   resetFixture();
   idleDisposalReady();
-  offerDisposal("SENSOR:US=90.00|AUTO=1|Q=10");
+  offerDisposal("SENSOR:US=40.00|AUTO=1|Q=10");
   check(garbyState == GarbyState::IDLE && autoStartPending && ESP_Serial.tx.find("[AUTO START]") != std::string::npos,
-        "a confirmed 90 cm bin echo first sounds the alarm; the wheels wait for its end");
+        "a confirmed 40 cm bin level first sounds the alarm; the wheels wait for its end");
   const uint32_t warnedAt = fakeNow;
-  check(automaticRun("SENSOR:US=90.00|AUTO=1|Q=10") && !motorsRunning() &&
+  check(automaticRun("SENSOR:US=40.00|AUTO=1|Q=10") && !motorsRunning() &&
         fakeNow - warnedAt >= AUTO_START_WARNING_MS - 50UL && fakeNow - warnedAt < AUTO_START_WARNING_MS + 500UL,
         "then the outbound route starts by itself with a ready, clear link");
   check(ESP_Serial.tx.find("[AUTO DISPOSAL:BIN_LEVEL]") != std::string::npos,
         "the executor reports the accepted bin-level cause");
   // Evidence that may not start a run: too far, none, no Base offer, or not this protocol.
-  for (const char* packet : {"SENSOR:US=90.01|AUTO=1|Q=10", "SENSOR:US=999|AUTO=1|Q=01",
+  for (const char* packet : {"SENSOR:US=40.01|AUTO=1|Q=10", "SENSOR:US=999|AUTO=1|Q=01",
                              "SENSOR:US=39|AUTO=1|Q=1", "SENSOR:US=39|AUTO=1|Q=20",
                              "SENSOR:US=39|AUTO=1|Q=10|Q=00"}) {
     resetFixture();
@@ -475,7 +475,7 @@ int main() {
     offerDisposal(packet);
     check(!piSensors.seen && !autoStartPending, "invalid or contradictory qualification is rejected");
   }
-  for (const char* packet : {"SENSOR:US=90.01|AUTO=1", "SENSOR:US=999|AUTO=1",
+  for (const char* packet : {"SENSOR:US=40.01|AUTO=1", "SENSOR:US=999|AUTO=1",
                              "SENSOR:US=0|AUTO=1", "SENSOR:US=nan|AUTO=1",
                              "SENSOR:US=39|AUTO=0|Q=10", "SENSOR:US=39|AUTO=1|AUTO=0",
                              "SENSOR:US=999|AUTO=0|GAS=1|Q=01", "SENSOR:US=999|AUTO=1|GAS=1|GAS=1",

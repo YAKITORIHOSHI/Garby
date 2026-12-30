@@ -20,7 +20,7 @@ logger = logging.getLogger("combined_app")
 # call that finally fails is named by FirebaseManager._cloud_call.
 logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
 # Pi software revision, shown by the phone app next to the controller build IDs.
-PI_SOFTWARE_ID = "SIDETILT-20261224"
+PI_SOFTWARE_ID = "BINLEVEL-20261231"
 
 from bridge_core import (
     BIN_FULL_CM,

@@ -24,7 +24,7 @@ import time
 # The builds of BLE_Receiver-Final and MAIN_EXECUTOR_CODE this RasPi/ was written with.
 # tests/pi/test_startup_safety.py checks them against the sketches' own IDs.
 EXPECTED_BRIDGE_BUILD = "TOFFIX-20261203"
-EXPECTED_EXECUTOR_BUILD = "SIDETILT-20261224"
+EXPECTED_EXECUTOR_BUILD = "BINLEVEL-20261231"
 
 SUMMARY_AFTER_S = 90.0
 EXECUTOR_REPORT_WAIT_S = 20.0

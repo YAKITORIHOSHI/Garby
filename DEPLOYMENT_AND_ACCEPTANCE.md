@@ -1,5 +1,16 @@
 # GARBY deployment and acceptance
 
+## The bin counts as full at 40 cm again, on a steady level — 2026-12-31
+
+Use `BINLEVEL-20261231` for the complete executor sketch and the entire `RasPi/` directory. The S3
+bridge stays on `TOFFIX-20261203`. Put the Pi's files in place first: an executor that wants 40 cm refuses
+the frames of a Pi that still calls 90 cm full. Everything the section below asks for still has to be done.
+
+1. Bin in its place, empty, lid closed: Home reads one steady level of 91-98 cm and **Has room**.
+2. Lid open or bin out for a minute: the number moves seldom, the picture does not vanish, and no alarm sounds.
+3. Hold a board 30 cm below the sensor for 20 s with the motors isolated: Home says **Full** and the
+   log says `Threshold reached: bin level`. Take it away: **Has room** within about 10 s.
+
 ## Things at the side, dots, tilt recovery, parking and the self-started run — 2026-12-24
 
 Use `SIDETILT-20261224` for the complete executor sketch and the entire `RasPi/` directory. The S3

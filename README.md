@@ -8,7 +8,7 @@ stops for people and obstacles, and resumes on its own when the path is clear.
 ## What it does
 
 - **Starts an outbound run automatically from armed idle at Base.** Weight at or above
-  4.00 kg, bin echoes at 90 cm or closer, or gas readings at the configured threshold can
+  4.00 kg, trash 40 cm or less below the bin's sensor, or gas readings at the configured threshold can
   each request the route after 10 seconds of fresh readings at threshold. The Pi checks
   the bin level at three-second intervals. A qualified threshold sounds a 4 s buzzer alarm
   (also with the emergency stop on). GARBY then starts the route by itself, including

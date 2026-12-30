@@ -26,6 +26,12 @@ LABELS = {"ULTRASONIC": "ultrasonic", "MQ4": "mq4", "MQ137": "mq137", "MQ135": "
 
 
 class BinLevelTests(unittest.TestCase):
+    # What the phone was sent on 2026-12-31 from 2:43 to 2:49, one of several echoes every five
+    # seconds, with the bin out (owner: "why everytime it keeps vanishing and not stable").
+    RECORDED = (71, 67, 131, 77, 130, 122, 144, 68, 66, 67, 137, 131, 132, 130, 67, 123, 68, 72, 65, 95, 103, 74,
+                66, 60, 103, 77, 75, 61, 71, 67, 68, 74, 73, 70, 67, 72, 66, 70, 67, 90, 89, 75, 70, 63, 76, 73,
+                90, 72, 92, 68, 97, 103, 69, 67, 124, 68, 124, 71, 122, 132, 70, 130, 90, 132)
+
     def setUp(self):
         self.tracker = SensorTransitionTracker(stale_after_s=8.0)
 
@@ -36,38 +42,43 @@ class BinLevelTests(unittest.TestCase):
             now += step
         return now - step
 
-    def test_three_near_echoes_make_it_full_and_three_far_ones_end_it(self):
-        at = self.feed((110, 89), 100)
-        self.assertIsNone(self.tracker.bin_level(at))             # two echoes are not three
-        at = self.feed((90,), 102)
-        self.assertEqual(self.tracker.bin_level(at), 110.0)       # one of the three is far
-        at = self.feed((88, 87), 103)
-        self.assertEqual(self.tracker.bin_level(at), 90.0)
-        at = self.feed((94, 94, 94), 105)                         # between the two limits
-        self.assertEqual(self.tracker.bin_level(at), 90.0)
-        at = self.feed((96, 130), 108)
-        self.assertEqual(self.tracker.bin_level(at), 90.0)
-        at = self.feed((131,), 110)
-        self.assertEqual(self.tracker.bin_level(at), 131.0)
+    def qualified(self, at):
+        return self.tracker.disposal_evidence(at).bin_qualified
+
+    def test_the_level_holds_still_while_single_echoes_jump(self):
+        levels = []
+        for at, echo in enumerate(self.RECORDED):
+            self.tracker.ingest("ultrasonic", echo, 100 + at)
+            levels.append(self.tracker.latest_for_transport("ultrasonic", 100 + at))
+        self.assertEqual(levels[:2], [None, None])                 # two echoes are not three
+        self.assertTrue(all(65 <= level <= 75 for level in levels[2:]), levels)
+        self.assertLessEqual(sum(a != b for a, b in zip(levels[2:], levels[3:])), 6, levels)
+
+    def test_full_starts_and_ends_with_the_level_not_with_an_echo(self):
+        at = self.feed((95,) * 15 + (38,) * 7, 100)
+        self.assertEqual(self.tracker.bin_level(at), 95.0)        # most of the last 15 s is still far
+        at = self.feed((38, 38), at + 1)
+        self.assertEqual(self.tracker.bin_level(at), 38.0)
+        at = self.feed((43, 76, 42) * 10, at + 1)                 # between the two limits, second bounces
+        self.assertEqual(self.tracker.bin_level(at), 38.0)
+        at = self.feed((93, 92, 93) * 4, at + 1)                  # emptied
+        self.assertAlmostEqual(self.tracker.bin_level(at), 93.0, delta=1)
         self.assertGreater(BIN_CLEAR_CM, BIN_FULL_CM)
+
+    def test_an_echo_from_below_the_floor_counts_only_when_nothing_nearer_answers(self):
+        at = self.feed((131, 68, 131, 68, 131, 131, 68), 100)
+        self.assertEqual(self.tracker.bin_level(at), 68.0)
+        at = self.feed((131,) * 40, at + 1)                       # the bin is not there
+        self.assertEqual(self.tracker.bin_level(at), 131.0)
 
     def test_trash_against_the_sensor_gives_no_echo_and_still_counts_as_full(self):
         at = self.feed((30, 20, 10), 100)
-        self.assertEqual(self.tracker.bin_level(at), 30.0)
+        self.assertEqual(self.tracker.bin_level(at), 20.0)
         at = self.feed((999,) * 300, 103)
-        self.assertEqual(self.tracker.bin_level(at), 30.0)
+        self.assertEqual(self.tracker.bin_level(at), 20.0)
+        self.assertEqual(self.tracker.latest_for_transport("ultrasonic", at), 20.0)   # the phone too
         at = self.feed((80, 80, 80), at + 1)                      # emptied
         self.assertEqual(self.tracker.bin_level(at), 80.0)
-
-    def test_an_emptied_bin_ends_the_alarm_though_its_floor_reads_short_of_the_clear_limit(self):
-        # The empty bin's floor reads 91-98 cm (93 on 2026-12-24): after 64 cm of trash the alarm
-        # stayed on, and so did the hold on the next automatic run.
-        at = self.feed((64, 64, 64), 100)
-        self.assertEqual(self.tracker.bin_level(at), 64.0)
-        at = self.feed((93, 92), 103)
-        self.assertEqual(self.tracker.bin_level(at), 64.0)
-        at = self.feed((93,), 105)
-        self.assertEqual(self.tracker.bin_level(at), 93.0)
 
     def test_no_echo_alone_is_never_full_and_does_not_hold_for_ever(self):
         at = self.feed((999,) * 20, 100)
@@ -79,16 +90,17 @@ class BinLevelTests(unittest.TestCase):
         at = self.feed((999,) * 700, 143)
         self.assertIsNone(self.tracker.bin_level(at))
 
-    def test_flickering_echoes_confirm_and_a_silent_or_broken_sensor_ends_it(self):
-        at = self.feed((39, 999, 38, 999, 37), 100)
-        self.assertEqual(self.tracker.bin_level(at), 39.0)
-        self.assertIsNone(self.tracker.bin_level(at + 8.5))       # silence
+    def test_a_missed_or_broken_reading_does_not_take_the_level_away(self):
+        self.tracker.collect_due(99)
+        at = self.feed((95,) * 10 + (-1, 999, 0, 700, -1), 100)   # a single -1 used to
+        self.assertEqual(self.tracker.collect_due(at), {"ultrasonic": 95.0})
+        at = self.feed((-1,) * 31, at + 1)
+        self.assertEqual(self.tracker.collect_due(at), {"ultrasonic": None})   # half a minute without an echo
         at = self.feed((39, 38, 37), 200)
-        self.assertEqual(self.tracker.bin_level(at), 39.0)
-        self.tracker.ingest("ultrasonic", -1, at + 0.5)           # no reading at all
-        self.assertIsNone(self.tracker.bin_level(at + 0.5))
+        self.assertEqual(self.tracker.bin_level(at), 38.0)
+        self.assertIsNone(self.tracker.bin_level(at + 8.5))       # silence
         at = self.feed((39, 38, 37), 300)
-        self.assertEqual(self.tracker.bin_level(at), 39.0)
+        self.assertEqual(self.tracker.bin_level(at), 38.0)
         self.tracker.mark_unavailable()                           # unplugged
         self.assertIsNone(self.tracker.bin_level(at))
 
@@ -117,20 +129,37 @@ class BinLevelTests(unittest.TestCase):
         self.tracker.ingest("ultrasonic", 40, 112)
         self.assertTrue(self.tracker.disposal_evidence(112).bin_qualified)
 
-    def test_bin_interruptions_require_a_new_ten_second_span(self):
-        for value in (90.01, 999, 0, -1):
+    def test_one_stray_or_missed_echo_does_not_start_the_ten_seconds_again(self):
+        for value in (76, 999, 0, -1):
             with self.subTest(value=value):
                 self.tracker.mark_unavailable()
                 self.feed((38,) * 4, 100, step=3)
                 self.tracker.ingest("ultrasonic", value, 110)
-                at = self.feed((38,) * 4, 112, step=3)
-                self.assertFalse(self.tracker.disposal_evidence(at).bin_qualified)
-                at = self.feed((38,), 124)
-                self.assertTrue(self.tracker.disposal_evidence(at).bin_qualified)
-                # A resumed UART stream must break the streak even if it went stale
-                # between calls to the packet builder.
-                self.tracker.ingest("ultrasonic", 38, at + 9)
-                self.assertFalse(self.tracker.disposal_evidence(at + 9).bin_qualified)
+                self.tracker.ingest("ultrasonic", 38, 112)
+                self.assertTrue(self.qualified(112))
+
+    def test_an_emptied_bin_or_a_silent_sensor_starts_the_ten_seconds_again(self):
+        at = self.feed((38,) * 13, 100)
+        self.assertTrue(self.qualified(at))
+        at = self.feed((95,) * 20, at + 1)
+        self.assertFalse(self.qualified(at))
+        at = self.feed((38,) * 9, at + 1)
+        self.assertFalse(self.qualified(at))
+        at = self.feed((38,) * 5, at + 1)
+        self.assertTrue(self.qualified(at))
+        # A resumed UART stream must break the streak even if it went stale
+        # between calls to the packet builder.
+        self.tracker.ingest("ultrasonic", 38, at + 9)
+        self.assertFalse(self.qualified(at + 9))
+
+    def test_a_full_bin_starts_a_run_though_every_third_echo_is_a_second_bounce(self):
+        """Owner, 2026-12-31: full, heavy or gas "MUST carry on by itself without human intervention"."""
+        at = self.feed((95,) * 20, 100)
+        for seconds, echo in enumerate((33, 34, 66) * 10, 1):
+            self.tracker.ingest("ultrasonic", echo, at + seconds)
+            if self.qualified(at + seconds):
+                break
+        self.assertTrue(10 <= seconds <= 25, seconds)
 
     def test_gas_needs_ten_seconds_of_high_samples_after_warmup(self):
         self.tracker.link_opened(100, warmup_s=4)
@@ -406,17 +435,17 @@ class RuntimeTests(unittest.TestCase):
         runtime.ble_notify_handler("[RETURNING]")
         runtime.ble_notify_handler("[IDLE]")
         runtime.ble_notify_handler("[RETURN COMPLETE]")
-        self.assertIn("AUTO=0", self.bin_reads(64, 15))
+        self.assertIn("AUTO=0", self.bin_reads(34, 15))
         self.assertIn("not emptied", runtime.automatic_run_blocker())
         self.assertFalse(runtime.release_stop_for_threshold())
         # The controllers and the Pi restarted, a link lost for a minute: still the same full bin.
         runtime.place_record = type(runtime.place_record)(runtime.place_record.path)
         self.clock += 60.0
-        self.assertIn("AUTO=0", self.bin_reads(64, 15))
+        self.assertIn("AUTO=0", self.bin_reads(34, 15))
         # Emptied: ten seconds of it, then the next full bin starts a run as before.
-        self.assertIn("AUTO=0", self.bin_reads(93, 8))
+        self.assertIn("AUTO=0", self.bin_reads(93, 15))
         self.assertIn("AUTO=1", self.bin_reads(93, 8))
-        self.assertIn("AUTO=1|Q=10", self.bin_reads(64, 15))
+        self.assertIn("AUTO=1|Q=10", self.bin_reads(34, 15))
 
     def test_go_or_the_place_set_by_hand_ends_the_wait_for_an_emptied_bin(self):
         for release in (lambda: self.runtime.set_route_place_by_hand("POINT_A"),
@@ -424,7 +453,7 @@ class RuntimeTests(unittest.TestCase):
             self.ready()
             self.runtime.place_record.on_state("RETURNING")
             self.runtime.place_record.on_return_complete()
-            self.assertIn("AUTO=0", self.bin_reads(64, 5))
+            self.assertIn("AUTO=0", self.bin_reads(34, 5))
             release()
             self.assertFalse(self.runtime.place_record.bin_to_empty)
 
@@ -577,7 +606,7 @@ class RuntimeTests(unittest.TestCase):
         runtime = self.runtime
         stop = threading.Event()
         lines = iter([b"ULTRASONIC:38.0\r\n"] * 9 + [b"ULTRASONIC:broken\r\n"] +
-                     [b"ULTRASONIC:38.0\r\n"] * 13 + [b"ULTRASONIC:98.0\r\n"] * 4)
+                     [b"ULTRASONIC:38.0\r\n"] * 13 + [b"ULTRASONIC:98.0\r\n"] * 10)
         qualified_at = []
 
         def readline(_size=None):
@@ -596,10 +625,10 @@ class RuntimeTests(unittest.TestCase):
         with self.assertLogs(runtime.logger, "INFO") as caught:
             runtime.receiveSerial(stop)
         messages = [record.getMessage() for record in caught.records]
-        self.assertEqual(qualified_at, [1023.0])  # twelve seconds from the first echo after corruption
+        self.assertEqual(qualified_at[0], 1023.0)  # twelve seconds from the first echo after corruption
         self.assertEqual([m for m in messages if m.startswith("Threshold")],
-                         ["Threshold reached: bin level (38.0 cm to the trash, threshold 90 cm)",
-                          "Threshold ended: bin level (98.0 cm to the trash, threshold 90 cm)"])
+                         ["Threshold reached: bin level (38.0 cm to the trash, threshold 40 cm)",
+                          "Threshold ended: bin level (98.0 cm to the trash, threshold 40 cm)"])
 
 
 if __name__ == "__main__":

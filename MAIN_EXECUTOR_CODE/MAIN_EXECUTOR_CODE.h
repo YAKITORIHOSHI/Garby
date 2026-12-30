@@ -46,7 +46,7 @@ constexpr long LOAD_CELL_EMPTY_COUNTS = LOAD_CELL_TARE_ON_BOOT;
 #define GARBY_LOAD_CELL_DIAGNOSTICS 0
 #endif
 
-constexpr float BIN_FULL_DISTANCE_CM = 90.0f;  // owner, 2026-12-03 (was 40)
+constexpr float BIN_FULL_DISTANCE_CM = 40.0f;  // owner, 2026-12-31 (90 since 2026-12-03)
 
 void startLoadCellMonitor();
 bool getLoadCellSample(float& kilograms);
@@ -195,7 +195,7 @@ static_assert(AUTO_START_WARNING_MS >= 3000UL, "people need time to step clear b
 // the MPU confirms or swaps it on the first turn and the steering probe.
 const bool MOTOR1_DIR_HIGH_COUNTS_UP = false;
 const bool MOTOR2_DIR_HIGH_COUNTS_UP = true;
-const char EXECUTOR_BUILD_ID[] = "SIDETILT-20261224";
+const char EXECUTOR_BUILD_ID[] = "BINLEVEL-20261231";
 
 // Route cruising speed. The floor takes 147 steps/cm (GARBY_FLOOR_STEPS_PER_CM), not the
 // calculated 78.4: 6160 (owner, 2026-11-18: +10%) drove 42 cm/s and caution 3900 27 cm/s

@@ -2381,15 +2381,14 @@ class BleWriteTests(unittest.IsolatedAsyncioTestCase):
                 delayed = asyncio.create_task(service._write_message("SENSOR:"))
                 await asyncio.sleep(0)
                 clock[0] = 100.2
-                runtime.sensor_tracker.ingest("ultrasonic", 999, clock[0])
+                runtime.sensor_tracker.mark_unavailable()
             await delayed
             runtime.request_operator_action("ESTOP")
             await service._write_message("SENSOR:")
-        # AUTO is independent of qualification. A no-echo report while the write waited
-        # withdraws qualification even though the full-bin indication is still held.
+        # AUTO is independent of qualification. The sensor was unplugged while the write waited.
         self.assertEqual(writes, [
             "SENSOR:US=39.00|AUTO=0|Q=10", "SENSOR:US=39.00|AUTO=0|Q=10", "SENSOR:US=39.00|AUTO=1|Q=10",
-            "SENSOR:US=39.00|AUTO=1|Q=00", "SENSOR:US=39.00|AUTO=0|Q=00",
+            "SENSOR:US=999|AUTO=1|Q=00", "SENSOR:US=999|AUTO=0|Q=00",
         ])
 
     async def test_automatic_gas_disposal_rechecks_samples_and_stop_at_the_gatt_write(self):

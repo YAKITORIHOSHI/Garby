@@ -341,13 +341,18 @@
 
 - Each sensor qualifies from at least 10 s of fresh readings at threshold
   (owner, 2026-11-27). The executor measures the span from its HX711 conversions
-  at or above 4.00 kg. The Pi evaluates fresh bin echoes at or below 90 cm (owner,
-  2026-12-03) at
+  at or above 4.00 kg. The Pi evaluates bin echoes at or below 40 cm (owner,
+  2026-12-31; 90 cm from 2026-12-03) at
   three-second intervals, with at least three confirmations, and times each
   qualifying gas rule on serial acquisition after heater warm-up. Lower, invalid
-  or stale readings break the corresponding streak. A new reading must confirm
-  the elapsed span. Preserve alarm hysteresis (weight below 3.85 kg, three bin echoes beyond
-  90 cm and 5 cm deeper than the bin was full, and the bounded no-echo hold, gas 10% below threshold).
+  or stale readings break the corresponding streak; for the bin the level decides that, never
+  a single missed or far echo. A new reading must confirm
+  the elapsed span. Preserve alarm hysteresis (weight below 3.85 kg, a bin level beyond
+  40 cm and 5 cm deeper than the bin was full, and the bounded no-echo hold, gas 10% below threshold).
+- The bin's level is the middle echo of the last 15 s (`SensorTransitionTracker.bin_level`), the
+  same for the phone, the Pi monitor, the alarm and the automatic run (owner, 2026-12-31: the
+  number "keeps vanishing and not stable"). Never publish or decide on a single echo.
+  [Steady level](docs/bin-level-2026-12-31.md)
 - The Pi sends `SENSOR:US=<cm|999>|AUTO=<0|1>[|GAS=1][|ARM=1]|Q=<bin><gas>`
   about once a second in every state. Each `Q` digit reports independent 10 s
   qualification (0 or 1). `US` and `GAS` retain alarm hysteresis. Older frames
@@ -372,7 +377,7 @@
   reverse or a return, an emptied bin (owner, 2026-12-05 evening and 2026-12-24: back from the Collection
   area with the same full bin, GARBY set off there again). The Pi keeps that hold through restarts
   (`binToEmpty` in the route-place record) until the bin was seen emptied for 10 s: a measured level
-  beyond 90 cm with no gas alert and no alarm on the executor.
+  beyond 40 cm with no gas alert and no alarm on the executor.
   Changing these rules needs an owner request.
   [Threshold timing](docs/threshold-hold-2026-11-27.md) ·
   [Threshold buzzer](docs/threshold-buzzer-2026-11-25.md)

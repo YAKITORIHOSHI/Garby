@@ -222,7 +222,7 @@ static void checkTheAlarmSoundsInEveryState() {
     h = listen(THRESHOLD_HOLD_MS + 3000);
     check(h.beeps == 0 && !sent("[AUTO ALARM:WEIGHT]"), "empty, below 4 kg, negative or impossible weight is silent");
   }
-  for (const char* frame : {"SENSOR:US=90.01|AUTO=1", "SENSOR:US=999|AUTO=1", "SENSOR:US=999|AUTO=0",
+  for (const char* frame : {"SENSOR:US=40.01|AUTO=1", "SENSOR:US=999|AUTO=1", "SENSOR:US=999|AUTO=0",
                             "SENSOR:US=0|AUTO=0|GAS=1", "SENSOR:US=39|AUTO=0|GAS=1|GAS=1", "SENSOR:US=39"}) {
     resetFixture(); connectPi(); world.frame = frame;
     h = listen(3000);
@@ -422,20 +422,20 @@ static void checkWhoMustAllowTheNextRun() {
 
   // Back at the Base by Return to Base with the bin not emptied at the Collection area (owner,
   // 2026-12-05 evening: "when garby returns to the base after going to collection it automatically
-  // runs itself going to the collection again"; the bin read 64 cm against 90, and the run set off
+  // runs itself going to the collection again"; the bin read 64 cm against the 90 of then, and the run set off
   // at 17:42:20, six seconds after the return parked). The same full bin waits to be emptied.
   resetFixture(); connectPi(); garbyState = GarbyState::RETURNING;
-  world.frame = "SENSOR:US=64.00|AUTO=0|Q=10"; run(2000);
+  world.frame = "SENSOR:US=34.00|AUTO=0|Q=10"; run(2000);
   fullReset(true);
   const bool arrived = returnComplete;
   connectPi();
-  world.frame = "SENSOR:US=64.00|AUTO=1|Q=10"; ESP_Serial.tx.clear();
+  world.frame = "SENSOR:US=34.00|AUTO=1|Q=10"; ESP_Serial.tx.clear();
   h = listen(40000);
   check(arrived && garbyState == GarbyState::IDLE && sent("[AUTO WAIT:SENT_BACK]"),
         "back from the Collection area with the bin still full, it does not set off again");
   world.frame = "SENSOR:US=120.00|AUTO=1|Q=00"; listen(8000);
   check(!operatorManualStartRequired && !automaticHeldUntilClear, "emptying the bin arms it again");
-  world.frame = "SENSOR:US=64.00|AUTO=1|Q=10";
+  world.frame = "SENSOR:US=34.00|AUTO=1|Q=10";
   h = listen(16000);
   check(garbyState == GarbyState::RUNNING, "and the bin full again starts the next run");
   // Returned with the bin already emptied at the Collection area: nothing to wait for.

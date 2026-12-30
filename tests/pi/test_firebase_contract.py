@@ -128,10 +128,13 @@ class FirebaseContractTests(unittest.TestCase):
 
     def test_bin_no_echo_arrives_from_serial_with_its_own_dashboard_status(self):
         stop = threading.Event()
+        reports = iter([b"ULTRASONIC:999\n"] * 3)
 
         def read_no_echo(_size=None):
-            stop.set()
-            return b"ULTRASONIC:999\n"
+            line = next(reports, None)
+            if line is None:
+                stop.set()
+            return line or b""
 
         self.runtime.find_sensor_port = lambda: "/dev/ttyUSB-test"
         self.runtime.serial.Serial = lambda **_kwargs: types.SimpleNamespace(
@@ -150,7 +153,7 @@ class FirebaseContractTests(unittest.TestCase):
 
     def test_split_bin_frames_publish_only_complete_echo_or_timeout(self):
         stop = threading.Event()
-        fragments = iter((b"ULTRASONIC:9", b"", b"99\r\n", b"ULTRA", b"SONIC:74.5\r\n"))
+        fragments = iter((b"ULTRASONIC:9", b"", b"99\r\n") * 3 + (b"ULTRA", b"SONIC:74.5\r\n") * 3)
 
         def readline(_size=None):
             fragment = next(fragments, None)
@@ -175,7 +178,7 @@ class FirebaseContractTests(unittest.TestCase):
         self.assertEqual(timeout[prefix + "noEchoAt"], timeout[prefix + "updatedAt"])
         self.assertEqual(echo[prefix + "noEchoAt"], 0)
         self.assertEqual(self.runtime.latest_sensor_readings["ultrasonic"], 74.5)
-        self.assertIsNone(self.runtime.sensor_tracker.confirmed_bin_distance(time.monotonic()))
+        self.assertEqual([echo for _, echo in self.runtime.sensor_tracker._bin_reports], [None] * 3 + [74.5] * 3)
 
     def test_bin_reader_discards_overlong_and_expired_lines(self):
         stop = threading.Event()
@@ -188,6 +191,8 @@ class FirebaseContractTests(unittest.TestCase):
             (1.0, b"ULTRASONIC:7"),
             (stale_after + 2.0, b"2\n"),  # finish the stale line
             (stale_after + 2.1, b"ULTRASONIC:81\n"),
+            (stale_after + 2.2, b"ULTRASONIC:81\n"),
+            (stale_after + 2.3, b"ULTRASONIC:81\n"),
         ))
 
         def readline(_size=None):
@@ -213,7 +218,7 @@ class FirebaseContractTests(unittest.TestCase):
         prefix = "devices/garby-bin-01/sensors/level/"
         live_values = [batch[prefix + "value"] for batch in self.writes if batch.get(prefix + "updatedAt")]
         self.assertEqual(live_values, [81.0])
-        self.assertIsNone(self.runtime.sensor_tracker.confirmed_bin_distance(now))
+        self.assertEqual([echo for _, echo in self.runtime.sensor_tracker._bin_reports], [81.0] * 3)
 
     def test_unavailable_bin_clears_freshness_while_gas_keeps_reporting(self):
         self.manager.update_raspi_sensors(ultrasonic_distance=999.0, methane=4)
@@ -282,9 +287,11 @@ class FirebaseContractTests(unittest.TestCase):
         states = (("OUTBOUND", "", False), ("OUTBOUND", "LiDAR obstacle", False), ("IDLE", "", True))
         start = now = time.monotonic()
         clock = types.SimpleNamespace(monotonic=lambda: now, time=lambda: 1000.0 + (now - start))
-        frames = iter((index * 5.0 + channel * 0.125, state, hold, stopped, f"{label}:{value + index}\n")
-                      for index, (state, hold, stopped) in enumerate(states)
-                      for channel, (label, _, value) in enumerate(sensors))
+        # The bin's level needs three echoes; then it holds still while they stay close.
+        frames = iter([(0.0, *states[0], "ULTRASONIC:25\n")] * 2 +
+                      [(index * 5.0 + channel * 0.125, state, hold, stopped, f"{label}:{value + index}\n")
+                       for index, (state, hold, stopped) in enumerate(states)
+                       for channel, (label, _, value) in enumerate(sensors)])
 
         def readline(_size=None):
             nonlocal now
@@ -312,7 +319,8 @@ class FirebaseContractTests(unittest.TestCase):
                 samples = [(batch[prefix + "value"], batch[prefix + "updatedAt"])
                            for batch in self.writes if prefix + "value" in batch
                            and batch[prefix + "value"] != sentinel]
-                self.assertEqual(samples, [(value + index, 1000000 + index * 5000 + channel * 125)
+                self.assertEqual(samples, [(value + (index if sensor != "level" else 0),
+                                            1000000 + index * 5000 + channel * 125)
                                            for index in range(len(states))])
 
     def test_readiness_and_heartbeat_do_not_grant_motion(self):

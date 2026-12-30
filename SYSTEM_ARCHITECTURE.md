@@ -789,9 +789,10 @@ by hand. The bridge relays the frame with its current-session and 2 s ingress ch
 
 Each source qualifies after at least 10 s of measured threshold evidence
 (2026-11-27). The Pi sends `|Q=<bin><gas>`, one `0` or `1` digit per source. The Pi
-checks fresh bin echoes of 90 cm or closer (owner, 2026-12-03; 40 cm before) at three-second intervals. At least three
-confirmations and a new check at least 10 s after the first are required. A far echo
-between those checks also resets the streak. At a regular three-second cadence,
+checks fresh bin echoes of 40 cm or closer (owner, 2026-12-31; 90 cm from 2026-12-03) at three-second intervals. At least three
+confirmations and a new check at least 10 s after the first are required. A missed echo or a single far
+one neither counts nor resets the streak; the level does once it is beyond 40 cm, and so do more than
+8 s without a near echo. At a regular three-second cadence,
 the check at 12 s is the first to qualify. For gas, either one specific channel
 sustains at least 700 or all three sustain their elevated thresholds together
 (MQ4 400, MQ135 500 and MQ137 400). The gas thresholds use the board's reported
@@ -799,9 +800,11 @@ units. Only measurements after heater warm-up enter the hold. Lower, invalid or
 stale readings reset the affected streak. Elapsed time is measured between
 acquisitions using the monotonic clock.
 
-`US` and `GAS` carry the existing alarm hysteresis. After three near echoes, the
-full-bin indication persists until three echoes beyond 90 cm and 5 cm deeper than the full bin
-(beyond 95 cm until 2026-12-24), silence, or the bounded 10 min no-echo hold expires. The gas latch can persist within 10% below
+`US` and `GAS` carry the existing alarm hysteresis. `US` is the bin's level: the middle of the echoes of
+the last 15 s (30 s while the sensor misses), with three at least. Echoes from deeper than 110 cm count only when
+nothing nearer answers, and the number stays the same while it is one of the middle half of these echoes
+and within 10 cm of their middle. A full bin stays full until the level is beyond 40 cm and 5 cm deeper
+than it was, until silence, or until the bounded 10 min no-echo hold expires. The gas latch can persist within 10% below
 its threshold. Either state can maintain an existing alarm. A new alarm and
 automatic dispatch require the corresponding `Q` digit. Frames from an older Pi
 without `Q` can still offer the route for the executor's local weight trigger.
@@ -1320,8 +1323,8 @@ tilt of garby ... adjust its nudge intensity", the run after a return, parking):
   `backIntoPlace()` looks again at rest and finishes the rest (`[PARK back=FINISH steps=.. wall=..]`).
 - **After a return.** `route_place.py` keeps `binToEmpty` in the place record.
   `automatic_run_blocker()` answers `SENT_BACK` until `_note_bin_emptied()` saw 10 s of a measured level
-  beyond `BIN_FULL_CM` without a gas alert or an executor alarm. `bin_level()` ends the alarm with three
-  echoes beyond 90 cm and 5 cm deeper than the full bin.
+  beyond `BIN_FULL_CM` without a gas alert or an executor alarm. `bin_level()` ends the alarm once the
+  level is beyond 40 cm and 5 cm deeper than the full bin.
 - **Phone.** `trip.stepsCm` (each route step's length) and `launcher.boards` (each controller's firmware).
   [Side, tilt, dots and parking](docs/side-tilt-2026-12-24.md)
 
@@ -1436,17 +1439,17 @@ The Pi assembles newline-terminated sensor UART lines across read timeouts. It
 discards overlong lines and partial lines that age past the existing eight-second
 liveness window. A serial reconnect clears incomplete input.
 
-An explicit `ULTRASONIC:999` line from the sensor board reports no echo. The Pi
-keeps the level value at `999` and adds `noEchoAt` equal to `updatedAt` on
+An explicit `ULTRASONIC:999` line from the sensor board reports no echo; `-1`, `0` and values out of
+range are missed echoes too. The phone gets the steady level that the thresholds use (2026-12-31). Without
+three echoes in 30 s the Pi keeps the level value at `999` and adds `noEchoAt` equal to `updatedAt` on
 `devices/<id>/sensors/level`. It publishes transitions immediately and refreshes
-ongoing reports at the normal 5 s interval. A measured echo, a disconnected board
+ongoing reports at the normal 5 s interval. A level, a disconnected board
 or a quiet level stream over 8 s clears `noEchoAt`. Unavailable level data also
 clears `updatedAt` in both the device and legacy records. The app shows **No echo** for
 a fresh, matching timestamp and explains that the surface may be too close or
-too far. Its distance bar spans roughly 100 cm. The measured number is displayed
-as received. The legacy Firebase value retains `999` for unavailable distance.
-The bin sensor also feeds automatic disposal through the confirmed echoes
-described above. The executor's obstacle sonar serves a dedicated motion role.
+too far. Its distance bar spans roughly 100 cm. The legacy Firebase value retains `999` for unavailable distance.
+The bin sensor also feeds automatic disposal through the same level and the near
+echoes described above. The executor's obstacle sonar serves a dedicated motion role.
 
 ### Completed-route location telemetry (2026-11-17; persisted 2026-11-19)
 

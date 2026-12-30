@@ -60,15 +60,26 @@ _GAS_DISPOSAL_HIGH = 700
 _GAS_DISPOSAL_ELEVATED = {"mq4": 400, "mq135": 500, "mq137": 400}
 # The gas alarm ends only once every reading is this much below its threshold.
 _GAS_RELEASE_FACTOR = 0.9
-# The bin counts as full from three echoes at BIN_FULL_CM or nearer (the executor's
-# BIN_FULL_DISTANCE_CM) until three beyond BIN_CLEAR_CM. Owner, 2026-11-23: the bin floor is
-# about 100 cm away, "if reads no data it just means that it was too close": trash against the
-# sensor gives no echo at all. So no echo after a full level still means full, for a while.
-# Owner, 2026-12-03: full at 90 cm (was 40). The empty bin's floor read 91-98 cm in the log.
-BIN_FULL_CM = 90.0
-BIN_CLEAR_CM = 95.0
+# The bin counts as full from BIN_FULL_CM or nearer (the executor's BIN_FULL_DISTANCE_CM) until
+# the level is beyond it and BIN_CLEAR_CM - BIN_FULL_CM deeper than it was. Owner, 2026-11-23: the
+# bin floor is about 100 cm away, "if reads no data it just means that it was too close": trash
+# against the sensor gives no echo at all. So no echo after a full level still means full, for a
+# while. Owner, 2026-12-31: full at 40 cm again. The 90 cm of 2026-12-03 left 1 cm to the empty
+# bin's floor, which reads 91-98 cm.
+BIN_FULL_CM = 40.0
+BIN_CLEAR_CM = 45.0
 BIN_NO_ECHO_HOLD_S = 600.0
 BIN_CONFIRM_PERIOD_S = 3.0
+# One echo is not the level (owner, 2026-12-31: "it keeps vanishing and not stable"). With the bin
+# out they read 68, 131, 95 and 144 cm within seconds, every third one a second bounce from twice
+# the distance. The level is the middle echo of BIN_WINDOW_S, or of BIN_GAP_S while the sensor
+# misses. Nothing in the bin lies deeper than BIN_DEEPEST_CM: such echoes count only when nothing
+# nearer answers. The number holds still while it is one of the middle half of these echoes and
+# within BIN_STEP_CM of their middle.
+BIN_WINDOW_S = 15.0
+BIN_GAP_S = 30.0
+BIN_DEEPEST_CM = 110.0
+BIN_STEP_CM = 10.0
 DISPOSAL_HOLD_S = 10.0
 # MQ gas sensors read high while their heaters warm up after power-on (their datasheets ask for
 # a preheat before readings are used). The sensor board takes its power from the Pi's USB, so
@@ -89,8 +100,9 @@ class DisposalEvidence:
 class SensorTransitionTracker:
     """Coalesce sensor reports and emit one unavailable transition.
 
-    A bin no-echo report has a last-seen time and no distance. Sensor silence
-    clears the last-seen time and emits the unavailable sentinel once.
+    The bin's value is its steady level (bin_level), not the last echo. A level that
+    cannot be seen has a last-seen time and no distance. Sensor silence clears the
+    last-seen time and emits the unavailable sentinel once.
     """
 
     def __init__(
@@ -111,7 +123,8 @@ class SensorTransitionTracker:
         }
         self._last_live_publish: dict[str, float | None] = {name: None for name in self.specs}
         # Thresholds with their hysteresis, for the SENSOR frame's alarm evidence.
-        self._bin_full_cm: float | None = None   # the confirmed near distance while full
+        self._bin_reports: deque[tuple[float, float | None]] = deque()   # None: no echo
+        self._bin_cm: float | None = None        # the level the phone and the executor get
         self._bin_near_at = 0.0                  # the last echo that still said full
         self._gas_high = False
         self._gas_counts_from: float | None = None   # warm-up end; None: never opened here
@@ -132,7 +145,7 @@ class SensorTransitionTracker:
         self._disposal_samples[name].clear()
         self._interrupt_disposal_locked(name)
         if name == "ultrasonic":
-            self._bin_full_cm = None
+            self._forget_bin_locked()
         if was_reporting or name not in self._offline_announced:
             self._transition_pending.add(name)
 
@@ -142,15 +155,10 @@ class SensorTransitionTracker:
             return False
         if now is None:
             now = time.monotonic()
-        spec = self.specs[name]
-        normalized = spec.normalize(raw_value)
-        no_echo = (
-            name == "ultrasonic"
-            and isinstance(raw_value, (int, float))
-            and raw_value == spec.sentinel
-        )
+        is_bin = name == "ultrasonic"
+        normalized = self.specs[name].normalize(raw_value)
         with self._lock:
-            if normalized is None and not no_echo:
+            if normalized is None and not is_bin:
                 self._set_unavailable_locked(name)
                 return False
 
@@ -158,21 +166,59 @@ class SensorTransitionTracker:
             previous_at = self._last_seen[name]
             if previous_at is None or not 0 <= now - previous_at <= self.stale_after_s:
                 self._interrupt_disposal_locked(name)
-            previous_value = self._latest[name]
-            if self._last_seen[name] is None or (previous_value is None) != no_echo:
-                self._transition_pending.add(name)
-            self._latest[name] = normalized
+                if is_bin:
+                    self._forget_bin_locked()
             self._last_seen[name] = now
-            self._record_disposal_sample_locked(name, normalized, now)
-            samples = self._disposal_samples[name]
-            if normalized is not None and not (name == "ultrasonic" and normalized <= 0):
-                samples.append((float(now), float(normalized)))
-            elif not no_echo:
-                # Zero is not a distance. A missed echo is neither near nor far: soft trash
-                # returns none now and then, and it used to restart the confirmation each time.
-                samples.clear()
+            if is_bin:
+                # 999, -1 and 0 are reports without a distance. Until 2026-12-31 a single -1
+                # took the level off the phone.
+                self._note_bin_report_locked(normalized or None, now)
+                value = self.bin_level(now)
+            else:
+                value = normalized
+                self._record_disposal_sample_locked(name, value, now)
+                self._disposal_samples[name].append((now, float(value)))
+            if previous_at is None or (self._latest[name] is None) != (value is None):
+                self._transition_pending.add(name)
+            self._latest[name] = value
             self._offline_announced.discard(name)
             return normalized is not None
+
+    def _forget_bin_locked(self) -> None:
+        self._bin_reports.clear()
+        self._bin_cm = None
+
+    def _note_bin_report_locked(self, echo: float | None, now: float) -> None:
+        """Keep one report of the bin sensor and count the ten seconds that start a run.
+
+        Only a near echo counts. A missed echo (soft trash) or a single far one (a second bounce)
+        neither counts nor starts them again: the level does, once it is beyond the limit."""
+        while self._bin_reports and not 0 <= now - self._bin_reports[0][0] <= BIN_GAP_S:
+            self._bin_reports.popleft()
+        self._bin_reports.append((now, echo))
+        if echo is not None and echo <= BIN_CLEAR_CM:
+            self._bin_near_at = now
+        if echo is not None and echo <= BIN_FULL_CM:
+            if self._bin_hold_since is None or now - self._bin_checked_at > self.stale_after_s:
+                self._bin_hold_since = self._bin_checked_at = now
+                self._bin_checks = 1
+            elif now - self._bin_checked_at >= BIN_CONFIRM_PERIOD_S:
+                self._bin_checked_at = now
+                self._bin_checks = min(self._bin_checks + 1, _DISPOSAL_SENSOR_CONFIRMATIONS)
+            return
+        echoes = self._bin_echoes_locked(now)
+        if not echoes or echoes[(len(echoes) - 1) // 2] > BIN_FULL_CM:
+            self._interrupt_disposal_locked("ultrasonic")
+
+    def _bin_echoes_locked(self, now: float) -> list[float]:
+        """The echoes the level is taken from, nearest first; none with fewer than three."""
+        for reach, deepest in ((BIN_WINDOW_S, BIN_DEEPEST_CM), (BIN_GAP_S, BIN_DEEPEST_CM),
+                               (BIN_WINDOW_S, math.inf)):
+            echoes = [echo for at, echo in self._bin_reports
+                      if echo is not None and echo <= deepest and now - at <= reach]
+            if len(echoes) >= _DISPOSAL_SENSOR_CONFIRMATIONS:
+                return sorted(echoes)
+        return []
 
     def _interrupt_disposal_locked(self, name: str) -> None:
         if name == "ultrasonic":
@@ -186,17 +232,6 @@ class SensorTransitionTracker:
             self._interrupt_disposal_locked(name)
 
     def _record_disposal_sample_locked(self, name: str, value: float | None, now: float) -> None:
-        if name == "ultrasonic":
-            if value is None or not 0 < value <= BIN_FULL_CM:
-                self._interrupt_disposal_locked(name)
-            elif self._bin_hold_since is None:
-                self._bin_hold_since = self._bin_checked_at = now
-                self._bin_checks = 1
-            elif now - self._bin_checked_at >= BIN_CONFIRM_PERIOD_S:
-                self._bin_checked_at = now
-                self._bin_checks = min(self._bin_checks + 1, _DISPOSAL_SENSOR_CONFIRMATIONS)
-            return
-
         if name not in _GAS_DISPOSAL_ELEVATED:
             return
         if value is None or (self._gas_counts_from is not None and now < self._gas_counts_from):
@@ -245,6 +280,9 @@ class SensorTransitionTracker:
                         self._offline_announced.add(name)
                     continue
 
+                if (name == "ultrasonic" and value is None
+                        and len(self._bin_reports) < _DISPOSAL_SENSOR_CONFIRMATIONS):
+                    continue   # just started: too early to say that nothing answers
                 last_publish = self._last_live_publish[name]
                 if transition or last_publish is None or now - last_publish >= self.live_publish_period_s:
                     due[name] = value
@@ -279,38 +317,28 @@ class SensorTransitionTracker:
             return ()
         return samples
 
-    def confirmed_bin_distance(self, now: float) -> float | None:
-        """Return the farthest of the last three fresh, usable bin echoes."""
-        with self._lock:
-            echoes = self._fresh_disposal_samples_locked("ultrasonic", now)
-            return max((distance for _, distance in echoes), default=None)
-
     def bin_level(self, now: float) -> float | None:
-        """The bin distance for the SENSOR frame: at most BIN_FULL_CM while the bin is full.
+        """The level in the bin, the same for the phone and the SENSOR frame; None: cannot be seen.
 
-        Full starts with three fresh echoes at BIN_FULL_CM or nearer. It ends with three
-        beyond it that lie clearly deeper than the full level was (BIN_CLEAR_CM - BIN_FULL_CM),
-        when the sensor goes silent or invalid, or after BIN_NO_ECHO_HOLD_S without any echo.
-        Otherwise the confirmed distance, or None. Until 2026-12-24 it took three beyond
-        BIN_CLEAR_CM, and an emptied bin whose floor reads 91-95 cm stayed full.
+        A full bin stays full until its level is beyond BIN_FULL_CM and clearly deeper than it was
+        (BIN_CLEAR_CM - BIN_FULL_CM), until the sensor goes silent, or for BIN_NO_ECHO_HOLD_S after
+        the last echo that said so.
         """
         now = float(now)
         with self._lock:
             self._expire_stale_locked(now)
-            echoes = self._fresh_disposal_samples_locked("ultrasonic", now)
-            distances = [distance for _, distance in echoes]
-            confirmed = max(distances, default=None)
-            samples = self._disposal_samples.get("ultrasonic")
-            if samples and samples[-1][1] <= BIN_CLEAR_CM:
-                self._bin_near_at = max(self._bin_near_at, samples[-1][0])
-            if confirmed is not None and confirmed <= BIN_FULL_CM:
-                self._bin_full_cm = confirmed
-            elif self._bin_full_cm is not None and (
-                    (distances and min(distances) > max(
-                        BIN_FULL_CM, self._bin_full_cm + BIN_CLEAR_CM - BIN_FULL_CM))
-                    or now - self._bin_near_at > BIN_NO_ECHO_HOLD_S):
-                self._bin_full_cm = None
-            return confirmed if self._bin_full_cm is None else self._bin_full_cm
+            echoes, before = self._bin_echoes_locked(now), self._bin_cm
+            level = echoes[(len(echoes) - 1) // 2] if echoes else None
+            if before is not None:
+                if (before <= BIN_FULL_CM and now - self._bin_near_at <= BIN_NO_ECHO_HOLD_S
+                        and (level is None or BIN_FULL_CM < level <= before + BIN_CLEAR_CM - BIN_FULL_CM)):
+                    return before
+                edge = len(echoes) // 4
+                if (level is not None and (level <= BIN_FULL_CM) == (before <= BIN_FULL_CM)
+                        and abs(level - before) < BIN_STEP_CM and echoes[edge] <= before <= echoes[-1 - edge]):
+                    return before
+            self._bin_cm = level
+            return self._bin_cm
 
     def link_opened(self, now: float, warmup_s: float = GAS_WARMUP_S) -> None:
         """The sensor board's port was just opened: its gas heaters may be cold."""
@@ -383,13 +411,12 @@ class SensorTransitionTracker:
             gas = self.gas_alert(now)
             bin_at = self._last_seen.get("ultrasonic")
             bin_qualified = (
-                self._bin_hold_since is not None and bin_at is not None and bin_at <= now
+                distance is not None and distance <= BIN_FULL_CM   # the executor refuses any other frame
+                and self._bin_hold_since is not None and bin_at is not None and bin_at <= now
                 and self._bin_checks >= _DISPOSAL_SENSOR_CONFIRMATIONS
                 and self._bin_checked_at - self._bin_hold_since >= DISPOSAL_HOLD_S
             )
             gas_qualified = self._gas_disposal_qualified_locked(now)
-            if bin_qualified and (distance is None or distance > BIN_FULL_CM):
-                distance = self._latest["ultrasonic"]
             return DisposalEvidence(distance, gas or gas_qualified, bin_qualified, gas_qualified)
 
 

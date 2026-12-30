@@ -210,49 +210,43 @@ class SensorTrackerTests(unittest.TestCase):
     def test_live_refresh_is_rate_bounded(self):
         tracker = self.make_tracker()
         tracker.collect_due(0.0)
-        tracker.ingest("ultrasonic", 42.2, 0.1)
-        self.assertIn("ultrasonic", tracker.collect_due(0.1))
-        tracker.ingest("ultrasonic", 43.0, 0.4)
-        self.assertNotIn("ultrasonic", tracker.collect_due(0.4))
-        self.assertIn("ultrasonic", tracker.collect_due(1.2))
+        tracker.ingest("mq4", 42, 0.1)
+        self.assertIn("mq4", tracker.collect_due(0.1))
+        tracker.ingest("mq4", 43, 0.4)
+        self.assertNotIn("mq4", tracker.collect_due(0.4))
+        self.assertIn("mq4", tracker.collect_due(1.2))
 
-    def test_disposal_uses_three_distinct_fresh_bin_echoes(self):
+    def test_the_bin_level_needs_three_distinct_fresh_echoes(self):
         tracker = self.make_tracker()
         tracker.ingest("ultrasonic", 40.01, 1.0)
         tracker.ingest("ultrasonic", 38.0, 1.25)
         for _ in range(4):
-            self.assertIsNone(tracker.confirmed_bin_distance(1.4))
+            self.assertIsNone(tracker.bin_level(1.4))
         tracker.ingest("ultrasonic", 39.0, 1.5)
-        self.assertEqual(tracker.confirmed_bin_distance(1.5), 40.01)
-        tracker.ingest("ultrasonic", 40.0, 1.75)
-        self.assertEqual(tracker.confirmed_bin_distance(1.75), 40.0)
-        self.assertEqual(tracker.latest_for_transport("ultrasonic", 3.3), 40.0)
-        self.assertIsNone(tracker.confirmed_bin_distance(3.3))
+        self.assertEqual(tracker.bin_level(1.5), 39.0)
+        self.assertEqual(tracker.latest_for_transport("ultrasonic", 3.4), 39.0)
+        self.assertIsNone(tracker.bin_level(3.6))                # silent for two seconds
 
-    def test_a_missed_echo_neither_confirms_nor_restarts_the_bin_evidence(self):
+    def test_a_missed_echo_neither_confirms_nor_restarts_the_bin_level(self):
         tracker = self.make_tracker()
         for now, value in ((1.0, 39.0), (1.1, 999.0), (1.2, 38.0), (1.3, 999.0)):
             tracker.ingest("ultrasonic", value, now)
-        self.assertIsNone(tracker.confirmed_bin_distance(1.3))   # two echoes are not three
+        self.assertIsNone(tracker.bin_level(1.3))                # two echoes are not three
         tracker.ingest("ultrasonic", 37.0, 1.4)
-        self.assertEqual(tracker.confirmed_bin_distance(1.4), 39.0)
-        tracker.ingest("ultrasonic", 999.0, 1.5)
-        self.assertEqual(tracker.confirmed_bin_distance(1.5), 39.0)
-        self.assertIsNone(tracker.confirmed_bin_distance(3.2))   # and they still age out
+        self.assertEqual(tracker.bin_level(1.4), 38.0)
+        for invalid in (999.0, 0.0, -1.0):
+            tracker.ingest("ultrasonic", invalid, 1.5)
+            self.assertEqual(tracker.bin_level(1.5), 38.0)
 
-    def test_disposal_evidence_is_reset_by_invalid_input_or_disconnect(self):
-        for invalid in (0.0, -1.0, None):
-            with self.subTest(invalid=invalid):
-                tracker = self.make_tracker()
-                for now in (1.0, 1.25, 1.5):
-                    tracker.ingest("ultrasonic", 39.0, now)
-                if invalid is None:
-                    tracker.mark_unavailable()
-                else:
-                    tracker.ingest("ultrasonic", invalid, 1.6)
-                tracker.ingest("ultrasonic", 39.0, 1.7)
-                tracker.ingest("ultrasonic", 39.0, 1.8)
-                self.assertIsNone(tracker.confirmed_bin_distance(1.8))
+    def test_a_disconnect_or_a_silent_sensor_forgets_the_bin_level(self):
+        for forget in (lambda tracker: tracker.mark_unavailable(), lambda tracker: None):
+            tracker = self.make_tracker()
+            for now in (1.0, 1.25, 1.5):
+                tracker.ingest("ultrasonic", 39.0, now)
+            forget(tracker)
+            tracker.ingest("ultrasonic", 39.0, 3.6)
+            tracker.ingest("ultrasonic", 39.0, 3.7)
+            self.assertIsNone(tracker.bin_level(3.7))
 
     def test_gas_disposal_uses_three_distinct_fresh_high_readings_in_any_channel(self):
         for name in ("mq4", "mq135", "mq137"):
@@ -289,32 +283,35 @@ class SensorTrackerTests(unittest.TestCase):
     def test_bin_no_echo_refreshes_as_status_and_expires_on_silence(self):
         tracker = self.make_tracker()
         tracker.collect_due(0.0)
-        self.assertTrue(tracker.ingest("ultrasonic", 3.0, 0.1))
-        self.assertEqual(tracker.collect_due(0.1), {"ultrasonic": 3.0})
+        for now in (0.1, 0.2):
+            self.assertFalse(tracker.ingest("ultrasonic", 999.0, now))
+            self.assertEqual(tracker.collect_due(now), {})       # too early to say that nothing answers
+        tracker.ingest("ultrasonic", 999.0, 0.3)
+        self.assertEqual(tracker.collect_due(0.3), {"ultrasonic": None})
+        self.assertIsNone(tracker.latest_for_transport("ultrasonic", 0.3))
+        tracker.ingest("ultrasonic", 999.0, 0.5)
+        self.assertEqual(tracker.collect_due(0.5), {})
+        tracker.ingest("ultrasonic", 999.0, 1.4)
+        self.assertEqual(tracker.collect_due(1.4), {"ultrasonic": None})
 
-        self.assertFalse(tracker.ingest("ultrasonic", 999.0, 0.2))
-        self.assertEqual(tracker.collect_due(0.2), {"ultrasonic": None})
-        self.assertIsNone(tracker.latest_for_transport("ultrasonic", 0.2))
-        tracker.ingest("ultrasonic", 999.0, 0.4)
-        self.assertEqual(tracker.collect_due(0.4), {})
-        tracker.ingest("ultrasonic", 999.0, 1.3)
-        self.assertEqual(tracker.collect_due(1.3), {"ultrasonic": None})
+        self.assertEqual(tracker.collect_due(3.5), {"ultrasonic": 999.0})
+        self.assertEqual(tracker.collect_due(3.6), {})
+        for now in (3.7, 3.8, 3.9):
+            self.assertTrue(tracker.ingest("ultrasonic", 8.0, now))
+        self.assertEqual(tracker.collect_due(3.9), {"ultrasonic": 8.0})
 
-        self.assertEqual(tracker.collect_due(3.4), {"ultrasonic": 999.0})
-        self.assertEqual(tracker.collect_due(3.5), {})
-        self.assertTrue(tracker.ingest("ultrasonic", 8.0, 3.6))
-        self.assertEqual(tracker.collect_due(3.6), {"ultrasonic": 8.0})
-
-    def test_bin_no_echo_clears_immediately_on_recovery_or_disconnect(self):
+    def test_bin_no_echo_clears_on_recovery_and_a_disconnect_shows_at_once(self):
         tracker = self.make_tracker()
-        tracker.ingest("ultrasonic", 999.0, 0.0)
-        self.assertIsNone(tracker.collect_due(0.0)["ultrasonic"])
-        tracker.ingest("ultrasonic", 5.0, 0.1)
-        self.assertEqual(tracker.collect_due(0.1), {"ultrasonic": 5.0})
-        tracker.ingest("ultrasonic", 999.0, 0.2)
-        self.assertEqual(tracker.collect_due(0.2), {"ultrasonic": None})
+        for now in (0.0, 0.1, 0.2):
+            tracker.ingest("ultrasonic", 999.0, now)
+        self.assertIsNone(tracker.collect_due(0.2)["ultrasonic"])
+        for now in (0.3, 0.4, 0.5):
+            tracker.ingest("ultrasonic", 5.0, now)
+        self.assertEqual(tracker.collect_due(0.5), {"ultrasonic": 5.0})
+        tracker.ingest("ultrasonic", 999.0, 0.6)
+        self.assertEqual(tracker.collect_due(0.6), {})           # one missed echo changes nothing
         tracker.mark_unavailable()
-        self.assertEqual(tracker.collect_due(0.3), {"ultrasonic": 999.0})
+        self.assertEqual(tracker.collect_due(0.7), {"ultrasonic": 999.0})
 
 
 class BackoffTests(unittest.TestCase):

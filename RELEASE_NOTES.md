@@ -1,5 +1,18 @@
 # GARBY release notes
 
+## A steady bin level, full at 40 cm again — 2026-12-31
+
+- The bin's level on the phone no longer jumps or vanishes. GARBY takes the middle of the echoes of the
+  last 15 seconds instead of the last single one, and leaves out second bounces from twice the
+  distance. One missed reading no longer clears the level.
+- The bin is full when the trash is 40 cm or less below the sensor. The 90 cm of December 3 was almost
+  the empty bin's floor (91-98 cm), so an almost empty bin counted as full.
+- A full bin still sends GARBY off by itself after 10 seconds at the limit. A stray echo no longer starts
+  those seconds again, so a full bin is not missed. An emptied bin and a silent sensor still do.
+- Use `BINLEVEL-20261231` for the complete executor sketch and the entire `RasPi/` directory. The S3
+  bridge stays on `TOFFIX-20261203`. The app's version 10 draws its "Full" line at 40 cm.
+  [Behavior and limits](docs/bin-level-2026-12-31.md)
+
 ## Things at the side, dots, tilt recovery, parking and the self-started run — 2026-12-24
 
 - A person, a chair or a bin that stands still beside GARBY no longer stops it. For still things the

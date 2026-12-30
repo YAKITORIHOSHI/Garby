@@ -9,7 +9,15 @@ the Pi simulator and bench sketches are in `tests/` (`tests/pi`, `tests/firmware
 `WebConnect-GarbyController` is not production.
 The boot service (`garby-bridge.service`) runs `RasPi/` straight from this tree: an edit there is
 live at the service's next start, so build multi-step changes in `~/garby-work/<task>/` first.
-Newest findings: `docs/side-tilt-2026-12-24.md` (owner, 2026-12-24, on Dec 5's `STEPNUDGE` run: still
+Newest findings: `docs/bin-level-2026-12-31.md` (owner, 2026-12-31, on the phone's bin card: "Look at the
+full indicator ... why is it there? And why everytime it keeps vanishing and not stable"; then "40 cm" and "if
+gas threshold reach, full, or heavy it MUST carry on by itself without human intervention". The 90 cm of Dec 3
+sat 1 cm above the empty bin's floor, and the phone got single raw echoes: 68/131/95/144 cm within seconds with
+the bin out, and one `-1` blanked the level. Now `bin_level()` is the middle echo of 15 s for the phone, the
+monitor, the alarm and the run; full at 40; a stray echo no longer restarts the 10 s. Executor + Pi
+`BINLEVEL-20261231`, **MCU upload: Executor only** (one constant and the build name since SIDETILT) + RasPi/ + APK;
+Pi live, executor not flashed), then
+`docs/side-tilt-2026-12-24.md` (owner, 2026-12-24, on Dec 5's `STEPNUDGE` run: still
 people and things at the side stop GARBY, the ToF sweep "not accurate", "a random dot floating" on the map,
 "depending on tilt of garby ... adjust its nudge intensity", off to the Collection area again after a
 return, parking there "far again from the wall", the phone's LiDAR warning while the map was fine. Now:
