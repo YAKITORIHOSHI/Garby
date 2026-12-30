@@ -802,8 +802,8 @@ acquisitions using the monotonic clock.
 
 `US` and `GAS` carry the existing alarm hysteresis. `US` is the bin's level: the middle of the echoes of
 the last 15 s (30 s while the sensor misses), with three at least. Echoes from deeper than 110 cm count only when
-nothing nearer answers, and the number stays the same while it is one of the middle half of these echoes
-and within 10 cm of their middle. A full bin stays full until the level is beyond 40 cm and 5 cm deeper
+nothing nearer answers, and the number stays the same while it lies among these echoes, their nearest and
+farthest eighth left out, and within 10 cm of their middle. A full bin stays full until the level is beyond 40 cm and 5 cm deeper
 than it was, until silence, or until the bounded 10 min no-echo hold expires. The gas latch can persist within 10% below
 its threshold. Either state can maintain an existing alarm. A new alarm and
 automatic dispatch require the corresponding `Q` digit. Frames from an older Pi

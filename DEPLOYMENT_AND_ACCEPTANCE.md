@@ -9,7 +9,7 @@ the frames of a Pi that still calls 90 cm full. Everything the section below ask
 1. Bin in its place, empty, lid closed: Home reads one steady level of 91-98 cm and **Has room**.
 2. Lid open or bin out for a minute: the number moves seldom, the picture does not vanish, and no alarm sounds.
 3. Hold a board 30 cm below the sensor for 20 s with the motors isolated: Home says **Full** and the
-   log says `Threshold reached: bin level`. Take it away: **Has room** within about 10 s.
+   log says `Threshold reached: bin level`. Take it away: **Has room** within about 15 s.
 
 ## Things at the side, dots, tilt recovery, parking and the self-started run — 2026-12-24
 

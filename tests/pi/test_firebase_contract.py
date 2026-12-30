@@ -285,7 +285,7 @@ class FirebaseContractTests(unittest.TestCase):
         sensors = (("ULTRASONIC", "level", 25), ("MQ4", "mq4", 4),
                    ("MQ135", "mq135", 12), ("MQ137", "mq137", 3))
         states = (("OUTBOUND", "", False), ("OUTBOUND", "LiDAR obstacle", False), ("IDLE", "", True))
-        start = now = time.monotonic()
+        start = now = float(int(time.monotonic()))   # whole seconds: 5.0 s steps are exact at any uptime
         clock = types.SimpleNamespace(monotonic=lambda: now, time=lambda: 1000.0 + (now - start))
         # The bin's level needs three echoes; then it holds still while they stay close.
         frames = iter([(0.0, *states[0], "ULTRASONIC:25\n")] * 2 +

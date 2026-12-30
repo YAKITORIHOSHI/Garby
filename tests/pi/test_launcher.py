@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -79,7 +80,11 @@ class HeadlessLauncherTests(unittest.TestCase):
         pid = int((self.root / 'state' / 'bridge.pid').read_text())
         command = Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode()
         self.assertIn('final_w_serial.py --headless --log-dir', command)
-        self.assertEqual((self.root / 'logs' / 'bridge.log').read_text(), 'bridge up\n')
+        log = self.root / 'logs' / 'bridge.log'
+        deadline = time.monotonic() + 5   # the stand-in writes it just after the launcher has seen its process
+        while not (log.exists() and log.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(log.read_text(), 'bridge up\n')
         self.assertIn('preflight-ok', (self.root / 'logs' / 'last-preflight.txt').read_text())
         # A second start does not launch a second bridge.
         again = self.run_launcher('start')

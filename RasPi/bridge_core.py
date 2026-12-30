@@ -74,8 +74,8 @@ BIN_CONFIRM_PERIOD_S = 3.0
 # out they read 68, 131, 95 and 144 cm within seconds, every third one a second bounce from twice
 # the distance. The level is the middle echo of BIN_WINDOW_S, or of BIN_GAP_S while the sensor
 # misses. Nothing in the bin lies deeper than BIN_DEEPEST_CM: such echoes count only when nothing
-# nearer answers. The number holds still while it is one of the middle half of these echoes and
-# within BIN_STEP_CM of their middle.
+# nearer answers. The number holds still while it lies among these echoes, their nearest and
+# farthest eighth left out, and within BIN_STEP_CM of their middle.
 BIN_WINDOW_S = 15.0
 BIN_GAP_S = 30.0
 BIN_DEEPEST_CM = 110.0
@@ -333,7 +333,7 @@ class SensorTransitionTracker:
                 if (before <= BIN_FULL_CM and now - self._bin_near_at <= BIN_NO_ECHO_HOLD_S
                         and (level is None or BIN_FULL_CM < level <= before + BIN_CLEAR_CM - BIN_FULL_CM)):
                     return before
-                edge = len(echoes) // 4
+                edge = len(echoes) // 8
                 if (level is not None and (level <= BIN_FULL_CM) == (before <= BIN_FULL_CM)
                         and abs(level - before) < BIN_STEP_CM and echoes[edge] <= before <= echoes[-1 - edge]):
                     return before

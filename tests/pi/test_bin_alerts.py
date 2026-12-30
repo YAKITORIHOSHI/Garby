@@ -52,7 +52,7 @@ class BinLevelTests(unittest.TestCase):
             levels.append(self.tracker.latest_for_transport("ultrasonic", 100 + at))
         self.assertEqual(levels[:2], [None, None])                 # two echoes are not three
         self.assertTrue(all(65 <= level <= 75 for level in levels[2:]), levels)
-        self.assertLessEqual(sum(a != b for a, b in zip(levels[2:], levels[3:])), 6, levels)
+        self.assertLessEqual(sum(a != b for a, b in zip(levels[2:], levels[3:])), 3, levels)
 
     def test_full_starts_and_ends_with_the_level_not_with_an_echo(self):
         at = self.feed((95,) * 15 + (38,) * 7, 100)
