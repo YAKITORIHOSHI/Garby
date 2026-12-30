@@ -15,6 +15,8 @@ import subprocess
 import sys
 
 from ble_support import SERVICE_UUID, WRITE_CHAR_UUID, NOTIFY_CHAR_UUID, configured_uuid
+import clock_state
+import power_watch
 from port_detection import LIDAR, SENSOR, PortDetector
 from runtime_support import SingleInstanceGuard
 from firebase_support import resolve_firebase_credentials
@@ -60,6 +62,23 @@ def _detect_serial_devices(lidar, sensor):
         print("ADVISE GPIO UART is off: a sensor board wired to GPIO14/15 cannot be seen until "
               "dtparam=uart0=on is added to /boot/firmware/config.txt and the Pi reboots")
     return missing
+
+
+def check_power_and_clock():
+    """Advisory only (2026-11-27): the shared USB limit, USB trips this boot, the clock."""
+    supply = power_watch.read_supply()
+    if power_watch.usb_limit_ma(supply) == power_watch.USB_LIMIT_REDUCED_MA:
+        print(f"ADVISE {power_watch.supply_text(supply)}. With the LiDAR and the sensor board "
+              f"(gas heaters) both on USB this limit tripped at power-up and at LiDAR starts "
+              f"(Nov 23-27). {power_watch.FIX_ADVICE}")
+    trips = max(power_watch.over_current_counts().values(), default=0)
+    if trips:
+        print(f"ADVISE the USB power limit tripped {trips} time(s) since the Pi started; every "
+              f"USB device lost power then. {power_watch.FIX_ADVICE}")
+    if clock_state.network_time_set() is False:
+        print("ADVISE the network time is not set yet (the Pi has no clock battery): phone "
+              "requests other than the emergency stop wait for it")
+
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -116,6 +135,7 @@ def main():
         if not os.access("/dev/vcio", os.R_OK | os.W_OK):
             print("ADVISE no /dev/vcio access: throttling is unreadable, only undervoltage is "
                   "logged; add this user to the video group")
+        check_power_and_clock()
     failures.extend(check_python_dependencies())
     ros=shutil.which("ros2")
     try:

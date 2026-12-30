@@ -20,6 +20,7 @@
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.cpp"
 #include "../../MAIN_EXECUTOR_CODE/pointsRun.ino"
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.ino"
+#include "tof_fixture.h"
 #include "hallway_sim.h"
 #include <climits>
 #include <cstdlib>
@@ -74,7 +75,7 @@ static void freshRobot(bool walls = false) {
   uartRxBuffer = ""; ESP_Serial.rx.clear(); ESP_Serial.tx.clear();
   uartDiscardUntilNewline = uartCarriageReturnSeen = false;
   frontObstacleLatched = frontEmergencyActive = false;
-  sonarSweep.reset(); ultrasonicPingInFlight = false;
+  resetTofFixture();
   plant = hallway_sim::Plant();
   plant.walls = walls;
   plant.attach(&wheelA, &wheelB, &ESP_Serial.rx);
@@ -164,8 +165,7 @@ static void checkReverseFromTheFirstStraight() {
   ESP_Serial.tx.clear();
   const std::string id = operatorAction("REVERSE");
   check(sent("[OP ACK:" + id + ":REVERSE]") && !operatorEmergencyLatched &&
-        garbyState == GarbyState::REVERSING && sent("[REVERSING]") && shouldStop &&
-        operatorManualStartRequired,
+        garbyState == GarbyState::REVERSING && sent("[REVERSING]") && shouldStop,
         "Reverse releases the stop into the way back, still holding for fresh GO");
   long furthest = meanPosition();
   tickHook = [&]() { if (plant.xCm > stoppedX + 2.0) furthest = LONG_MAX; };
@@ -181,6 +181,7 @@ static void checkReverseFromTheFirstStraight() {
   check(operatorManualStartRequired && lastOpStatus().find(":RESUME=0:REV=0]") != std::string::npos &&
         !routeResume.available(),
         "afterwards nothing is left to continue or reverse, and a new run needs a deliberate start");
+  check(automaticHeldUntilClear, "sent back on purpose: the same full bin does not set it off again");
   check(runLoopUntil([]() { return false; }, 3000) == false && garbyState == GarbyState::IDLE &&
         !wheelA.isRunning(), "the robot stays at IDLE after the reverse");
 }
@@ -420,70 +421,45 @@ static void checkStationSonarRule() {
   operatorSonarEnabled = false;
 }
 
-// Leaving a parking spot (owner, 2026-11-18): "you will not go forward and crash to
-// that wall since it will take a turn after going at the center". The far wall must
-// not stop the robot short of the centre; something within the travel left must.
-static void checkLeavingSonarHorizon() {
+// The near stop follows the actual travel before the centre turn. Reverse
+// traversal keeps the station-wall scope, even when undoing a leaving leg.
+static void checkLeavingRangeEnvelope() {
   freshRobot();
   operatorSonarEnabled = true;
-  const int sideCommand = SonarSweep::FORWARD_CMD + SonarSweep::FAN_OFFSET_DEG;
-  auto echoes = [&](float cm) {
-    frontObstacleLatched = frontEmergencyActive = false;
-    sonarSweep.begin();
-    for (int i = 0; i < 3; ++i) { recordFrontSample(cm); delay(40); }
+  garbyState = GarbyState::RUNNING;
+  int32_t goal = 1600;
+  LeavingStraight leaving(meanWheelPosition(), 8200, goal);
+  leavingStraight = &leaving;
+  const auto echoAt = [&](int angle, int16_t mm) {
+    frontRangeSweep.record(DEFAULT_VIEW + angle, mm, fakeNow, meanWheelPosition(), frontRangePath());
   };
-  // No route in progress: no travel is known, so the ordinary rule holds.
-  routeLegBegin(RouteResume::OUTBOUND, false, 0, 5, RouteOp::STRAIGHT, STEP_STATION | STEP_WALL_AHEAD_REV, 0, 0);
-  echoes(50.0f);
-  check(frontObstacleDetected(), "with no leg travel known the 50 cm echo holds as on any step");
-  // 1000 steps (12.8 cm) left before the turn, nothing straight after it.
-  routeResume.beginRoute(RouteResume::OUTBOUND);
-  beginRouteLeg(1000);
-  routeLegBegin(RouteResume::OUTBOUND, false, 0, 5, RouteOp::STRAIGHT, STEP_STATION | STEP_WALL_AHEAD_REV, 0,
-                leavingBeyond(OUTBOUND_ROUTE, OUTBOUND_STEPS, 0));
-  echoes(50.0f);
-  check(frontObstacleLatched && !frontObstacleDetected(),
-        "leaving for the centre, a wall 50 cm ahead with 13 cm left before the turn does not hold");
-  echoes(30.0f);
-  check(frontObstacleDetected(), "something within the travel left before the turn still holds");
-  echoes(20.0f);
-  check(frontObstacleDetected() && frontEmergencyObstacleDetected(),
-        "the emergency distance holds whatever the travel left");
-  echoes(999.0f);
-  for (int i = 0; i < 2; ++i) { sonarSweep.record(sideCommand, true, 45.0f, (uint32_t)millis()); delay(40); }
-  check(!frontObstacleDetected(), "the fan bearing's far-wall echo beyond the travel left does not hold either");
-  for (int i = 0; i < 2; ++i) { sonarSweep.record(sideCommand, true, 28.0f, (uint32_t)millis()); delay(40); }
-  check(frontObstacleDetected(), "a fan-bearing echo inside the travel left holds");
+  const auto scene = [&](int angle, int16_t mm) {
+    resetFrontRangeEvidence(false);
+    frontCm(angle == 0 ? mm * 0.1f : 0.0f);
+    for (int i = -50; i <= 50; i += 10) echoAt(i, i == angle ? mm : 0);
+  };
+  check(std::fabs(frontRangePath().horizonCm - (25.0f + 1600.0f / 147.0f)) < 0.1f,
+        "the leaving horizon uses the floor's steps per centimetre");
+  scene(0, 500);
+  check(!frontObstacleDetected(), "a far wall beyond the turn approach stays clear");
+  scene(20, 450);
+  check(!frontObstacleDetected(), "the narrower projection keeps a 45 cm side return beyond that approach");
+  scene(20, 280);
+  check(frontObstacleDetected(), "a side return inside the travel to the turn holds");
+  scene(0, 200);
+  check(frontObstacleDetected(), "an immediate front obstacle holds on the leaving leg");
+  goal = 8200;
+  scene(0, 500);
+  check(frontObstacleDetected(), "a wall inside the fallback travel still holds");
 
-  // Far from the end of the leg the ordinary 60 cm rule applies unchanged.
-  beginRouteLeg(8200);
-  routeLegBegin(RouteResume::OUTBOUND, false, 0, 5, RouteOp::STRAIGHT, STEP_STATION | STEP_WALL_AHEAD_REV, 0,
-                leavingBeyond(OUTBOUND_ROUTE, OUTBOUND_STEPS, 0));
-  echoes(50.0f);
-  check(frontObstacleDetected(), "with the whole leg still ahead the 50 cm echo holds as before");
-  // The leaving straight is each route's first step since 2026-11-21 (no calibration bumps
-  // before it): nothing straight follows it before the turn.
-  check(leavingBeyond(OUTBOUND_ROUTE, OUTBOUND_STEPS, 0) == 0 &&
-        leavingBeyond(RETURN_ROUTE, RETURN_STEPS, 0) == 0 &&
-        leavingBeyond(OUTBOUND_ROUTE, OUTBOUND_STEPS, 2) < 0 &&
-        leavingBeyond(OUTBOUND_ROUTE, OUTBOUND_STEPS, 4) < 0 &&
-        OUTBOUND_STEPS == 5 && RETURN_STEPS == 5,
-        "only the leaving straight of both routes gets the horizon");
-
-  // Every other step, and the way back of a reverse run, keep their own rules.
-  beginRouteLeg(1000);
-  routeLegBegin(RouteResume::OUTBOUND, false, 2, 5, RouteOp::LONG_HALLWAY, 0, 0,
-                leavingBeyond(OUTBOUND_ROUTE, OUTBOUND_STEPS, 2));
-  echoes(50.0f);
-  check(frontObstacleDetected(), "an ordinary straight near its end still holds at 50 cm");
-  routeLegBegin(RouteResume::OUTBOUND, true, 0, 5, RouteOp::STRAIGHT, STEP_STATION | STEP_WALL_AHEAD_REV, 0, 0);
-  check(!frontObstacleDetected() && leavingStepsBeyondLeg < 0,
-        "the way back keeps the station-wall rule, not the horizon");
+  leavingStraight = nullptr;
+  garbyState = GarbyState::REVERSING;
+  routeLegBegin(RouteResume::OUTBOUND, true, 0, 5, RouteOp::STRAIGHT, STEP_STATION | STEP_WALL_AHEAD_REV, 0);
+  check(!frontObstacleDetected() && frontRangePath().horizonCm < 0,
+        "reverse traversal into the station keeps the existing station-wall scope");
   routeLegEnd();
-  check(frontObstacleDetected() && leavingStepsBeyondLeg < 0, "when the step ends the ordinary rule is back");
-  routeResume.endRoute();
-  frontObstacleLatched = frontEmergencyActive = false;
-  sonarSweep.begin();
+  check((OUTBOUND_ROUTE[0].flags & STEP_TO_CENTRE) && (RETURN_ROUTE[0].flags & STEP_TO_CENTRE),
+        "the normal outbound and return routes both use the centre-led leaving scope");
   operatorSonarEnabled = false;
 }
 
@@ -573,7 +549,7 @@ int main() {
   checkTripEstimateOnContinue();
   checkLidarLedLeaving();
   checkReturnRetracesTheOutbound();
-  checkLeavingSonarHorizon();
+  checkLeavingRangeEnvelope();
   checkReverseFromTheFirstStraight();
   checkReverseFromTheLongHallway();
   checkReverseFromTheMiddleOfATurn();

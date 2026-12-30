@@ -2,8 +2,7 @@
 //
 // The owner reported runs that "completely declared itself stuck/blocked forever".
 // These scenarios drive the real executor firmware through the paths that did it:
-//  * a sonar obstacle that leaves an open hallway (no echo within ~3 m), which the
-//    old code treated as "unknown" forever, so the hold could never be released;
+//  * an optical obstacle that leaves an open hallway with usable no-return shots;
 //  * a STOP arriving while the start gate waits for a sonar sample, which made the
 //    segment return false and latched a route fault;
 //  * a bridge (MPU) restart longer than 10 s in the middle of a straight;
@@ -12,6 +11,7 @@
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.cpp"
 #include "../../MAIN_EXECUTOR_CODE/pointsRun.ino"
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.ino"
+#include "tof_fixture.h"
 #include <set>
 
 static FastAccelStepper leftWheel, rightWheel;
@@ -49,10 +49,8 @@ static void resetFixture() {
   sonarHallwayRun = true;  // local sonar holds apply on the long hallway run
   uartRxBuffer = ""; ESP_Serial.rx.clear(); ESP_Serial.tx.clear();
   uartDiscardUntilNewline = uartCarriageReturnSeen = false;
-  frontObstacleLatched = frontEmergencyActive = false;
-  latestFrontSampleValid = false;
-  frontFilterCount = frontFilterIndex = ultrasonicBlockedCount = ultrasonicClearCount = 0;
-  frontSampleSequence = 0; ultrasonicPingInFlight = false;
+  resetTofFixture();
+  frontRangeEvidenceSequence = 0;
   heading.confirmTurnSides();
 }
 static void clearPath() { processESPMessage("GO"); fakeNow += 100; processESPMessage("GO"); primeMpu(); }
@@ -71,19 +69,17 @@ struct PathFeed {
   }
 };
 
-static void answerPing(uint32_t widthUs) {
-  if (ultrasonicPingInFlight) { ultrasonicEchoReady = true; ultrasonicEchoWidthUs = widthUs; }
-}
-
 int main() {
-  // 1. A sonar obstacle walks away and leaves an open hallway: no echo comes back
-  //    within the sonar's range. The hold must end once the LiDAR is clear too.
+  // 1. A low obstacle goes away. Completed no-return shots can release its latch.
   {
     resetFixture(); clearPath();
-    recordFrontSample(30); recordFrontSample(30);
+    frontCm(30);
+    for (int angle = -50; angle <= 50; angle += 10)
+      frontRangeSweep.record(DEFAULT_VIEW + angle, angle == 0 ? 300 : 0, fakeNow, 0, frontRangePath());
     PathFeed feed; const uint32_t started = fakeNow; bool gaveUp = false;
     tickHook = [&]() {
-      feed.tick("GO");  // pings are never answered: nothing within ~3 m
+      feed.tick("GO");
+      tofReads(0);
       if (fakeNow - started > 20000 && !gaveUp) { gaveUp = true; resetQueued = true; }
     };
     haltAndWait("SONIC:BLOCKED ahead");
@@ -120,7 +116,7 @@ int main() {
     tickHook = [&]() {
       if (!stopped && !shouldStop && fakeNow - started >= 4) { stopped = true; processESPMessage("STOP"); }
       feed.tick("GO");
-      answerPing(7000);  // clear echoes at 120 cm, once the gate has started
+      tofReads(0);
       if (fakeNow - started > 30000 && !gaveUp) { gaveUp = true; resetQueued = true; }
     };
     const bool ok = safeMoveDistance(2000, false, true);
@@ -140,7 +136,7 @@ int main() {
     const long start1 = leftWheel.getCurrentPosition();
     tickHook = [&]() {
       feed.tick("GO");
-      answerPing(7000);
+      tofReads(0);
       if (!cut && leftWheel.getCurrentPosition() - start1 > 4000) {
         cut = true; cutAt = fakeNow; mpuStreaming = false;
       }
@@ -170,7 +166,7 @@ int main() {
     PathFeed feed; std::set<int> angles;
     tickHook = [&]() {
       feed.tick("GO");
-      answerPing(7000);
+      tofReads(0);
       angles.insert(servo.angle);
     };
     const bool ok = safeMoveDistance(30000, false, true);
@@ -180,77 +176,52 @@ int main() {
     check(ok && left && right, "the sonar servo sweeps both sides of forward while driving");
   }
 
-  // 6. Sweep geometry: what an echo at a bearing can mean.
+  // 6. Path and spin geometry have separate envelopes.
   {
-    check(SonarSweep::inPath(0, 50.0f, ULTRASONIC_STOP_DISTANCE_CM) &&
-          SonarSweep::inPath(25, 50.0f, ULTRASONIC_STOP_DISTANCE_CM),
-          "an echo 50 cm ahead, straight or at the body's corner (+25), is in the path");
-    check(!SonarSweep::inPath(70, 101.0f, ULTRASONIC_SLOW_DISTANCE_CM) &&
-          !SonarSweep::inPath(-50, 124.0f, ULTRASONIC_SLOW_DISTANCE_CM) &&
-          !SonarSweep::inPath(70, 87.0f, ULTRASONIC_STOP_DISTANCE_CM),
-          "the 190 cm hallway's side walls and 82 cm pillars at +/-50 and +/-70 are not in the path");
-    check(SonarSweep::insideSpin(0, 15.0f) && SonarSweep::insideSpin(-70, 25.0f) &&
-          !SonarSweep::insideSpin(70, 101.0f) && !SonarSweep::insideSpin(0, 40.0f),
-          "the spin check sees only what the base would sweep (not a wall 40 cm ahead of the sonar)");
-    SonarSweep sweep;
-    bool forwardEveryOther = sweep.surveySteps() >= 12;
-    for (int i = 0; i < sweep.surveySteps(); i += 2) {
-      forwardEveryOther = forwardEveryOther && sweep.target(SonarSweep::Pattern::SURVEY) == DEFAULT_VIEW;
-      sweep.advance(SonarSweep::Pattern::SURVEY);
-      sweep.advance(SonarSweep::Pattern::SURVEY);
-    }
-    int lowest = 999, highest = -999;
-    for (int i = 0; i < sweep.slotCount(); ++i) {
-      lowest = std::min(lowest, sweep.slot(i).command);
-      highest = std::max(highest, sweep.slot(i).command);
-    }
-    check(forwardEveryOther && lowest == SCAN_RIGHT && highest == SCAN_LEFT,
-          "the survey covers the servo's whole span with forward between every side bearing");
+    check(FrontRangeSweep::pathDistanceCm(0, 500) < FRONT_RANGE_STOP_DISTANCE_CM &&
+          FrontRangeSweep::pathDistanceCm(30, 500) < FRONT_RANGE_STOP_DISTANCE_CM,
+          "a reading at 50 cm in front or at a front corner enters the path");
+    check(!isfinite(FrontRangeSweep::pathDistanceCm(70, 1010)) &&
+          !isfinite(FrontRangeSweep::pathDistanceCm(-50, 1240)) &&
+          !isfinite(FrontRangeSweep::pathDistanceCm(70, 870)),
+          "side wall and pillar returns beside the corridor are outside the path");
 
-    // Silence is counted over surveys only: a long drive down an open hallway (no
-    // echo ahead) must not make the first survey at the next stop report SILENT.
-    SonarSweep quiet;
-    bool reported = false;
-    for (int i = 0; i < 500; ++i) reported = reported || quiet.silentNow(false, false);
-    int surveyPings = 0;
-    while (!quiet.silentNow(false, true) && surveyPings < 1000) ++surveyPings;
-    const bool once = !quiet.silentNow(false, true);
-    check(!reported && surveyPings + 1 == 3 * quiet.surveySteps() && once,
-          "SONAR:SILENT needs three complete surveys without an echo, is reported once, and driving never counts");
-    SonarSweep echoes;
-    for (int i = 0; i < 2 * echoes.surveySteps(); ++i) echoes.silentNow(false, true);
-    echoes.record(DEFAULT_VIEW - 70, true, 101.0f, 1000);
-    bool afterEcho = false;
-    for (int i = 0; i < 2 * echoes.surveySteps(); ++i) afterEcho = afterEcho || echoes.silentNow(false, true);
-    check(!afterEcho, "one echo at any bearing restarts the silence count");
-
-    // A side echo is an immediate (one-sample) emergency only within 25 cm.
-    SonarSweep side;
-    side.record(DEFAULT_VIEW + 70, true, 40.0f, 2000);
-    const bool farOne = side.sideBlocking(2000);
-    side.record(DEFAULT_VIEW + 70, true, 40.0f, 2100);
-    const bool farTwo = side.sideBlocking(2100);
-    SonarSweep close;
-    close.record(DEFAULT_VIEW - 70, true, 20.0f, 3000);
-    check(!farOne && farTwo && close.sideBlocking(3000),
-          "a near side echo needs two samples; one within 25 cm of the sonar blocks at once");
+    FrontRangeSweep survey;
+    const FrontRangeSweep::Path path{0, 147.0f, -1.0f};
+    int first = 0, last = 0;
+    FrontRangeSweep::span(FrontRangeSweep::Pattern::SURVEY, &first, &last);
+    for (unsigned i = 0; i < FrontRangeSweep::SECTOR_COUNT; ++i)
+      survey.record(DEFAULT_VIEW + FrontRangeSweep::bearing(i), 400, 1000, 0, path);
+    check(DEFAULT_VIEW + first == SCAN_RIGHT && DEFAULT_VIEW + last == SCAN_LEFT,
+          "the stationary spin survey sweeps all fifteen bearings");
+    check(survey.spinClearance(1000, 1100) == FrontRangeSweep::Spin::CLEAR &&
+          survey.spinClearance(1001, 1100) == FrontRangeSweep::Spin::UNKNOWN,
+          "the spin survey needs every bearing acquired after the survey began");
+    survey.record(SCAN_RIGHT, 250, 1100, 0, path);
+    check(survey.spinClearance(1000, 1100) == FrontRangeSweep::Spin::BLOCKED,
+          "a low obstacle at a front corner enters the spin circle");
   }
 
-  // 7. Something low at the body's corner (+25 bearing) while driving: brake, hold,
+  // 7. Something low at the body's corner (+30 bearing) while driving: brake, hold,
   //    resume when it is gone, finish the commanded distance.
   {
     resetFixture(); clearPath(); beginRouteHeading();
     PathFeed feed; bool obstacle = true; uint32_t heldAt = 0;
     const long start1 = leftWheel.getCurrentPosition(), start2 = rightWheel.getCurrentPosition();
+    tof.beforeRead = [&]() {
+      const bool corner = std::abs(tofBearing() - 30) <= 5;
+      tofReads(obstacle && corner && leftWheel.getCurrentPosition() - start1 > 3000 ? 50.0f : 0.0f);
+    };
     tickHook = [&]() {
       feed.tick("GO");
-      const bool corner = ultrasonicPingCommand == DEFAULT_VIEW + SonarSweep::FAN_OFFSET_DEG;
-      answerPing(obstacle && corner && leftWheel.getCurrentPosition() - start1 > 3000 ? 2915 : 7000);
-      if (heldAt == 0 && haltWaitingForClearance) heldAt = fakeNow;
+      const bool progressed = leftWheel.getCurrentPosition() - start1 > 3000;
+      if (heldAt == 0 && progressed && haltWaitingForClearance) heldAt = fakeNow;
+      if (fakeNow > 25000) resetQueued = true;
       if (heldAt != 0 && fakeNow - heldAt > 3000) obstacle = false;
     };
     const bool ok = safeMoveDistance(30000, false, true);
     tickHook = nullptr;
+    tof.beforeRead = nullptr;
     const long mean = ((leftWheel.getCurrentPosition() - start1) + (rightWheel.getCurrentPosition() - start2)) / 2;
     check(ok && heldAt != 0 && !obstacle && !routeFaultLatched && std::labs(mean - 30000) <= 1,
           "a low object at the body's corner holds the straight, which resumes and completes once it is gone");
@@ -260,61 +231,48 @@ int main() {
   //    open hallway ahead, and none of it holds or slows the robot.
   {
     resetFixture(); clearPath(); beginRouteHeading();
-    PathFeed feed; bool held = false, slowed = false;
+    PathFeed feed; bool moved = false, held = false, slowed = false;
+    tofScene([](int bearing) {
+      const int offset = std::abs(bearing);
+      const float cm = offset == 0 ? 0.0f : 95.0f / std::sin(offset * 0.0174533f);
+      return cm <= 130.0f ? cm : 0.0f;
+    });
     tickHook = [&]() {
       feed.tick("GO");
-      if (ultrasonicPingInFlight) {
-        const int offset = std::abs(ultrasonicPingCommand - DEFAULT_VIEW);
-        if (offset >= 10) {  // the side wall, along the beam from the centre line
-          const float cm = 95.0f / std::sin(offset * 0.0174533f);
-          if (cm < 300.0f) { ultrasonicEchoReady = true; ultrasonicEchoWidthUs = (uint32_t)(cm * 58.31f); }
-        }  // straight ahead: nothing within range, no echo
-      }
-      held = held || haltWaitingForClearance;
-      slowed = slowed || motionBaseSpeed != MAX_SPEED;
+      moved = moved || motorsRunning();
+      held = held || (moved && haltWaitingForClearance);
+      slowed = slowed || (moved && motionBaseSpeed != MAX_SPEED);
+      if (fakeNow > 25000) resetQueued = true;
     };
     const bool ok = safeMoveDistance(30000, false, true);
     tickHook = nullptr;
+    tof.beforeRead = nullptr;
     check(ok && !held && !slowed, "hallway walls at the sweep's side bearings never hold or slow a straight");
   }
 
-  // 8b. How often the forward bearing is re-read: driving (CRUISE) and held (SURVEY).
-  {
-    const auto forwardGaps = [](bool driving, uint32_t* worst) {
-      resetFixture(); clearPath(); beginRouteHeading();
-      PathFeed feed;
-      uint32_t lastForward = 0, total = 0, count = 0;
-      *worst = 0;
-      uint32_t seen = frontSampleSequence;
-      tickHook = [&]() {
-        feed.tick(driving ? "GO" : "STOP");
-        answerPing(7000);
-        if (frontSampleSequence != seen) {
-          seen = frontSampleSequence;
-          if (lastForward != 0) {
-            const uint32_t gap = fakeNow - lastForward;
-            total += gap; ++count; *worst = std::max(*worst, gap);
-          }
-          lastForward = fakeNow;
-        }
-      };
-      if (driving) {
-        safeMoveDistance(30000, false, true);
-      } else {
-        const uint32_t until = fakeNow + 6000;
-        while (fakeNow < until) { pollESP(); serviceUltrasonic(); delay(5); }
-      }
-      tickHook = nullptr;
-      return count ? (double)total / count : 1e9;
+  // 8b. An empty cruise fan keeps its coverage while held at normal or low power.
+  for (const uint32_t cadence : {1U, 5U}) {
+    resetFixture(); clearPath(); beginRouteHeading();
+    uint32_t previous[FrontRangeSweep::SECTOR_COUNT] = {};
+    uint32_t worst = 0, measured = 0, ready = 0;
+    const uint32_t start = fakeNow;
+    tof.beforeRead = [&]() {
+      const long index = lroundf((tofBearing() + 70) / 10.0f);
+      if (index < (long)FrontRangeSweep::CRUISE_FIRST || index > (long)FrontRangeSweep::CRUISE_LAST) return;
+      if (previous[index] && fakeNow - previous[index] > 100) { worst = std::max(worst, fakeNow - previous[index]); ++measured; }
+      previous[index] = fakeNow;
     };
-    uint32_t worstDriving = 0, worstHeld = 0;
-    const double driving = forwardGaps(true, &worstDriving);
-    const double held = forwardGaps(false, &worstHeld);
-    std::printf("INFO forward bearing re-read every %.0f ms driving (worst %lu), %.0f ms held (worst %lu)\n",
-                driving, (unsigned long)worstDriving, held, (unsigned long)worstHeld);
-    check(driving <= 160.0 && worstDriving <= 250 && held <= 260.0 && worstHeld <= 400 &&
-          worstHeld < ULTRASONIC_SAMPLE_MAX_AGE_MS,
-          "the forward bearing stays fresh: ~0.13 s apart driving, ~0.2 s held, never past its age limit");
+    while (fakeNow - start < 5000) {
+      serviceFrontRange();
+      if (frontRangeCoverageFresh() && !ready) ready = fakeNow;
+      if (ready && !frontRangeCoverageFresh()) break;
+      delay(cadence);
+    }
+    tof.beforeRead = nullptr;
+    std::printf("INFO cruise cadence %lu ms, full coverage after %lu ms, worst revisit %lu ms\n",
+                (unsigned long)cadence, (unsigned long)(ready - start), (unsigned long)worst);
+    check(ready && fakeNow - start >= 5000 && measured >= 50 && worst < FrontRangeSweep::CRUISE_FRESH_MS,
+          "each cruise bearing stays fresh across reversals at moving and held service rates");
   }
 
   // 9. Buzzer: a beep every 1.2 s while driving, two chirps while held, sparse in
@@ -352,7 +310,7 @@ int main() {
     tickHook = [&]() {
       const bool blocked = fakeNow - started < 15000;
       feed.tick(blocked ? "STOP" : "GO");
-      answerPing(7000);
+      tofReads(0);
       sawHolding = sawHolding || currentBuzzerPattern() == BuzzerPattern::HOLDING;
       sawLowPattern = sawLowPattern || currentBuzzerPattern() == BuzzerPattern::LOW_POWER;
       if (lowPowerHoldActive() && lowAt == 0) lowAt = fakeNow;
@@ -381,7 +339,7 @@ int main() {
   {
     resetFixture(); clearPath(); beginRouteHeading(); ESP_Serial.tx.clear();
     PathFeed feed;
-    tickHook = [&]() { feed.tick("GO"); answerPing(7000); };
+    tickHook = [&]() { feed.tick("GO"); tofReads(0); };
     const bool ok = safeMoveDistance(20000, false, true);
     for (int i = 0; i < 30; ++i) { delay(10); pollESP(); }
     tickHook = nullptr;

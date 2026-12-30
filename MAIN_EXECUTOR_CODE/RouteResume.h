@@ -38,7 +38,7 @@ enum class RouteOp : uint8_t { BUMPS, STRAIGHT, LONG_HALLWAY, TURN_LEFT, TURN_RI
 // a long straight wall out of its LiDAR holds; a turn skips the wall alignment.
 // WALL_AHEAD_*: the station wall is ahead of the sonar when the step is driven
 // forward along the route (FWD) or on the way back of a reverse run (REV), so a
-// sonar echo from it is expected (SonarSweep.h, STATION_PARK_GAP_CM).
+// sonar echo from it is expected (FrontRangeSweep.h, STATION_PARK_GAP_CM).
 static constexpr uint8_t STEP_STATION = 0x01;
 static constexpr uint8_t STEP_WALL_AHEAD_FWD = 0x02;
 static constexpr uint8_t STEP_WALL_AHEAD_REV = 0x04;

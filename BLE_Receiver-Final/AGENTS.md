@@ -1,42 +1,42 @@
 # MCU Flasher Project Instructions
 
-## Project and Live Hardware State
+## Arduino C++ sketch
 
-- The project root is the directory containing this `AGENTS.md`. Use project-relative paths so this project can move between computers.
-- Hardware selection and connection details change at runtime. When asked, use the current MCU Flasher GUI state. If it is unavailable, read `.mcu_flasher_build_cache/project_state.json` (read-only) and report only what that saved state says. If the file or requested value is absent, say the state is unavailable; never infer a board or port from project files.
-- Do not treat board, port, baud-rate, upload-speed, absolute-path, or source-file values from older generated instructions as current.
+- The main sketch is `<folder name>.ino` with one top-level `setup()` and one `loop()`. In a temporary
+  Ghost Sketch, keep the existing `.ino` entry point. MCU Flasher aligns its name with the folder on Save.
+- Edit related root `.ino`, `.cpp`, `.c`, `.h` and `.hpp` files when needed. Preserve the main entry point
+  and keep Arduino libraries compatible with the selected board and framework.
+- Edit root text notes when the user asks for them.
 
-## EXECUTION SEQUENCE
+## Board and connection
 
-### 1STEP 1: Hardware & Board Questions
-- Use current GUI state or inspect `.mcu_flasher_build_cache/project_state.json` (read-only). If it reports `hardware.mcu_connected` as false or `hardware.port` as null, say no microcontroller is connected. If it reports `hardware.board_selected` as false or `hardware.board_name` as null, say no board is selected.
-- Never inspect `platformio.ini`, scan hardware package folders, or guess board selection.
+Use the current MCU Flasher GUI when it is available. Otherwise read `.mcu_flasher_build_cache/project_state.json` once,
+read-only, for the active project. Report saved values as saved state. If the file or a requested value is
+missing, say it is unavailable. If `hardware.board_selected` is false or `hardware.board_name` is null,
+say no board is selected. If `hardware.mcu_connected` is false or `hardware.port` is null, say no MCU is
+connected. Never infer a target from `platformio.ini`, installed packages, a filename or an older reply.
 
-### 2STEP 2: Read & Edit ONLY Main Sketch Files at Root
-- For firmware work, use only primary sketch source files at this project's root:
-  - `*.ino` (Main Arduino sketch file at root)
-  - `*.h` / `*.hpp` (C/C++ header files at root)
-  - `*.cpp` / `*.c` (C/C++ source code files at root)
-  - `NOTE.txt` / `*.txt` (Notes & project documentation files created for the user)
-- Do NOT search, traverse, or inspect parent directories or external sibling folders.
-- Do NOT create nested source directories or submodules unless explicitly requested.
+## Build and diagnose
 
-### 3STEP 3: Check Notifications & History When Troubleshooting
-- If the user asks about a compilation error, upload failure, or reset issue, read `.mcu_flasher_build_cache/dbs_notif.json` (read-only) to see:
-  - Recent compiler errors, missing library warnings, and toolchain logs
-  - Upload status, device connect/disconnect logs, and library installations.
+Select the exact board and framework in **Controls** for **Compile**. **Upload** uses the selected
+target's transport and needs the corresponding connection. Use **Build Console** for file and line diagnostics
+and upload results. Use **Serial Monitor** for behavior after a successful upload.
+The user runs Compile, Upload and Reset in MCU Flasher. Keep assistant work on source edits and diagnosis.
 
-### 4STEP 4: Strict No-Touch on Build & Cache Files
-- Files inside `.mcu_flasher_build_cache/` are internal build inputs, backups, and PlatformIO toolchain data.
-- **NEVER** edit, modify, rename, or delete files inside `.mcu_flasher_build_cache/`, `.pio/`, `.vscode/`, `.clangd/`, or `.opencode/`.
+For a reported Compile, Upload or Reset issue, use the latest **Build Console** output or
+`.mcu_flasher_build_cache/dbs_notif.json` (read-only). Check that the log is from the current attempt before changing source.
+Use `.mcu_flasher_build_cache/.mcu_ai_edits/M-D-YY/sessionN/editN.txt` only when asked to recover or compare an AI edit. Read the
+requested copy and leave the backup intact. Never read `.mcu_flasher_build_cache/.mcu_ai_edits/.state`. The user can revert from **AI Changes**.
 
-### 5AI Edit Backup & Recovery
-- Backup root: `.mcu_flasher_build_cache/.mcu_ai_edits` (relative to the project root).
-- Folder layout: `M-D-YY/sessionN/editN.txt`. Each edit file contains exact BEFORE, AI/AFTER, current-applied, and Undo-target copies.
-- The hidden `.mcu_flasher_build_cache/.mcu_ai_edits` folder travels with this sketch project across drives and computers.
-- Treat the backup tree as READ-ONLY. Never modify, rename, or delete backup files.
-- Never read or edit `.mcu_flasher_build_cache/.mcu_ai_edits/.state`; it is application journal data.
-- When the user explicitly asks to recover or compare an earlier AI edit, locate the matching project/file entry and restore only the requested content section.
+## Project boundaries
+
+Keep edits at the sketch root. Use project-relative paths. Leave parent and sibling projects alone.
+Keep `.mcu_flasher_build_cache/`, `.pio/`, `.venv/`, `.venv-previous-*/`, `.vscode/`, `.clangd/`, `.opencode/`,
+`.claude/` and `.agents/` under application or tool ownership. Use only the documented read-only state,
+notifications and recovery files when the task needs them.
+
+Use `sketch-workflow` for editing and troubleshooting, `mcu-sketch-target` for board and wiring decisions,
+and `serial-monitor-output` for diagnostic output and monitor input.
 
 ---
-*Generated automatically by MCU Flash GUI for OpenCode and compatible coding assistants. Paths are project-relative; hardware state is read at runtime.*
+*Generated automatically by MCU Flash GUI for this sketch's coding assistants.*

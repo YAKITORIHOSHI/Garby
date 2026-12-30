@@ -17,6 +17,7 @@
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.cpp"
 #include "../../MAIN_EXECUTOR_CODE/pointsRun.ino"
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.ino"
+#include "tof_fixture.h"
 #include "hallway_sim.h"
 #include <climits>
 #include <functional>
@@ -51,7 +52,7 @@ static void freshRobot() {
   uartRxBuffer = ""; ESP_Serial.rx.clear(); ESP_Serial.tx.clear();
   uartDiscardUntilNewline = uartCarriageReturnSeen = false;
   frontObstacleLatched = frontEmergencyActive = false;
-  sonarSweep.reset(); ultrasonicPingInFlight = false;
+  resetTofFixture();
   plant = hallway_sim::Plant();
   plant.attach(&wheelA, &wheelB, &ESP_Serial.rx);
   plant.backing = &backingActive;
@@ -230,8 +231,8 @@ static void checkContinueMidTurnAndRelease() {
         "a second emergency stop during the continued route can be continued again");
   const std::string released = operatorAction("RELEASE");
   check(sent("[OP ACK:" + released + ":RELEASE]") && garbyState == GarbyState::IDLE &&
-        operatorManualStartRequired && lastOpStatus().find(":RESUME=0:") != std::string::npos,
-        "Release still ends the route at IDLE and needs a fresh deliberate start");
+        shouldStop && lastOpStatus().find(":RESUME=0:") != std::string::npos,
+        "Release still ends the route at IDLE, held, with nothing left to continue");
   operatorAction("ESTOP");
   runLoopUntil(stoppedAtIdle, 2000);
   const std::string nothing = operatorAction("CONTINUE");

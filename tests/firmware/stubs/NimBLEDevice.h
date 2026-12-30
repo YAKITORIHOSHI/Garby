@@ -26,7 +26,7 @@ class NimBLECharacteristic {
 };
 namespace NIMBLE_PROPERTY {constexpr int WRITE=1,WRITE_NR=2,READ=4,NOTIFY=8;}
 class NimBLEService {public: NimBLECharacteristic* createCharacteristic(const char*,int){return new NimBLECharacteristic;} };
-class NimBLEServer {public: bool autoAdvertise=false; int paramUpdates=0,disconnects=0; void updateConnParams(uint16_t,int,int,int,int){paramUpdates++;} void advertiseOnDisconnect(bool enable){autoAdvertise=enable;} void disconnect(uint16_t){disconnects++;} void setCallbacks(NimBLEServerCallbacks*){} NimBLEService* createService(const char*){return new NimBLEService;} };
+class NimBLEServer {public: bool autoAdvertise=false; int paramUpdates=0,disconnects=0; uint16_t peerMtu=23; uint16_t getPeerMTU(uint16_t) const {return peerMtu;} void updateConnParams(uint16_t,int,int,int,int){paramUpdates++;} void advertiseOnDisconnect(bool enable){autoAdvertise=enable;} void disconnect(uint16_t){disconnects++;} void setCallbacks(NimBLEServerCallbacks*){} NimBLEService* createService(const char*){return new NimBLEService;} };
 class NimBLEUUID {public: explicit NimBLEUUID(const char*){} };
 class NimBLEAdvertisementData {public: void setFlags(int){} void setCompleteServices(NimBLEUUID){} void setName(const char*){} };
 class NimBLEAdvertising {public: bool advertising=false,scanResponse=false; void enableScanResponse(bool enabled){scanResponse=enabled;} bool isAdvertising(){return advertising;} void addServiceUUID(const char*){} void setMinInterval(int){} void setMaxInterval(int){} void setAdvertisementData(NimBLEAdvertisementData){} void setScanResponseData(NimBLEAdvertisementData){} };

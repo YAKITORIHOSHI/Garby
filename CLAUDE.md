@@ -7,7 +7,140 @@ Active sources: `RasPi/final_w_serial.py` and its helpers, `BLE_Receiver-Final/`
 `RasPi/`, `BLE_Receiver-Final/` and `MAIN_EXECUTOR_CODE/` hold only deployable files; tests,
 the Pi simulator and bench sketches are in `tests/` (`tests/pi`, `tests/firmware`, `tests/sketches`).
 `WebConnect-GarbyController` is not production.
-Newest findings: `docs/ghost-rear-bumps-2026-11-21.md` (owner: a green map dot with nothing
+The boot service (`garby-bridge.service`) runs `RasPi/` straight from this tree: an edit there is
+live at the service's next start, so build multi-step changes in `~/garby-work/<task>/` first.
+Newest findings: `docs/side-tilt-2026-12-24.md` (owner, 2026-12-24, on Dec 5's `STEPNUDGE` run: still
+people and things at the side stop GARBY, the ToF sweep "not accurate", "a random dot floating" on the map,
+"depending on tilt of garby ... adjust its nudge intensity", off to the Collection area again after a
+return, parking there "far again from the wall", the phone's LiDAR warning while the map was fine. Now:
+LiDAR outline 44 cm and 5 cm beside it for still things (movers 10); a ToF shot counts 2.5 degrees around
+its bearing (was 7), the servo lag is measured at rest, thin runs are judged at their edge and the 20 cm
+overhang needs thin returns on both sides; the look uses 8 x 8 at 130 deg/s and a full-window second look
+when it misses what held GARBY; returns of 0.5-1.5 MCPS within 80 cm count when neighbours agree (the
+school's thin armchair foot: bench check open, `[TOF SEES ..]`); a lone 1-2 ray LiDAR dot within 2 m must be
+solid or proven by travel; the inner wheel slows by up to 60% with the tilt, 90 cm lookahead, 6-degree limit,
+spin back in place beyond 20 degrees while driving; parking looks again at rest and finishes the gap; the Pi
+keeps `binToEmpty` until the bin was seen emptied for 10 s; `trip.stepsCm` and `launcher.boards` for the phone.
+A scan of Dec 24 suggests the rear edge is ~8 cm behind the LiDAR, not 22: the owner must measure it. Executor
++ Pi `SIDETILT-20261224`, **MCU upload: Executor only** + RasPi/ + APK, not flashed;
+`artifacts/side-tilt-2026-12-24/VERIFICATION.md`. The app (repository Garby-Mobile-App, versionCode 10) has the
+tabs Home, Status, Map, Help and Developer, updates itself from its release and signs out at 5:00), then
+`docs/posture-park-2026-12-05.md` (owner, 2026-12-05 night, after the 17:36-17:43
+STEPNUDGE run: the nudge "goes sideways first", "Maintain the posture", "a little zigzag ...
+looping and goes sideways again and again", Collection parking "far from the wall again", a run
+to the Collection area by itself after Return to Base, a trash bin at the side stops GARBY "time
+to time". The FUSE lines swung y +22/-12 cm with `ctr` pinned at +-4: with both sides vetoed
+(Pi door-leaf bit left, a bin latched right) the executor did not steer at all and held 5 deg
+toward a wall, and each flicker of the door-leaf bit took a new 10 cm step. The squaring timed
+out after `CORRECTING err=-1.50` (a person behind) and dropped the wall: blind 8200 steps. The
+bin read 64 cm (90) and nobody emptied it, so the return re-armed the run. The bin reached ~1 cm
+into a centred body's path. Now: a veto limits the steering target to parallel, both vetoes hold
+parallel; the Pi's edge bit keeps its side near for 120 cm and gives one step, further steps need
+a low return beside the path, both sides near keep the step; after a clear look unexplained
+returns lose the 7-deg allowance for 120 cm; the squaring's last measured wall sets the backing;
+a completed return holds automatic runs until the bin is emptied (`SENT_BACK`, new text). Left
+for the owner: a still object reaching into the path (or one the look cannot see) holds GARBY;
+options in the doc. Executor + Pi `POSTURE-20261205`, **MCU upload: Executor only** + RasPi/,
+executor flashed Dec 5 19:12 and never driven; `artifacts/posture-park-2026-12-05/VERIFICATION.md`), then
+`docs/step-nudge-2026-12-05.md` (owner, 2026-12-05 evening: the ToF nudge's
+turn "going to the wall", "Nudge away just a little - tilt to run straight forward - Nudge away
+just a little again if needed", a person seated 0.35 m beside must not stop GARBY, and the body is
+44 cm wide ("the whole robot below along with its chasis"). The 15:13 run on SIDEPASS had a wrong
+S3 boot bias (-0.56 deg/s, executor drift clamp 0.2). The 15-degree route window turned the walls
+away during a minute's hold, the respin spun 65.6 and 20 degrees toward a wall, and a vetoed side
+blocked the way back to parallel. Now: drift up to 1 deg/s, the window follows the tracked axis,
+the respin and the map use `parallelHeading()`, and a veto stops only past parallel. The nudge
+steps 10 cm at a time at 4 degrees, up to 30 cm, and steps again once straight. The ToF
+corridor/parking use 22 cm half-width; the Pi's LiDAR outline stays 60 until a self-return scan.
+`shape()` moves returns for travel and needs witnesses within 20 degrees; a thin run is judged at
+its centre. Seated 35 cm: 99/108 holds -> 0/108. Executor + Pi `STEPNUDGE-20261205`, **MCU
+upload: Executor only** + RasPi/, not flashed (the robot runs SIDEPASS since 15:05:55);
+`artifacts/step-nudge-2026-12-05/VERIFICATION.md`), then
+`docs/side-pass-2026-12-05.md` (owner, 2026-12-05: a person "0.5m away at the
+side" stopped GARBY, a 45-degree hand tilt "does not actually nudging", Reverse to start "was working
+before but not anymore", "so slow": the 13:10 run spent 114 of 259 s on the long hallway held, ~90 by
+the ToF, five looks in 35 s; the thin overhang is judged at the shot's bearing, the look map reaches
+90 cm, after a clear look thin returns use the body corridor for 120 cm unless on both sides,
+`[TOF LOOK ..]` log; a straight starting/resuming >20 deg off route spins back in place; turn walls may
+move a turn by 14% (25 deg on the 180 turn-around: the S3 gyro reads ~10% high, `GYRO_SCALE` is the
+follow-up); MAX_SPEED 8000 / CAUTION 5000 = 54 / 34 cm/s at the floor's 147 steps/cm (6160 was
+42 cm/s); executor + Pi `SIDEPASS-20261205`, S3 stays TOFFIX, **MCU upload: Executor only** +
+RasPi/, not flashed; `artifacts/side-pass-2026-12-05/VERIFICATION.md`), then
+`docs/tof-map-2026-12-04.md` (owner, 2026-12-04: nudge away from still things close
+to GARBY (door leaf, armchair, a person beside it), "when stopped then read the area", "map the
+object using the ToF", cards whose width "suddenly goes lower": the Dec 3 17:41 LiDAR holds were all
+on the path; the ToF thin rule (58 cm from the centre line) held for feet beside it and never
+cleared; now the look: held 1.5 s at rest on the long hallway, 4 x 4 window, two passes at 90 deg/s,
+posts <= 15 cm, seat between posts across the path <= 90 cm, moving = second pass new by 8 cm (not
+within 6 deg of the ends: a still foot there looked forever); clear -> a 24-point odometry map that
+explains route shots (no overhang), holds mapped points in the corridor (60 cm, released beyond 72),
+keeps the nudge on until the rear passes; `[TOFM:1:..]` -> `frontRange.o` -> cyan squares;
+`CONFIRMING_CLEARANCE` instead of a blip of LOCAL_OBSTACLE; phone `motionHold` settles 1 s; Controls
+cards fill the width; executor + Pi `TOFMAP-20261204`, S3 stays TOFFIX, **MCU upload: Executor
+only** + RasPi/ + APK, executor flashed Dec 5 12:26 (bridge log); the app was built and tested here with the Nov 30 toolchain;
+`artifacts/tof-map-2026-12-04/VERIFICATION.md`), then
+`docs/tof-fix-2026-12-03.md` (owner, 2026-12-03, testing TOFSWEEP: "No usable
+front reading" and routes held at "Checking low front clearance" with nothing ahead: Short mode
+reaches ~1.3 m and `OutOfBounds`/`WrapTarget`/`SignalFail` shots read as unknown and erased
+sector readings; now no target, `SigmaFail` holds < 72 cm, unknown to 1.3 m, empty beyond, an
+unknown shot keeps the last usable reading; ToF map card below the LiDAR map; "ToF + servo"
+switch/toggle names; Developer sweep only while the emergency stop is latched (Release ends it);
+bin full at 90 cm (clear 95; empty bin read 91-98 cm, ~1 cm margin); a qualified threshold at
+Base releases a stop latched before the alarm (`release_stop_for_threshold`, executor reports
+EMERGENCY_STOP last; a stop pressed during the alarm stays); S3 MTU-sized notifications end
+INSUFFICIENT_RESOURCE write refusals; ClockWatch 0.25 s steps + scan high-water rebase (timesyncd
+sub-2 s steps dropped scans); one WARNING/INFO per cloud outage (4G hotspot ~10% loss); the
+16:09:49 stale stop was a maintenance `find /`; all three parts `TOFFIX-20261203`, **MCU
+upload: Both** + RasPi/ + APK, on both boards from 17:38 Dec 3 (the log's build lines);
+`artifacts/tof-fix-2026-12-03/VERIFICATION.md`), then
+`docs/tof-sweep-2026-12-03.md` (owner, 2026-12-03: the VL53L1X sweep was
+slow because it stopped at every bearing (a servo frame + 2 ms/deg, then one 20 ms single shot:
+16.7 readings/s, 1.2 s to revisit an end bearing); now the servo (0-1023 written through
+`map(pos, 0, 1023, 0, 180)`) sweeps without stopping at 250 deg/s and the sensor ranges back to
+back (50/s), each result at the mid-shot bearing less `SERVO_LAG_MS` 30 (estimate), late reads
+dropped; routes +-60 (holds +-50), survey +-70, Developer +-64; a <= 15 cm foreground run is a
+leg/foot (`THIN`, corridor +20 cm, `LOCAL_THIN`), bins keep the body corridor, the leaving
+straight's still far wall holds only within 25 cm; Pi door leaves (straight, 45-120 cm, >= 15 deg
+off axis) set the `E` nudge bit from 250 cm ahead and are violet map squares (kind 4; app in the
+independent checkout `~/garby-work/tof-sweep-2026-12-03/Garby-Mobile-App`, which also carries
+Dec 2's Map profile); Pi and executor `TOFSWEEP-20261203B` retain the wider thin hold through
+a missed width reading. S3 uses `TOFSWEEP-20261203`. Both uploads are pending.
+See `artifacts/tof-sweep-resume-2026-12-03/VERIFICATION.md`), then Codex's
+`docs/route-optical-sweep-2026-12-02.md` and `docs/optical-surface-sweep-2026-12-01.md`, then
+`docs/threshold-hold-2026-11-27.md` (owner, 2026-11-27: gas, bin level
+and weight each need 10 s at threshold before automatic dispatch. The Pi qualifies gas
+on fresh UART reports after warm-up and confirms the bin level on three-second echo checks.
+The executor times weight on HX711 conversion acquisition. `SENSOR` carries independent
+`Q=<bin><gas>` flags through the existing bridge. A qualified source sounds the 4 s
+warning and can dispatch from armed idle at Base. Pi + executor `HOLD10-20261127`,
+**MCU upload: Executor only**. See `artifacts/threshold-hold-2026-11-27/VERIFICATION.md`), then
+`docs/startup-safety-2026-11-27.md` (owner: check "the preparation and startup for
+each one of every components for safety measures ... logging or any cause of the power pull":
+USB over-current trips of the Pi 5's shared USB limit, with the LiDAR and the CH340 gas board on the
+weaker supply, were only in the kernel journal; now `power_watch.py` logs supply, limit and every
+trip, and the LiDAR waits 30-120 s after a trip instead of re-tripping every 2 s; `run_record.py`
+names a run lost to a power cut; the Pi has no clock battery (clock 69 min slow until NTP at
+18:06): phone requests other than ESTOP wait for the network time (`clock_state.py`; a Go/Return
+tapped while off could pass as fresh), the cloud waits up to 90 s (no `invalid_grant` ERRORs), and
+the stale-scan ERROR at a clock step is INFO; gas counts 180 s after each sensor port open (cold MQ
+heaters); no automatic run for 60 s after the Pi starts or `[MCU READY]`; `startup_report.py`
+logs part readiness, firmware vs the sketches and brownout/crash restarts; executor sends
+`[EXECUTOR BOOT:FW=..:RESET=..:UP_S=..]`, lets the HX711 settle 500 ms before its zero (the zero
+came from unsettled conversions) and drives STEP low first; Pi + executor `STARTUP-20261127`,
+**MCU upload: Executor only**, not flashed; bridge unchanged;
+`artifacts/startup-safety-2026-11-27/VERIFICATION.md`), then
+`docs/threshold-buzzer-2026-11-25.md` (owner: no buzzer at the load, gas or bin
+thresholds, and "bypass release stop and all and run all by itself": the executor had no alarm at
+all and the Pi sent bin/gas only inside a run offer; now a 4 s alarm in every state, reminders,
+boot beeps, and a threshold starts the outbound run after Release with no Start (Pi `AUTO=1` offer,
+warning first, every motion gate; a latched emergency stop still blocks); scale zero band, stuck
+HX711, `[LOAD ..]` and `bin_alerts.py` log lines; Danger tab allowed when parked without the stop;
+phone reconnect diagnosed only (`RobotAlertWatcher` keeps the shared connection stream subscribed);
+Nov 25 work copy lost at a power-off and replayed Nov 27; Pi + executor `BUZZER-20261125`,
+**MCU upload: Executor only** + RasPi/, not flashed/deployed;
+`artifacts/threshold-buzzer-2026-11-25/VERIFICATION.md`), then Codex's
+`docs/automatic-disposal-2026-11-23.md` and `docs/verification/2026-11-25-*`, then
+`docs/ghost-rear-bumps-2026-11-21.md` (owner: a green map dot with nothing
 there, "a window reflection": the 15:28-15:32 floor log held the long hallway on FRONT stops of ONE
 ray; `RasPi/scan_speckle.py` leaves out a 1-return segment until the 2 scans before agree (2-return:
 1 scan) after the robot's `[DRIVE]` motion, NaN for every consumer and both maps; rear movers

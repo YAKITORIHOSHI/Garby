@@ -159,9 +159,9 @@ class RouteLeg:
             text += " · station step, station walls ignored"
         kind = self.movers_only
         if kind == "leave":
-            text += " · leaving: only moving objects (and anything right at the front) hold it"
+            text += " · leaving: LiDAR checks moving objects and near-front returns"
             if self.to_centre:
-                text += "; stops at the LiDAR's hallway centre"
+                text += " · ToF checks low obstacles on the way to the hallway centre"
         elif kind == "turn":
             text += " · turn: only the spin circle and moving objects hold it"
         elif kind == "back":

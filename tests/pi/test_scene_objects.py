@@ -11,7 +11,7 @@ import unittest
 from hallway_geometry import ChassisGeometry, analyze_hallway
 from motion_tracker import MotionAssessment, TrackView
 from scan_frame import build_scan_frame
-from scene_objects import (CAUTION_CONFIRM_SCANS, SceneAssessment, SceneMonitor,
+from scene_objects import (CAUTION_CONFIRM_SCANS, DOOR_HOLD_S, SceneAssessment, SceneMonitor,
                            analyze_scene, scene_markers)
 from test_motion_tracker import ANGLE_MIN, RANGE_MAX_M, STEP, Hallway
 
@@ -188,6 +188,58 @@ class RealRecordingTest(unittest.TestCase):
         scene, _ = scene_of(world)
         self.assertEqual(len(scene.standing()), 1)
         self.assertIsNone(scene.caution_object(GEOMETRY))
+
+
+class DoorTest(unittest.TestCase):
+    """A leaf swung open into the hallway (owner, 2026-12-03; EacHallway.jpeg)."""
+
+    def test_the_left_leaf_is_a_door_with_its_edge_bit_from_250_cm_until_passed(self):
+        for robot_x, bit in ((600.0, 0), (700.0, 1), (800.0, 1), (900.0, 1), (1100.0, 0)):
+            with self.subTest(robot_x=robot_x):
+                scene, _ = scene_of(Hallway(), robot_x)
+                if robot_x < 1000.0:
+                    self.assertEqual([o.kind for o in scene.standing()], ["door"])
+                self.assertEqual(scene.door_edges(GEOMETRY), bit)
+
+    def test_a_leaf_on_the_right_wall_sets_the_right_bit(self):
+        world = clear_world()
+        world.leaf = ((900.0, -95.0), (964.0, -31.0))
+        scene, _ = scene_of(world, 750.0)
+        self.assertEqual([o.kind for o in scene.standing()], ["door"])
+        self.assertEqual(scene.door_edges(GEOMETRY), 2)
+
+    def test_a_leaf_opened_wide_toward_the_robot_is_a_door(self):
+        world = clear_world()
+        world.leaf = ((964.0, 95.0), (900.0, 20.0))   # free edge first, about 50 degrees
+        scene, _ = scene_of(world, 750.0)
+        self.assertEqual([o.kind for o in scene.standing()], ["door"])
+        self.assertEqual(scene.door_edges(GEOMETRY), 1)
+
+    def test_a_bin_against_the_wall_and_a_post_are_not_doors(self):
+        for y, radius in ((72.0, 20.0), (60.0, 25.0)):
+            with self.subTest(y=y, radius=radius):
+                world = clear_world()
+                world.add_person(300.0, y, 0.0, 0.0, radius=radius)
+                scene, _ = scene_of(world)
+                self.assertTrue(scene.objects)
+                self.assertNotIn("door", [o.kind for o in scene.objects])
+                self.assertEqual(scene.door_edges(GEOMETRY), 0)
+
+    def test_the_door_bit_outlasts_a_missed_scan_by_the_hold_only(self):
+        monitor = SceneMonitor(GEOMETRY, clock=lambda: 0.0)
+        door, _ = scene_of(Hallway(), 750.0)
+        monitor.update(door, now=10.0)
+        self.assertEqual(monitor.door_edges(10.0), 1)
+        monitor.update(SceneAssessment(), now=10.0 + DOOR_HOLD_S - 0.1)
+        self.assertEqual(monitor.door_edges(10.0 + DOOR_HOLD_S - 0.1), 1)
+        self.assertEqual(monitor.door_edges(10.0 + DOOR_HOLD_S + 0.1), 0)
+        monitor.update(door, now=20.0)
+        monitor.reset()
+        self.assertEqual(monitor.door_edges(20.0), 0)
+
+    def test_a_door_is_marked_as_a_door(self):
+        scene, _ = scene_of(Hallway(), 750.0)
+        self.assertEqual([m[2] for m in scene_markers(scene, MotionAssessment())], ["door"])
 
 
 class SceneMonitorTest(unittest.TestCase):

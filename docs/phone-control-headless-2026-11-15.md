@@ -67,7 +67,7 @@ is `firebase_control_loop` in `final_w_serial.py`.
 | `commands/operator` | app, then Pi | `{version: 1, requestId (32 hex), requestedAt (server time), requestedBy (uid), action, status}`; the Pi moves `status` from `pending` to `claimed` and then `accepted`, `failed` or `unconfirmed`, with `reason` |
 | `operator` | Pi | the mirror of the Controls tab: stop latched/confirmed, what is allowed (`canRelease`, `canContinue`, `canReverse`, `canReset`, `canConfigure`), sonar, read-only, robot state, hold reason, zones, route step, people and objects in view, `launcher {mode, startedAt, software}`, `updatedAt` |
 | `commands/map` | app | `{leaseAt (server time), by}`, renewed every 20 s while the map is open |
-| `map/frame` | Pi | `{v, seq, at, ageMs, d, m, z, p, hold, wl, wr, h}`: `d` = 360 distances in cm (16 bit, base64, index 0 ahead, counter-clockwise), `m` = markers `[forward cm, left cm, kind, vx, vy]` (kind 1 likely person, 2 moving, 3 object) |
+| `map/frame` | Pi | `{v, seq, at, ageMs, d, m, z, p, hold, wl, wr, h}`: `d` = 360 distances in cm (16 bit, base64, index 0 ahead, counter-clockwise), `m` = markers `[forward cm, left cm, kind, vx, vy]` (kind 1 likely person, 2 moving, 3 object, 4 open door leaf since 2026-12-03) |
 
 Rules the Pi keeps:
 

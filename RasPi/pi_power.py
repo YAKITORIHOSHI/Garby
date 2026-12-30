@@ -1,4 +1,4 @@
-"""Shut down or reboot the Raspberry Pi alone, from the phone's Danger tab (2026-11-18).
+"""Shut down or reboot the Raspberry Pi alone, from the phone (2026-11-18).
 
 The owner: "Danger TAB: Consist of ShutDown RasPi and Reboot RasPi -> 'sudo systemctl'".
 
@@ -8,9 +8,10 @@ The owner: "Danger TAB: Consist of ShutDown RasPi and Reboot RasPi -> 'sudo syst
 * ``permitted()`` reads sudo's own listing (``sudo -n -l``) for a password-free root rule
   naming that command, without running anything, so the phone hears "not set up" instead of
   a request that silently did nothing.
-* The gate is ``OperatorControl.pi_power_request``: the emergency stop latched, and confirmed
-  by the controllers whenever they are connected. The motor controllers and the bin sensor
-  board are not restarted; ``[OP:<id>:REBOOT]`` remains the coordinated restart of all three.
+* The gate is ``OperatorControl.pi_power_request``: GARBY parked by the controllers' own fresh
+  report (since 2026-11-25), or the emergency stop latched and confirmed by them whenever they
+  are connected. The motor controllers and the bin sensor board are not restarted;
+  ``[OP:<id>:REBOOT]`` remains the coordinated restart of all three.
 """
 import os
 import re

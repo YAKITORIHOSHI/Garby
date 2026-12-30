@@ -184,11 +184,19 @@ class ZoneTests(unittest.TestCase):
         return hg.analyze_hallway(ranges, angle_min=-math.pi, angle_increment=step,
                                   range_min=0.1, range_max=8.0)
 
-    def test_front_box_covers_the_swept_corridor_edge(self):
-        # 30 deg off the nose at 69 cm: outside the 60 cm diagonal sector limit,
-        # but inside the 60 cm chassis width plus its 10 cm margin.
-        self.assertTrue(self.points((60.0, 35.0)).front_stop)
-        self.assertFalse(self.points((60.0, 45.0)).front_stop)
+    def test_front_box_is_the_44_cm_body_and_5_cm_each_side(self):
+        # Outside the 60 cm diagonal sector limit, so only the box holds here.
+        self.assertTrue(self.points((60.0, 26.5)).front_stop)
+        self.assertFalse(self.points((60.0, 27.5)).front_stop)
+
+    def test_something_5_to_10_cm_beside_the_body_is_passed_at_caution_speed(self):
+        # 2026-12-24: 28 and 31 cm from the centre line held GARBY on Dec 5 (17:38:17, 17:40:02).
+        for x in (40.0, 60.0, 90.0, 130.0):
+            for y in (28.0, -31.0):
+                result = self.points((x, y))
+                self.assertEqual((result.front_stop, result.front_slow), (False, True), (x, y))
+            result = self.points((x, 33.0))
+            self.assertEqual((result.front_stop, result.front_slow), (False, False), x)
 
     def test_slow_zone_lies_between_the_stop_and_160_cm(self):
         result = self.points((130.0, 0.0))
@@ -197,15 +205,15 @@ class ZoneTests(unittest.TestCase):
         self.assertFalse(self.points((170.0, 0.0)).front_slow)
 
     def test_side_band_is_two_centimetres_beyond_the_body(self):
-        self.assertTrue(self.points((0.0, 31.0)).side_left)
-        self.assertTrue(self.points((10.0, -32.0)).side_right)
-        self.assertFalse(self.points((0.0, 33.0)).side_left)
+        self.assertTrue(self.points((0.0, 23.0)).side_left)
+        self.assertTrue(self.points((10.0, -23.9)).side_right)
+        self.assertFalse(self.points((0.0, 25.0)).side_left)
 
     def test_turn_sweep_is_split_into_front_and_back_halves(self):
         result = self.points((-40.0, 20.0))  # behind the body, inside the spin circle
         self.assertTrue(result.turn_back)
         self.assertFalse(result.turn_front)
-        result = self.points((35.0, 30.0))
+        result = self.points((32.0, 30.0))
         self.assertTrue(result.turn_front)
 
     def test_returns_inside_the_body_outline_are_self_returns(self):
@@ -216,7 +224,7 @@ class ZoneTests(unittest.TestCase):
         warnings = []
         geometry = hg.geometry_from_environment(
             {"GARBY_CHASSIS_WIDTH_CM": "nan", "GARBY_CHASSIS_FRONT_CM": "40"}, warnings.append)
-        self.assertEqual(geometry.width_cm, 60.0)
+        self.assertEqual(geometry.width_cm, 44.0)
         self.assertEqual(geometry.front_cm, 40.0)
         self.assertEqual(len(warnings), 1)
 
@@ -270,7 +278,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
     def test_side_band_blocks_both_directions_and_is_never_bypassed(self):
         ranges = [2.0] * 360
-        ranges[180 + 90] = 0.31  # 31 cm to the left: 1 cm beyond the 60 cm body
+        ranges[180 + 90] = 0.23  # 23 cm to the left: 1 cm beyond the 44 cm body
         self.runtime.front_disabled.set()
         self.runtime.back_disabled.set()
         try:
@@ -295,7 +303,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         import queue
         node = self.runtime.LidarDistanceReader(None, queue.Queue(maxsize=5))
         ranges = [2.0] * 360
-        ranges[180 + 90] = 0.31
+        ranges[180 + 90] = 0.23
         scan = fixtures.RuntimeTests.scan(ranges)
         with self.assertLogs(self.runtime.logger, level="INFO") as logs:
             node.scan_callback(scan)
@@ -320,11 +328,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.assertTrue(limiter.update((), 11.2))
 
     def test_wall_nearer_than_the_body_is_not_a_hallway_wall(self):
-        # 60 cm body + 2 cm side margin: a "wall" at 31 cm is inside the side-band STOP.
-        self.assertIsNone(hg.analyze_hallway(**world_scan([wall(31.0), wall(-95.0)])).left)
+        # 44 cm body + 2 cm side margin: a "wall" at 23 cm is inside the side-band STOP.
+        self.assertIsNone(hg.analyze_hallway(**world_scan([wall(23.0), wall(-95.0)])).left)
         # Just outside it, a real wall the robot has drifted close to still counts.
-        near = hg.analyze_hallway(**world_scan([wall(36.0), wall(-154.0)], noise_cm=0.5))
-        self.assertAlmostEqual(near.left.distance_cm, 36.0, delta=1.0)
+        near = hg.analyze_hallway(**world_scan([wall(28.0), wall(-162.0)], noise_cm=0.5))
+        self.assertAlmostEqual(near.left.distance_cm, 28.0, delta=1.0)
 
     def test_mailbox_keeps_turn_clear_ordinary_and_anything_else_urgent(self):
         for packet, urgent in (("P:2|F=C|B=C|T=C", False), ("P:3|F=C|B=C|T=O", True),

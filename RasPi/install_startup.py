@@ -11,7 +11,7 @@ started: nothing runs until the next boot or ``sudo systemctl start garby-bridge
 
 The power permission (``garby-power.sudoers``, owner 2026-11-18) lets the robot account run
 ``sudo systemctl poweroff`` and ``sudo systemctl reboot`` without a password, which the phone's
-Danger tab and the coordinated restart use. ``--no-power`` leaves it out.
+power buttons and the coordinated restart use. ``--no-power`` leaves it out.
 
 It also adds the robot account to the ``video`` group (2026-11-18), as the service already
 has, so a monitor started by hand can read the Pi's throttling and input voltage
@@ -134,7 +134,7 @@ def main(argv=None):
     if not args.no_power:
         install_file(build_sudoers(directory, args.user), SUDOERS_PATH, '440', ['visudo', '-cf'])
         print(f'  {args.user} may now run sudo systemctl poweroff / reboot without a password '
-              '(the phone\'s Danger tab).')
+              '(for the phone\'s power buttons).')
     if not args.no_video and add_to_video_group(args.user):
         print(f'  {args.user} joined the video group (from the next login): a monitor started by hand '
               'can read throttling and the input voltage too.')

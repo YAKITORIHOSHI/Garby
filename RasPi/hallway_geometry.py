@@ -39,11 +39,12 @@ from scan_frame import build_scan_frame
 class ChassisGeometry:
     """Chassis outline relative to the LiDAR. Defaults are assumptions.
 
-    The owner gave a 60 cm chassis width on 2026-11-11. The LiDAR-to-edge
-    distances, the LiDAR lateral offset and the rotation centre are NOT
-    measured; the defaults place the LiDAR at the centre of a 60 x 60 cm body.
+    The owner measured the width at 44 cm on 2026-12-05; no recording (Nov 15, 16, 20, Dec 24)
+    has a return of GARBY itself 22-30 cm from the centre line, so the 60 cm of 2026-11-11 only
+    held for things beside it. The LiDAR-to-edge distances, the LiDAR lateral offset and the
+    rotation centre are NOT measured.
     """
-    width_cm: float = 60.0
+    width_cm: float = 44.0
     front_cm: float = 30.0          # LiDAR to the front edge
     # LiDAR to the rear edge: 22 since 2026-11-21, the most the station recording allows (the
     # robot sat with the wall 22.1-22.3 cm behind the LiDAR, 2026-11-14); with the executor's
@@ -51,7 +52,8 @@ class ChassisGeometry:
     rear_cm: float = 22.0
     lidar_y_cm: float = 0.0         # LiDAR lateral offset from the centerline, + = left
     rotation_x_cm: float = 0.0      # spin centre (wheel axle midpoint) ahead of the LiDAR
-    corridor_margin_cm: float = 10.0
+    corridor_margin_cm: float = 10.0    # beside the body: moving things, and the caution speed
+    still_margin_cm: float = 5.0        # beside the body: what stands there holds (2026-12-24)
     side_margin_cm: float = 2.0
     turn_margin_cm: float = 8.0
     front_stop_cm: float = 95.0     # same straight-ahead limit as THRESHOLD_CM, from the LiDAR
@@ -70,6 +72,10 @@ class ChassisGeometry:
         return self.half_width_cm + self.corridor_margin_cm
 
     @property
+    def lane_half_width_cm(self):
+        return self.half_width_cm + self.still_margin_cm
+
+    @property
     def turn_radius_cm(self):
         reach_x = max(self.front_cm - self.rotation_x_cm, self.rear_cm + self.rotation_x_cm)
         return math.hypot(reach_x, self.half_width_cm) + self.turn_margin_cm
@@ -86,8 +92,8 @@ _GEOMETRY_ENV = (
 
 
 def path_nearest_cm(frame, geometry):
-    """Nearest range (cm from the LiDAR) of the returns ahead inside the corridor the
-    body sweeps driving forward (body width + corridor margin), by the
+    """Nearest range (cm from the LiDAR) of the returns ahead inside the lane the
+    body sweeps driving forward (body width + still margin), by the
     nearest valid return. A single return may be a thin obstacle; None with no hits.
 
     The steering's front clearance (CF, 2026-11-19). A hallway wall beside the body
@@ -100,7 +106,7 @@ def path_nearest_cm(frame, geometry):
         return None
     # cos(+/-90 degrees) can leave a tiny positive residue. A return exactly
     # beside the LiDAR belongs to CL/CR, not to clearance in front of the body.
-    ahead = (frame.xs > 1e-6) & (np.abs(frame.ys) <= geometry.corridor_half_width_cm)
+    ahead = (frame.xs > 1e-6) & (np.abs(frame.ys) <= geometry.lane_half_width_cm)
     ranges = frame.rs[ahead]
     if not len(ranges):
         return None
@@ -108,34 +114,41 @@ def path_nearest_cm(frame, geometry):
 
 
 def front_gap_cm(xs, ys, geometry):
-    """Nearest return in the corridor the body sweeps driving forward (body width + corridor
+    """Nearest return in the lane the body sweeps driving forward (body width + still
     margin), measured from the front edge; None with nothing there (HallwayAnalysis.front_gap_cm).
     final_w_serial also takes it from the scan before the station mask (2026-11-20): the
     leaving contact guard must see a far wall that mask leaves out."""
-    ahead = (np.abs(ys) <= geometry.corridor_half_width_cm) & (xs > geometry.front_cm)
+    ahead = (np.abs(ys) <= geometry.lane_half_width_cm) & (xs > geometry.front_cm)
     return round(float(xs[ahead].min() - geometry.front_cm), 1) if bool(np.any(ahead)) else None
 
 
 FRONT_SECTOR_HALF_DEG = 22.5     # bridge_core's FRONT sector: the 45 degrees around ahead
 
 
-def front_diagonal_lane_cm(frame, geometry):
-    """(FRONT_LEFT, FRONT_RIGHT): the nearest range, cm from the LiDAR, of each front
-    diagonal sector's returns (22.5-67.5 degrees off ahead) that lie in the lane the body
-    sweeps driving forward (body width + corridor margin), None for none that side; None
-    for no frame (2026-11-21: the diagonals' stop counts only these)."""
+def front_lane_geometry(frame, geometry):
+    """Nearest in-lane ranges (front, left diagonal, right diagonal) and near-edge sides.
+
+    An off-path return stays outside the body plus still margin. Edge bits
+    describe nearby geometry for steering and never supply clearance.
+    """
     if np is None or frame is None:
-        return None
+        return None, 0
     if not len(frame):
-        return None, None
+        return (None, None, None), 0
     bearing = np.degrees(np.arctan2(frame.ys - geometry.lidar_y_cm, frame.xs))
-    lane = (frame.xs > 1e-6) & (np.abs(frame.ys) <= geometry.corridor_half_width_cm)
-    nearest = []
-    for sign in (1.0, -1.0):
-        side = sign * bearing
-        pick = lane & (side > FRONT_SECTOR_HALF_DEG) & (side <= 3.0 * FRONT_SECTOR_HALF_DEG)
-        nearest.append(round(float(np.min(frame.rs[pick])), 1) if bool(np.any(pick)) else None)
-    return tuple(nearest)
+    lateral = np.abs(frame.ys)
+    width = geometry.lane_half_width_cm
+    lane = (frame.xs > 1e-6) & (lateral <= width)
+    angle = FRONT_SECTOR_HALF_DEG
+    picks = (lane & (np.abs(bearing) <= angle),
+             lane & (bearing > angle) & (bearing <= 3.0 * angle),
+             lane & (bearing < -angle) & (bearing >= -3.0 * angle))
+    distances = tuple(round(float(np.min(frame.rs[pick])), 1) if bool(np.any(pick)) else None
+                      for pick in picks)
+    edge = ((frame.xs > geometry.front_cm) & (frame.xs <= geometry.front_cm + 110.0)
+            & (lateral > width) & (lateral <= width + 20.0))
+    edge_mask = int(np.any(edge & (frame.ys > 0))) | (int(np.any(edge & (frame.ys < 0))) << 1)
+    return distances, edge_mask
 
 
 def front_sector_trip(frame, geometry, limit_cm):
@@ -426,13 +439,15 @@ def analyze_hallway(ranges, *, angle_min, angle_increment, range_min, range_max,
     half = geometry.half_width_cm
     inside = (xs >= -geometry.rear_cm) & (xs <= geometry.front_cm) & (np.abs(ys) <= half)
     outside = ~inside  # a return inside the body outline can only be the robot itself
-    corridor = np.abs(ys) <= geometry.corridor_half_width_cm
     # Ahead of the front edge only: a return beside the body is the side band's
     # business, and the robot does not sweep that spot by driving forward.
-    front_stop = bool(np.any(corridor & (xs > geometry.front_cm)
-                             & (xs <= geometry.front_stop_cm)))
-    front_slow = bool(np.any(corridor & (xs > geometry.front_stop_cm)
-                             & (xs <= geometry.front_slow_cm)))
+    ahead = xs > geometry.front_cm
+    stopping = (ahead & (xs <= geometry.front_stop_cm)
+                & (np.abs(ys) <= geometry.lane_half_width_cm))
+    front_stop = bool(np.any(stopping))
+    # Farther ahead, or 5-10 cm beside the body on the way past: caution speed.
+    front_slow = bool(np.any(ahead & (xs <= geometry.front_slow_cm) & ~stopping
+                             & (np.abs(ys) <= geometry.corridor_half_width_cm)))
     # Side band: from the spin centre to the front edge. Route segments only drive
     # forward, so what lies beside the rear half is left behind (owner, 2026-11-14:
     # the wall at the base spot held every start); a turn's own sweep still covers

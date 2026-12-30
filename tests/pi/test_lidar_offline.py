@@ -48,12 +48,12 @@ class LidarOfflineTests(unittest.TestCase):
         # Angles are in the software frame; verify physical yaw when fitted.
         # A leg stays where it is from scan to scan (2026-11-21): one ray in a new place every
         # scan is what window glare looks like, and is left out (test_lidar_ghosts.py).
-        for angle in (-60, -30, 0, 30, 60):
+        for angle, metres in ((-60, 0.30), (-30, 0.45), (0, 0.45), (30, 0.45), (60, 0.30)):
             with self.subTest(angle=angle):
                 node = self.runtime.LidarDistanceReader(None, None)
                 for _ in range(3):
                     scan = fixtures.RuntimeTests.scan()
-                    scan.ranges[angle + 180] = 0.45
+                    scan.ranges[angle + 180] = metres   # in the lane of the 44 cm body
                     node.scan_callback(scan)
                     self.assertIn('F=O', node.build_status_packets()[0])
 

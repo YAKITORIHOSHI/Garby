@@ -12,6 +12,63 @@ static void runLoop(){settleMpu();loop();}
 static void check(bool ok,const char* label){if(!ok){std::fprintf(stderr,"FAIL %s\n",label);std::exit(1);}std::printf("PASS %s\n",label);}
 static void resetFixture(){fakeNow=10000;resetNavigationState();turnActive=false;turnStateKnown=true;backingActive=false;backStateKnown=true;resetIngressQueues();if(emergencyQueue)xQueueReset(emergencyQueue);operatorStopMarker=0;operatorStopLatched=false;operatorExecutorStopped=false;operatorStopGeneration=0;pendingEmergencyId=pendingReleaseId=pendingRebootId="";operatorRebootScheduled=false;lastEmergencySendMs=0;deviceConnected=true;mcuReady=true;piReady=true;bleBridgeSignalSent=true;bleSessionChanged=false;readyNoticePending=false;mcuBackpressureStopPending=false;mcuUnackedCommands=0;mcuAckPending=mcuAckFault=false;ESP_Serial.tx.clear();}
 static std::string notificationText(){pNotifyChar->flushScheduledNotifications();std::string text;for(const auto& frame:pNotifyChar->notifications)text+=frame.substr(1);return text;}
+
+static void checkFrontRangeMapRelay() {
+  const char* first = "[TM:0123abcd]";
+  const char* latest = "[TM:abcd0123]";
+  resetFixture();
+  pNotifyChar->notifications.clear();
+  // The sweep runs only while the emergency stop holds GARBY (owner, 2026-12-03).
+  enqueueBleWrite(first, 13);
+  ingress();
+  handleMcuLine("[TR:0123abcd:g:4000]");
+  check(ESP_Serial.tx.empty() && pNotifyChar->notifications.empty(),
+        "released, GARBY is ready to run: sweep renewals and results do not pass");
+  fakeNow += 20;
+  operatorStopLatched = true;
+  const uint32_t dataAt = lastDataReceived;
+  for (int i = 0; i < 40; ++i) enqueueBleWrite(first, 13);
+  enqueueBleWrite(latest, 13);
+  const char* malformed = "[TM:0123abcD]";
+  enqueueBleWrite(malformed, 13);
+  check(uxQueueMessagesWaiting(controlQueue) == 0 && lastDataReceived == dataAt,
+        "diagnostic renewals do not consume control capacity or refresh link liveness");
+  ingress();
+  check(ESP_Serial.tx == "[TM:abcd0123]\n" && !mcuAckPending && !havePathSeq && stopLatched,
+        "only the last valid renewal is relayed without altering path or UART ACK state");
+  ESP_Serial.tx.clear();
+  enqueueBleWrite(first, 13);
+  fakeNow += 251;
+  ingress();
+  enqueueBleWrite(first, 13);
+  ++connectionSession;
+  ingress();
+  check(ESP_Serial.tx.empty(), "stale and prior-session renewals are discarded");
+
+  pNotifyChar->notifications.clear();
+  handleMcuLine("[TR:0123abcd:8:4001]");
+  handleMcuLine("[TR:0123abcd:8:00]");
+  handleMcuLine("[TR:0123abcd:x:800]");
+  check(pNotifyChar->notifications.empty(), "out-of-range and malformed results are rejected");
+  handleMcuLine("[TR:0123abcd:g:4000]");
+  handleMcuLine("[TR:0123abcd:9:900]");
+  fakeNow += 48;
+  handleMcuLine("[TR:0123abcd:w:600]");
+  fakeNow += 48;
+  handleMcuLine("[TR:0123abcd:f:590]");
+  fakeNow += 18;
+  handleMcuLine("[TR:0123abcd:v:585]");
+  check(notificationText() == "[TR:0123abcd:g:4000]\n[TR:0123abcd:w:600]\n[TR:0123abcd:f:590]\n[TR:0123abcd:v:585]\n",
+        "the rate limit passes back-to-back 20 ms shots and rejects an immediate burst");
+  operatorStopLatched = false;  // Release: ready to run
+  pNotifyChar->notifications.clear();
+  fakeNow += 48;
+  handleMcuLine("[TR:0123abcd:g:4000]");
+  enqueueBleWrite(first, 13);
+  ingress();
+  check(ESP_Serial.tx.empty() && pNotifyChar->notifications.empty(), "release ends the sweep traffic");
+}
+
 static void checkHealthRelay(){
   resetFixture();processAndRelayMessage("[HEALTH:1:UDXUD]");
   check(ESP_Serial.tx=="[HEALTH:1:UDXUD]\n" && mcuUnackedCommands==1 &&
@@ -926,6 +983,7 @@ int main(){
   checkDeveloperRelay();
   checkSteeringAcquisitionAge();
   checkHealthRelay();
+  checkFrontRangeMapRelay();
   checkSteeringPermission();
   checkHeadingStreamAndWalls();
   checkTurnSweepAndSlow();
@@ -1037,6 +1095,40 @@ int main(){
   pNotifyChar->rejectNextNotification=true;sendNotification("[START ACK:1234567890003]");
   check(pNotifyChar->notifications.empty() && notificationFailureCount==oldNotifyFailures+1,
         "notification queue rejection is counted without sending a dangling continuation");
+
+  resetFixture();
+  const std::string tofProfile = "[TOF:2:R:L:----001A--1E1F201J1O--0000----]";
+  const auto pathAgeBeforeTof = lastPathDataReceived;
+  pNotifyChar->notifications.clear();
+  handleMcuLine(tofProfile.c_str());
+  check(pNotifyChar->notifications.size() == 3 && notificationText() == tofProfile + "\n",
+        "the 42-byte optical profile uses three default-MTU notifications");
+  check(lastPathDataReceived == pathAgeBeforeTof && stopLatched,
+        "optical profile telemetry provides no path permission");
+  // Each notification holds one of NimBLE's 12 buffers until it is sent. In 20-byte pieces a
+  // status burst used them all and the Pi's writes were refused (INSUFFICIENT_RESOURCE,
+  // owner's log 2026-12-03). With the negotiated MTU each line is one notification.
+  pServer->peerMtu = 247;
+  pNotifyChar->notifications.clear();
+  fakeNow += 200;  // the profile's relay interval
+  handleMcuLine(tofProfile.c_str());
+  check(pNotifyChar->notifications.size() == 1 && pNotifyChar->notifications[0] == "~" + tofProfile + "\n",
+        "with the negotiated MTU a line is one notification");
+  pNotifyChar->notifications.clear();
+  const std::string longest(BLE_FRAME_MAX_BYTES, 'x');
+  sendNotification(longest.c_str());
+  check(pNotifyChar->notifications.size() == 2 && pNotifyChar->notifications[0].size() == 244 &&
+        notificationText() == longest + "\n", "a line longer than one notification continues in the next");
+  pServer->peerMtu = 23;
+  check(validFrontRangeFrame("[TOF:1:R:-:-1,0,450,800,0,0,-1]"),
+        "the bridge still accepts the seven-bearing report");
+  for (std::string bad : {tofProfile.substr(0, 41), tofProfile + "]",
+                         std::string(tofProfile).replace(11, 2, "B5"),
+                         std::string(tofProfile).replace(11, 2, "-0"),
+                         std::string(tofProfile).replace(11, 2, "a0"),
+                         std::string(tofProfile).replace(7, 3, "F:-")}) {
+    check(!validFrontRangeFrame(bad.c_str()), "a malformed optical profile is rejected");
+  }
   resetFixture();const int oldDrops=pServer->disconnects;
   static_cast<NimBLEServerCallbacks*>(&callbacks)->onConnect(pServer,info);runLoop();fakeNow+=11000;runLoop();
   check(pServer->disconnects==oldDrops && stopLatched,"slow initial GATT setup keeps motion stopped without premature BLE disconnect");

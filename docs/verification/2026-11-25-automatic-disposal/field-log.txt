@@ -1,0 +1,7 @@
+2026-11-25 15:05:28 [INFO] combined_app: [BRIDGE DIAG fw=RUNSTART-20261123 reset=POWERON up_s=7 drops=0 last_drop=0x0 last_link_s=0 itvl_ms=50 sup_ms=4000 mpu_faults=0 mpu=OK/NONE uart_resync=0 notify_fail=20]
+2026-11-25 15:03:36 [WARNING] combined_app: Operator action requested: RELEASE (from the phone)
+2026-11-25 15:03:52 [WARNING] combined_app: Operator action requested: RELEASE (from the phone)
+2026-11-25 15:03:59 [INFO] combined_app: Manual start [id omitted] written to BLE bridge; awaiting executor acknowledgement
+2026-11-25 15:03:59 [INFO] combined_app: Manual start [id omitted]: accepted by executor
+2026-11-25 15:03:59 [INFO] combined_app: Executor state: OUTBOUND
+2026-11-25T15:16:43+08:00 local status: Pi=DISPOSAL-20261123 BLE=False state=UNKNOWN place=IN_TRANSIT

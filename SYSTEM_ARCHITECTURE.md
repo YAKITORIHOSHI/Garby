@@ -35,7 +35,7 @@ This file describes the active source. Older audit reports are historical.
 | --- | --- | --- |
 | Raspberry Pi | `RasPi/final_w_serial.py`, `bridge_core.py`, `ble_support.py`, `runtime_support.py` | ROS 2 LiDAR safety, wall geometry, BLE central, exclusive runtime ownership, sensor serial input, asynchronous Firebase telemetry and correlated return relay |
 | BLE ESP32-S3 | `BLE_Receiver-Final/BLE_Receiver-Final.ino`, `MpuHeading.h`, `SteeringAssist.h` | BLE GATT server, path validation and STOP latch, MPU/rate feedback, confirmed LiDAR centering, controller UART transport |
-| Main ESP32 | `MAIN_EXECUTOR_CODE.ino/.cpp/.h`, `pointsRun.ino` | Motor targets, local sonar protection, load/gas triggers, route state, modem/SMS worker |
+| Main ESP32 | `MAIN_EXECUTOR_CODE.ino/.cpp/.h`, `pointsRun.ino` | Motor targets, local sonar protection, bin and load dispatch, route state, modem/SMS worker |
 | Android | [separate Android repository](https://github.com/YAKITORIHOSHI/Garby-Mobile-App) | Authenticated Firebase dashboard, confirmed manual-disposal intent, explicit return request and matching completion |
 
 The separately maintained Android project contains no Pi code (its old compatibility launcher was
@@ -46,7 +46,8 @@ producer), the tests and the bench sketches (`tests/sketches/Test/Test.ino`, ser
 ```text
 LaserScan -> Pi path + clearance + wall line fit -> BLE ESP32-S3 -> UART -> main ESP32 -> motors
 MPU6050 -> BLE ESP32-S3 continuous heading (M, 50 Hz) + wall fits (W) -> main ESP32 fusion and steering
-Sensor board -> Pi telemetry -> bridge -> main ESP32 gas trigger
+Sensor board -> Pi -> gas and bin telemetry on the dashboard
+Bin echoes, gas readings and idle-at-Base eligibility -> Pi -> bridge -> main ESP32 threshold alarm and automatic run
 Main ESP32 load/state -> bridge notifications -> Pi -> Firebase -> Android
 Android return intent -> Firebase -> Pi -> bridge -> main ESP32
 Android confirmed disposal intent -> Firebase claim -> Pi START -> bridge -> main ESP32
@@ -63,16 +64,15 @@ LiDAR also handles obstacles/path clearance. Wheel pulse counts do not prove mot
 ## Intended complete cycle
 
 1. Boot stationary. The main MCU initializes peripherals and sends `[MCU READY]`
-   before the background modem starts. Load-cell taring and reads run in their
+   before the background modem starts. HX711 initialization, taring and reads run in their
    own worker and cannot delay readiness. The bridge starts fail closed.
 2. The Pi obtains usable scans and sends fresh path packets. Two clear packets
    release the bridge latch; the MCU needs two GO commands. A fully latched
    recovery therefore needs at least three Pi packets across both layers.
-3. While IDLE, two filtered load samples at or above 4.0 kg or three dangerous
-   gas telemetry packets trigger outbound execution. Every segment needs live
-   path permission; triggering the route never bypasses that gate. An operator
-   can also request manual start after the Pi/bridge/executor handshake and a
-   fresh IDLE report, bypassing the scale and bin/gas trigger thresholds.
+3. At remembered Base with fresh controller readiness and IDLE, the Pi offers automatic
+   disposal. A fresh 10 s span at the bin, gas or weight threshold qualifies the source.
+   After the 4 s buzzer warning the executor can start the outbound route. An operator
+   can also request a manual start. Every segment needs live path permission.
 4. `runStart()` executes the calibrated route. An obstacle or link loss brakes
    the motors and enters a monitoring wait. Local sonar and LiDAR continue to
    be serviced. Fresh clearance resumes the **original absolute wheel targets**,
@@ -240,13 +240,13 @@ unavailable interval. A new valid acquisition restores normal processing.
 
 Chassis zones (`RasPi/hallway_geometry.py`, 2026-11-11) are evaluated on the same
 scan and only add evidence. Frame: x forward from the LiDAR, y left from the
-centreline; outline from `GARBY_CHASSIS_*` (default 60 x 60 cm, LiDAR centred,
-unmeasured). Returns inside the outline are treated as the robot itself.
+centreline; outline from `GARBY_CHASSIS_*` (default 44 cm wide as the owner measured it, 30 cm ahead of and
+22 cm behind the LiDAR, both unmeasured). Returns inside the outline are treated as the robot itself.
 
 | Zone | Region | Effect |
 | --- | --- | --- |
-| Front box | ahead of the front edge to 95 cm, body width + 10 cm each side | `F=O` (front-group bypass applies) |
-| Slow zone | same corridor, 95-160 cm | `F=W` -> `GO:SLOW` (caution speed) |
+| Front box | ahead of the front edge to 95 cm, body width + 5 cm each side (10 cm until 2026-12-24) | `F=O` (front-group bypass applies) |
+| Slow zone | 95-160 cm, body width + 10 cm each side | `F=W` -> `GO:SLOW` (caution speed) |
 | Side band | beside the body from the spin centre to the front edge, within 2 cm of its sides | both directions blocked, never bypassed; the rear half is left behind by a forward move (2026-11-14) |
 | Spin sweep | within half diagonal + 8 cm of the spin centre | `T=O`; halves follow the front/back bypass |
 
@@ -259,7 +259,7 @@ A zone that appears is logged at once; one that clears is logged after 2 s witho
 another line, so an object on a zone boundary cannot print a line per scan.
 
 The front diagonals stop the robot at 60 cm, counting only their returns in the lane the
-body sweeps forward: the body width plus the front box's 10 cm each side
+body sweeps forward: the body width plus the front box's 5 cm each side
 (`hallway_geometry.front_diagonal_lane_cm`, owner 2026-11-21: "if the person was not on its
 pathway make still run"). Counting the whole sector, the limit reached 12-25 cm beside the
 front corners: everyone passing in the owner's 1.85 m hallway, and a wall that near, which held
@@ -287,7 +287,7 @@ significant speed and ≥20 cm of real travel. `[DRIVE:F]` is the executor's ste
 calculated 78.4 steps/cm; the Pi takes it as floor speed with the floor's measured 147 steps/cm
 (`GARBY_FLOOR_STEPS_PER_CM`, 2026-11-21): taken as reported, every still object seemed to move
 along with the robot at nearly half the reported speed. Time to contact with the path: the
-body grown by 20 cm ahead, the front box's 10 cm each side and 10 cm behind, plus the object's
+body grown by 20 cm ahead, 10 cm each side and 10 cm behind, plus the object's
 radius. Near-only since 2026-11-21 (owner: "Make the collision/obstacle break near like
 1meter"); gaps are from the object's near edge to the body outline (to the spin circle for
 `T=O`):
@@ -340,7 +340,16 @@ of the hallway width its end wall. Objects are reported only in a real hallway (
 fitted, 120-450 cm apart). `SceneMonitor` asks for `F=W` (zone `OBJECT_AHEAD`) when an object
 overlaps the swept corridor between the slow zone (160 cm) and 400 cm for three consecutive
 scans, held 1 s; the read-only front bypass removes it. `scene_markers()` joins objects and
-tracks into the map markers (`person`, `moving`, `object`) carried on the `LidarMapSnapshot`.
+tracks into the map markers (`person`, `moving`, `object`, `door`) carried on the `LidarMapSnapshot`.
+
+Open door leaves (owner, 2026-12-03): an interior group within the fixture gap (25 cm) of a wall that is
+straight (at most 3 cm across its principal axis, 8+ points), 45-120 cm long and at least 15
+degrees off the hallway axis is kind `door`. `SceneAssessment.door_edges()` sets bit 1 (left)
+or 2 (right) for a leaf from behind the rear edge to 250 cm ahead of the front edge;
+`SceneMonitor` holds each side 1 s. The scan callback ORs those bits into the hallway `E` mask,
+so the executor's existing nudge keeps 10 cm away on the long hallway leg and recentres after.
+A door leaf in the path beyond the slow zone also asks for `F=W` like any object. Cloud marker
+kind 4; the status mirror's object count leaves doors out.
 
 ### Station steps (2026-11-14)
 
@@ -354,12 +363,10 @@ return more than 0.8 cm off its line, up to three rounded-corner returns at each
 a leftover of at most 8 cm between two wall pieces. The map still draws every return.
 `GARBY_STATION_WALL_MIN_GAP_CM` (default 0) keeps a wall that close ahead of the front edge.
 
-Leaving steps (2026-11-18): on a forward station step of a forward run, the straight out of a
-parking spot to the hallway centre, the executor's forward sonar holds a confirmed echo only
-inside the travel left before the route's turn plus 25 cm (`LEAVING_SONAR_MARGIN_CM`) and the
-travel since that echo at `MAX_SPEED`, never beyond its 60 cm stop distance; the 25 cm
-emergency echo always holds. The far wall no longer stops the robot short of the centre of a
-narrow hallway; the turn still surveys its own spin circle first.
+The centre-led straight uses the executor's low optical clearance in addition
+to the Pi's leaving-step checks. The optical travel envelope ends at the
+planned stop plus 25 cm and uses the wheel position at acquisition.
+[Route optical sweep](docs/route-optical-sweep-2026-12-02.md)
 
 Movers-only steps (owner, 2026-11-19 evening, `docs/janitor-run-2026-11-19.md`): on the leaving
 steps, both route turns and the backing step of a forward run (fresh `[LEG:..]`, link up, route
@@ -400,8 +407,8 @@ still for at most 1.5 s, then keeps looking while it drives. It drives at route 
 10 cm at 1200 steps/s, and the scans keep moving the stop, also in the final ramp, never closer
 than the wheels can brake and never beyond the step's 8200 steps. No centre confirmed: the whole
 8200 steps, as before. Log: `[HEADING CENTRE end=LIDAR|LIMIT|NO_WALLS steps= of= left_cm= cx= spc=
-views= rejected= reseeds=]`. Every hold of the leaving step is unchanged; CX is position evidence
-only, never clearance or permission. Reverse to start drives back what each completed step really
+views= rejected= reseeds=]`. CX supplies the stop position used by the optical
+envelope and grants no path permission. Reverse to start drives back what each completed step really
 covered (`RouteResume::Point::shortBy`, also kept through Continue), not its amount.
 
 ### Reverse parking (2026-11-16)
@@ -477,6 +484,9 @@ hesitation if the condition were met such as no person nearby and don't mind the
    within `PARK_CONTACT_GUARD_CM` (0.5 cm) of the wall once braked (scan age and
    `PARK_BRAKE_STEPS` at `PARK_FLOOR_STEPS_PER_CM` = 147, the floor's) ends the same move there
    (`[PARK back=WALL_GUARD gap=.. left=..]`). A negative value switches it off.
+   Since 2026-12-24 a parking that ends by its step limit looks at the wall again at rest, up to
+   `PARK_FINISH_LOOKS` (2) times, and backs the rest when more than `PARK_FINISH_CM` (1 cm) is missing
+   (`[PARK back=FINISH steps=.. wall=..]`).
 5. More than `PARK_BACK_MAX_DRIFT_DEG` (6) of MPU turn while backing stops it where it stands
    (`[PARK back=DRIFTED]`). Lines: `[PARK back=START steps=<planned> of=<left of the step>
    wall=<cm, -1 none> square=WALL|TURN_NO_WALL|TURN_OFF_WALL|CONTINUED]`,
@@ -545,7 +555,7 @@ S:<same-seq>|L=..|R=..|F=..|B=..|FL=..|FR=..|BL=..|BR=..|CF=..|CL=..|CR=..|A=<ui
     CX: leaving straight only, travel still to the hallway centre, cm, - = past it;
     G: scan age refreshed immediately before the Pi's GATT write, ms; T: legacy tilt, ignored)
 S:<same-seq>|STABLE
-SENSOR:US=..|MQ4=..|MQ137=..|MQ135=..
+SENSOR:US=<confirmed distance cm or 999>|AUTO=<0|1>[|GAS=1][|ARM=1]|Q=<bin><gas>   (about 1 Hz in every state)
 [HEALTH:1:UUUUU]
 [RASPI READY]
 [RESET:<requestedAt-ms>]
@@ -562,7 +572,7 @@ MPU:FAULT                                                            (no valid h
 W,<acq>,<age ms>,<flags>,<left mm>,<right mm>,<H cdeg>*<xor hex>      (per LiDAR scan, no ACK)
 D,<acq>,<age ms>,<valid 0|1>,<rear mm>,<rear H cdeg>*<xor hex>       (rear alignment only, no ACK; never GO)
 C,<acq>,<age ms>,<valid 0|1>,<to centre mm>*<xor hex>                (leaving straight's centre, 2026-11-20; no ACK; never GO)
-SENSOR:...
+SENSOR:US=<confirmed distance cm or 999>|AUTO=<0|1>[|GAS=1][|ARM=1]|Q=<bin><gas>   (about 1 Hz in every state)
 [HEALTH:1:UUUUU]
 [BLE CONNECTION ESTABLISHED]
 [ROBOT STATUS]
@@ -582,6 +592,13 @@ gate the bridge's gyro-bias refresh; they are still relayed to the Pi.
 
 Main -> Pi through bridge notifications:
 [MCU READY], [RUNNING], [OUTBOUND COMPLETE], [RETURNING], [ROUTE FAULT], [IDLE]
+[AUTO DISPOSAL:BIN_LEVEL] / [AUTO DISPOSAL:LOAD_CELL] / [AUTO DISPOSAL:GAS]
+[AUTO ALARM:<NONE|WEIGHT|BIN|GAS joined by +>]   (qualified thresholds latched for the buzzer)
+[AUTO WAIT:<NONE|EMERGENCY_STOP|NOT_IDLE|RESTARTING|ROUTE_FAULT|MOTORS_UNAVAILABLE|MOVING|
+            MOVED_BY_HAND|SENT_BACK|NOT_CONNECTED|NOT_OFFERED|HEADING>]   (why no automatic run)
+[AUTO START]                       (the 4 s warning before an automatic run is sounding)
+[LOAD RAW=<counts> ZERO=<counts> KG=<kg> STATE=<OK|ZEROING|SATURATED|STUCK|NEGATIVE|HEAVY|NO_CONVERTER>]
+                                   (on change and once per Bluetooth session; telemetry only)
 [BRIDGE BUILD:<id>], [BRIDGE BOOT:<reset>], [BRIDGE DIAG fw=... reset=... up_s=... drops=... last_drop=0x... ...]
 [RESET ACK:<id>], [RESET DONE:<id>], [RESET FAILED:<id>]
 [SYSTEM READY]
@@ -611,7 +628,8 @@ Main -> Pi through bridge notifications:
 LOAD_CELL:<kg>
 [REQUEST-STATUS]
 
-Notification wire framing (each ATT payload <=20 bytes):
+Notification wire framing (each ATT payload up to the negotiated MTU less 3 bytes, at most
+244; 20 before the MTU exchange; since TOFFIX-20261203):
 ~<first part>
 +<continuation part>...\n
 ```
@@ -756,9 +774,72 @@ The bench producer uses the same discovery/GATT/framing helpers and sequenced
 mailbox, but its synthetic distances must not
 replace the production LiDAR runtime.
 
-Sensor-board UART into the Pi is **9600 baud**, separate from the 115200 bridge
-UART. Its firmware is not provided here. `US=999` and gas `-1` mean UNAVAILABLE,
-not full/danger/clearance. Trash-level ultrasonic telemetry is not path sonar.
+Sensor-board UART into the Pi is **9600 baud**. The bridge UART runs at 115200.
+The sensor-board firmware and calibration are unavailable in this source tree.
+`ULTRASONIC:999` denotes no echo and gas `-1` denotes unavailable.
+
+### Automatic disposal (2026-11-25)
+
+The Pi assembles `SENSOR` immediately before the GATT write, about once a second in
+every state. `AUTO=1` requires the Go policy (remembered Base, IDLE), fresh
+controller readiness, no pending manual start, developer test or operator action,
+and a released operator stop. It is an outbound offer even when the separate bin
+sensor board is unavailable. `|ARM=1` follows for 5 s after the place is set to Base
+by hand. The bridge relays the frame with its current-session and 2 s ingress checks.
+
+Each source qualifies after at least 10 s of measured threshold evidence
+(2026-11-27). The Pi sends `|Q=<bin><gas>`, one `0` or `1` digit per source. The Pi
+checks fresh bin echoes of 90 cm or closer (owner, 2026-12-03; 40 cm before) at three-second intervals. At least three
+confirmations and a new check at least 10 s after the first are required. A far echo
+between those checks also resets the streak. At a regular three-second cadence,
+the check at 12 s is the first to qualify. For gas, either one specific channel
+sustains at least 700 or all three sustain their elevated thresholds together
+(MQ4 400, MQ135 500 and MQ137 400). The gas thresholds use the board's reported
+units. Only measurements after heater warm-up enter the hold. Lower, invalid or
+stale readings reset the affected streak. Elapsed time is measured between
+acquisitions using the monotonic clock.
+
+`US` and `GAS` carry the existing alarm hysteresis. After three near echoes, the
+full-bin indication persists until three echoes beyond 90 cm and 5 cm deeper than the full bin
+(beyond 95 cm until 2026-12-24), silence, or the bounded 10 min no-echo hold expires. The gas latch can persist within 10% below
+its threshold. Either state can maintain an existing alarm. A new alarm and
+automatic dispatch require the corresponding `Q` digit. Frames from an older Pi
+without `Q` can still offer the route for the executor's local weight trigger.
+
+The executor keeps the newest frame for `PI_SENSOR_MAX_AGE_MS` (3.5 s) and discards
+it on a new BLE session. It tracks weight from each HX711 conversion, counting
+10 s at or above 4.00 kg. A lower or invalid conversion or a gap over 1 s resets
+the weight streak. The displayed median and 3.85 kg alarm release retain their
+filtering. Any qualified source sounds the threshold alarm in every state, the
+emergency stop included. The alarm gives 10 beeps of 250 ms on and 150 ms off, then
+three short beeps every 20 s while the alarm is latched and GARBY is idle. Two
+short beeps at power-on prove the buzzer. An alarm ends after 3 s below its
+release threshold or 15 s without evidence.
+
+At IDLE the executor starts the outbound route by itself when a threshold still
+qualifies, the Pi's `AUTO=1` offer is fresh (under 2 s at the
+start), its handshake, motors and MPU heading are ready, and no operator stop is
+latched. It first sounds the whole alarm as the warning (`[AUTO START]`), with
+every gate still open at its end, then reports the first qualifying reason (bin,
+gas, weight) and enters the normal outbound route. Existing path and segment gates
+govern wheel motion. A confirmed Release leaves GARBY at IDLE, and a reached
+threshold then starts it without a Start (owner: "it should bypass release stop and
+all and run all by itself"). A latched emergency stop blocks it; pressed during the
+warning it cancels the run. Since `TOFFIX-20261203` the executor reports
+`[AUTO WAIT:EMERGENCY_STOP]` only when nothing else holds the run, and the Pi then
+releases a stop that was latched before the alarm through the confirmed operator gate,
+at Base, IDLE and ready, past the 60 s start-up hold and with no request pending
+(owner: "disregard anything that was helding it to run"). A stop pressed during the
+alarm stays until the alarm ends; the Pi does not keep that across its own restart.
+Obstacle, ToF, MPU and moved-by-hand holds remain. A Developer test or arrow that drove the wheels holds
+automatic runs until Go, Return to Base or `ARM=1`; after Reverse to start, also an
+emptied bin re-arms them. `[AUTO WAIT:<reason>]` names what holds a reached
+threshold; the Pi logs it in plain words (`RasPi/bin_alerts.py`) and adds an
+`automation` object (`alarm`, `waiting`, `scale`) to the operator mirror. An armed
+robot at Base can dispatch with the app closed.
+[Threshold timing](docs/threshold-hold-2026-11-27.md) ·
+[Threshold buzzer](docs/threshold-buzzer-2026-11-25.md) ·
+[Gas calibration and load-cell commissioning](docs/automatic-disposal-2026-11-23.md)
 
 ## Finite developer tests (2026-11-15)
 
@@ -907,6 +988,43 @@ cancelled startup cleans up its child. Startup, restart, and shutdown no longer
 kill unrelated LiDAR/GPIO processes, stop the global ROS daemon, or erase DDS
 shared-memory files. The LiDAR and sensor UART must resolve to distinct devices.
 
+### Start-up, supply and clock (2026-11-27)
+
+[Report](docs/startup-safety-2026-11-27.md). Log and display only, apart from the waits
+listed here. None of them grants motion.
+
+- `power_watch.py`: at start, the supply the firmware negotiated (`/proc/device-tree/chosen/power`:
+  `max_current` 5000 mA = 5 V/5 A USB-PD and a 1.6 A shared USB limit, otherwise 600 mA
+  unless `usb_max_current_enable`), the input voltage, and trips earlier in this boot. Every
+  5 s the per-port `over_current_count` counters are read, and a new trip gives one WARNING. When a trip
+  falls inside a LiDAR driver attempt, the supervisor waits 30 s before the next start,
+  doubling per trip within 10 min up to 120 s (`LidarDriverSupervisor._restart_delay`).
+- `run_record.py`: `~/.local/state/garby/run-record.json` (`GARBY_RUN_RECORD_FILE`), written
+  atomically at start, every health minute and at an orderly stop. An unclosed record from
+  another boot id is reported as a power loss or reset, one from the same boot as a kill or
+  crash.
+- `clock_state.py`: the Pi 5 has no clock battery. `NetworkTimeGate` holds phone requests other
+  than ESTOP (operator relay, Go, Return to Base) pending and unjudged until
+  `/run/systemd/timesync/synchronized` exists (or `timedatectl` reports the kernel clock
+  synchronised). `GARBY_REQUIRE_NETWORK_TIME=0` turns the gate off. Firebase initialisation
+  waits for it for up to 90 s. `ClockWatch` logs each step of the wall clock against the
+  monotonic clock, and a stale scan stream within 3 s of a step is logged at INFO, with STOP
+  unchanged.
+- `startup_report.py`: the first readiness of the LiDAR, sensor board, controllers
+  (`[SYSTEM READY]`), S3 heading (`[BRIDGE MPU VALID`), network time and cloud, and a summary
+  at 90 s. It compares the firmware in `[BRIDGE DIAG fw=..]` and `[EXECUTOR BOOT:FW=..]` with
+  `EXPECTED_BRIDGE_BUILD`/`EXPECTED_EXECUTOR_BUILD`, which a test keeps equal to the sketch IDs.
+  A brownout, crash or watchdog restart is named once per controller boot (boot time
+  estimated from `up_s`).
+- Gas warm-up: `SensorTransitionTracker.link_opened()` at every sensor port open.
+  `gas_alert()` stays false for `GAS_WARMUP_S` (180 s, `GARBY_GAS_WARMUP_S`).
+- Automatic-run start-up hold: `automatic_run_blocker()` withholds `AUTO=1` for
+  `AUTO_START_HOLD_S` (60 s, `GARBY_AUTO_START_HOLD_S`) after the Pi starts or `[MCU READY]`.
+- Executor: `[EXECUTOR BOOT:FW=<id>:RESET=<label>:UP_S=<s>]` at `[BLE CONNECTION ESTABLISHED]`
+  and once more on a status reply at least 5 s later; HX711 conversions are not used for
+  `LOAD_POWER_UP_SETTLE_MS` (500 ms) after power-up; both STEP pins driven low first in
+  `setup()`.
+
 `port_detection.py` assigns both devices by their data: chained YDLIDAR packets at 115200 and
 `LABEL:number` lines at 9600. It listens only, holds each role's port so the other search cannot
 open it, and identifies a device by its USB device number, so re-plugging triggers a new search.
@@ -915,20 +1033,32 @@ explicit `GARBY_LIDAR_PORT` or `GARBY_SENSOR_SERIAL_PORT` disables detection for
 
 ## Load-cell availability
 
-The lowest-priority HX711 worker owns all converter reads. It collects five zero samples within
-each two-second tare attempt and retries in the background until successful.
-Boot with the bin empty; an unavailable tare never supplies usable weight.
-After taring, the worker samples roughly every 100 ms. Cached readings must be
-finite, within the 20 kg plausibility limit, and no older than one second.
-Invalid/stale data resets the IDLE filter and confirmation streak; two distinct
-valid samples are still required for a load trigger. Gas triggering is independent.
+The lowest-priority HX711 worker owns converter initialization and reads. It
+enables the library's fast-processor clock timing on the ESP32 and resets the
+converter to channel A at gain 128. It polls DOUT for the first conversion in
+the same worker loop used for later samples. By default it collects five
+nonsaturated zero samples in a two-second attempt and retries in the background.
+Boot with the bin empty for that tare. A commissioned
+empty-bin count can be set in the executor header for loaded boots.
+The worker subtracts the tare and divides by the scale factor in counts/kg.
+It rejects saturated HX711 codes and weights outside the existing 0–20 kg
+plausibility range. The median of three is used for the display. A load trigger
+requires fresh conversions at or above 4.00 kg spanning at least 10 s. A lower
+or invalid conversion or a gap over one second starts the count over. Up to
+0.30 kg below the power-on zero reads 0 kg; 30 identical conversions (about 3 s)
+mark a dead line (`STATE=STUCK`), and a zero read from a dead line is measured
+again once the line lives (2026-11-25). The Pi remembers the last power-on zeros
+(`~/.local/state/garby/scale-zero.json`) and warns when the scale was switched on
+about 0.5 kg or more heavier than before.
 
-MCU telemetry sends `LOAD_CELL:-1.00` when weight is unavailable (idle only, once a second);
-every status reply also carries `[PARTS .. LOAD=0|1]` for the app's general status (2026-11-19). The Pi publishes
-that sentinel with `updatedAt=0` for modern and legacy fields; Android displays
-unavailable weight rather than a negative kilogram value. A restored converter
-can finish taring and resume valid samples without holding up motion safety.
-HX711 calibration and the 20 kg limit require verification on the actual scale.
+The executor's shared UART poll reports the smoothed `LOAD_CELL:<kg>` about once
+a second during idle, routes, obstacle holds, parking, faults and emergency stop.
+It sends `LOAD_CELL:-1.00` for invalid or expired samples. Every status reply also
+carries `[PARTS .. LOAD=0|1]` for the app's general status. The Pi publishes the
+unavailable value with `updatedAt=0` for modern and legacy fields so Android shows
+unavailable weight. A restored converter can finish taring and resume valid samples
+in the background. HX711 calibration and the 20 kg limit require verification on
+the actual scale.
 
 ## MPU heading, turns and hallway centring (2026-11-11)
 
@@ -943,7 +1073,8 @@ Full design, calibration and acceptance: `docs/navigation-2026-11-11.md`.
 | Bias | boot (2 s still); refreshed while held: ≤0.2°/s per 1.5 s window, ≤1°/s total |
 | Heading stream | M line every 20 ms; one continuous reference, new epoch only on re-reference |
 | Turn | MPU target with immediate wheel-queue abort, tolerance 1°, ≤5 passes, wrong-way swap once, step limit 1.5x |
-| Turn wall alignment | 2 scans agreeing within 1.5°, within 15° of command (8° until 2026-11-18), tolerance 0.75°, ≤2 passes |
+| Turn wall alignment | 2 scans agreeing within 1.5°, within 15° of command or 14% of the turn when larger (25° for a 180° turn-around, since 2026-12-05; 8° until 2026-11-18), tolerance 0.75°, ≤2 passes |
+| Straight respin | a straight starting or resuming >20° off its route spins back in place under the turn gates first, ≤3 spins (2026-12-05) |
 | Hallway axis filter | alpha 0.15 / beta 0.01 per scan, gate 4°, ≤15° from the route frame |
 | Lateral | gain 0.5, gate 15 cm, dead reckoning ≤8 s between wall measurements |
 | Centring | deadband 2 cm, engage 5 / release 2 cm, -atan(excess / 120 cm); ordinary bound 5°, 4°/s slew; after 3 agreeing scans, bound rises from 5° at 10 cm offset to 15° at 35 cm, strong slew 8°/s |
@@ -1034,7 +1165,167 @@ turns are led by the walls (`TurnLead::HALLWAY`, `TURN_LIDAR_WINDOW_DEG` 25,
 disabled (`ENABLE_ULTRASONIC_SIDE_NUDGE=0`). Model checks:
 `tests/firmware/test_navigation.cpp` (kinematic, not physical).
 
-## Local sonar and recovery
+## Front optical ranging and recovery
+
+The executor uses the VL53L1X on the centre-led leaving straight and the long
+hallway, including the hallway on reverse traversal. The range check is independent
+of the Pi's LiDAR decisions. A guarded straight needs a fresh −50° to +50° sweep
+while moving and while held. Positive readings project into the stop corridor
+within ±7° of the bearing. The executor subtracts measured wheel travel since
+the shot began. Leaving uses travel to the current planned centre stop, the
+centre guide's floor scale and a 25 cm margin. The same horizon gates slowing,
+stopping and resumption.
+
+Required local clearance holds on missing coverage. A low in-path return within
+60 cm holds at once. Its bearing must clear twice. The wait then requires three
+usable optical observations over at least 160 ms, with fresh GO and heading
+supervision. A bounded hallway nudge needs confirmed walls and optical clearance
+on the side permitted by the bridge. The optical centring term is limited to 8°.
+[Route optical sweep](docs/route-optical-sweep-2026-12-02.md)
+
+Since `TOFSWEEP-20261203` the servo sweeps continuously at 250°/s (position 0-1023 written
+through `map(position, 0, 1023, 0, 180)`) and the VL53L1X ranges back to back. Each result
+gets the commanded bearing at mid-shot less `SERVO_LAG_MS`; a moving-sweep result whose shot
+end is uncertain by more than 12 ms is dropped. The route sweep reaches ±60° so the ±50° hold
+sectors have neighbours. `FrontRangeSweep::shape()` names a foreground run of at most 15 cm a
+leg or foot (`THIN`, corridor widened 20 cm each side, `LOCAL_THIN`) and, on the leaving
+straight, a still surface across every hold sector the far wall (`WALL`, holds within 25 cm).
+In executor build `TOFSWEEP-20261203B`, both the sweep's sample update and its motion
+check use the wider corridor of an active thin hold when newer readings leave the width unknown.
+[Sweep and shapes](docs/tof-sweep-2026-12-03.md)
+
+Since `TOFFIX-20261203`, Short-mode `OutOfBoundsFail`, `WrapTargetFail` and `SignalFail`
+results mean "no target" (0). Before, they were unknown, so in an open hallway no sweep
+completed and every route held at "Checking low front clearance". A `SigmaFail` counts as a
+reading nearer than the 72 cm clear distance, is unknown to 1.3 m and is no target beyond.
+An unknown shot breaks its bearing's clear streak but no longer erases the bearing's last
+usable reading, which ages out as before. Parked, the first usable result of each 250 ms
+interval is kept. A test without the ToF + servo parks it forward. The Developer sweep map
+runs only while the confirmed emergency stop holds GARBY idle (executor, S3 relay, Pi and
+app agree), and Release ends it. The phone Map shows the run's profile in its own ToF map
+below the LiDAR map. [Fixes](docs/tof-fix-2026-12-03.md)
+
+Since `TOFMAP-20261204`, a ToF hold (`haltRequiresLocal`) that keeps the wheels at rest on
+the long hallway for 1.5 s, with the sweep still blocking and the heading ready, starts the
+look (`serviceLook` in the executor,
+`FrontRangeSweep::beginLook/recordLook/finishLook`).
+
+- **Sweep.** The sensor takes its 4 x 4 window and sweeps two passes over ±70° at 90°/s,
+  keeping the nearest usable return per degree. Runs at one distance are trimmed 3° a
+  side, and 15 cm or narrower is a post.
+- **Blocked.** A point, or a seat between posts on both sides of the corridor up to 90 cm
+  apart, in the 38 cm corridor within 72 cm keeps the hold (`LOCAL_THIN`/`LOCAL_OBSTACLE`,
+  next look in 5 s).
+- **Moving.** A second-pass point near the path that the first pass did not see within
+  8 cm is `LOCAL_MOVING`; the look repeats at once. Points within 6° of either end are
+  not compared: one pass stops there and the other starts.
+- **Clear.** The passes become the map: up to 24 floor points on odometry (wheel travel
+  and the MPU heading from the route's). The map is forgotten at each straight, with the
+  evidence and without heading.
+- **Route shots.** A route shot the map explains (a mapped point within 14° of its
+  bearing, at its distance within 6 cm or 8%) is judged at the mapped places, without
+  the thin overhang. Other shots keep the ordinary rules. Mapped points in the corridor
+  hold within 60 cm and, once holding or after a blocked look, until beyond 72 cm.
+- **Nudge.** Mapped points and unexplained returns 30-58 cm from the centre line keep that
+  side's nudge evidence until the rear has passed. [ToF map](docs/tof-map-2026-12-04.md)
+
+Since `SIDEPASS-20261205` (owner: a person 0.5 m beside GARBY stopped it):
+
+- **Thin overhang.** The 20 cm overhang beside the body corridor is judged at the shot's
+  bearing (`pathDistanceCm(..., halfDeg = 0)`); the body corridor keeps the 7° allowance.
+- **Map reach.** The look keeps points up to 90 cm from the centre line
+  (`MAP_HALF_WIDTH_CM`, was 60), so route shots at feet it saw are explained.
+- **After a clear look.** Until GARBY has driven 120 cm (`LOOKED_CLEAR_CM`), thin returns
+  are judged by the body corridor (`overhangLifted`), unless fresh unexplained thin returns
+  lie on both sides of the path (a seat could span it).
+- **Log.** `[TOF LOOK verdict=.. points=.. nearest_left=.. ahead=..]` after every look; the
+  Pi logs it. [Beside the path](docs/side-pass-2026-12-05.md)
+
+Since `STEPNUDGE-20261205` (owner: "Nudge away just a little - tilt to run straight
+forward - Nudge away just a little again if needed"; a person seated 0.35 m away must not
+stop GARBY; the body is 44 cm wide):
+
+- **Body.** `HALF_WIDTH_CM` and `PARK_HALF_WIDTH_CM` are 22. The ToF body corridor is
+  30 cm from the centre line and the thin band 50 cm. The Pi's LiDAR outline is still
+  60 cm.
+- **Shapes.** `shape(i, now, path)` moves every cruise return to where GARBY stood for
+  sector `i`'s shot (`seenFromCm`: wheel travel and the path heading's turn), sorts the
+  returns by that bearing and grows the run over the same surface. A side is seen past
+  only within 20° of the run's end; unknown is not past. A thin run is judged at its
+  centre bearing.
+- **Step nudge.** `driveStraight` keeps `nudgeOffsetCm`, held through holds. Each step
+  sets the offset 10 cm from where GARBY stands, once it is within 3 cm of the last step
+  and within 0.5° of `parallelHeading()`, up to 30 cm. Neither side or both sides near
+  clear it. `HeadingControl` limits the nudge and the way back to 4°
+  (`MAX_CLEARANCE_STEER_DEG`) while `nudged_`, which lasts until GARBY is within 10 cm of
+  the centre line.
+- **Heading.**
+  - `parallelHeading()` is the walls' axis while they steer the straight, otherwise the
+    route's. The respin and the look map's odometry use it.
+  - The 15° wall window follows the tracked axis.
+  - The learned drift may reach 1 deg/s.
+  - A vetoed side stops steering toward it only past parallel; both sides vetoed means no
+    steering. [Step nudge](docs/step-nudge-2026-12-05.md)
+
+Since `POSTURE-20261205` (owner, 2026-12-05 night: "Maintain the posture of garby during the
+whole run"; the nudge "looping and goes sideways again and again"):
+
+- **Vetoes.** `serviceSteering` limits the command itself: `centerTargetDeg_` (or the
+  cross-track return without walls) may point toward a vetoed side no further than parallel,
+  and both vetoes make it 0, so GARBY steers to `parallelHeading()`. A released veto slews
+  back at `CENTER_SLEW_DEG_PER_S`. The trim is not learned while a veto changes the command.
+  STEPNUDGE dropped a cut toward a vetoed side, and with both sides vetoed GARBY kept any angle.
+- **Kept sides.** `FrontRangeSweep::keepNudge()` keeps the side of a Pi edge bit near for
+  `NUDGE_AHEAD_CM` of travel (`nudgeUntil_`, the same latch a low return sets until the rear
+  passes). `nearEdge(.., kept = false)` is the evidence seen now. With both sides near,
+  `nudgeOffsetCm` is kept; with neither it is 0.
+- **Steps.** The first step is `max(0, lateral) + 10` cm in its direction; a further step needs
+  `nearEdge(.., false)` on that side as well as the 3 cm / 0.5° conditions, up to 30 cm. The
+  edge bit alone gives one step.
+- **After a clear look.** `bodyAheadCm()` judges an unexplained return at its shot's bearing,
+  without `PATH_HALF_DEG`, until `lookedClearUntil_`; the thin overhang is lifted as before
+  unless `thinOnBothSides()`.
+- **Parking.** `alignRearForParking` returns the last measured pair's distance and skew with
+  `NO_WALL` when a later pair times out (`[PARK rear=NO_WALL passes=N wall=D]`), and
+  `backingPlan` uses it.
+- **Automatic runs.** `fullReset(true)` (a return that arrived) sets `operatorManualStartRequired`
+  and `automaticHeldUntilClear`, as `finishReverseRun` does: `[AUTO WAIT:SENT_BACK]` until the
+  thresholds read clear for `THRESHOLD_CLEAR_MS`, or Go, Return to Base or `ARM=1`.
+  [Posture and parking](docs/posture-park-2026-12-05.md)
+
+Since `SIDETILT-20261224` (owner, 2026-12-24: still things at the side, a dot on the map, "depending on
+tilt of garby ... adjust its nudge intensity", the run after a return, parking):
+
+- **Where a shot looked.** `SweepLag` measures the servo's lag at rest from what the left and right
+  sweeps see (`[TOF LAG ms=..]`). `PATH_HALF_DEG` is 2.5 (was 7). `recordShot()` adds returns between
+  `TOF_FAINT_MCPS` (0.5) and the driver's 1.5 MCPS within 80 cm when `FaintRun` finds them in neighbouring
+  shots. The Developer sweep logs `[TOF SEES b= mm= signal= ambient=]`.
+- **Beside or in the path.** A thin run is judged at its edge toward the path. `THIN_OVERHANG_CM` counts
+  only with thin returns on both sides. Mapped points hold within `MAPPED_HALF_WIDTH_CM` (26).
+- **The look.** 8 x 8 window at 130°/s, `LOOK_TRIM_DEG` 4.5, `LOOK_EDGE_DEG` 8. When it misses what held
+  GARBY (`Look::UNSEEN`), `startLook(now, full=true)` repeats it with the 16 x 16 window and takes the
+  window's own width off (`FULL_HALF_DEG`). A hold ends only after two passes looked where the hit was.
+- **Steering.** The inner wheel may slow by more the further GARBY is off the heading it steers to: from
+  `MAX_SPEED_CUT` at `TILT_FROM_DEG` (6) up to `TILT_SPEED_CUT` (0.60) at `STRAIGHT_RESPIN_DEG` (20),
+  braking at `TILT_ACCELERATION`. Past `TILT_SLOW_DEG` (8) the straight takes the caution speed. Beyond
+  20 degrees it stops and spins back under the turn gates. `applySpeeds()` starts from the wheels' real
+  speeds and gives each wheel its own acceleration, so the steering holds from the first step.
+  `rebaseCruise` keeps it across a change of speed, except on the centre-led leaving straight, which slows
+  at once because its stopping point was computed for that. The final ramp brakes both wheels at `ACCELERATION`.
+  `CENTER_LOOKAHEAD_CM` 90, `MAX_CLEARANCE_STEER_DEG` 6, `CENTER_SLEW_DEG_PER_S` 8.
+- **LiDAR.** `width_cm` 44, `still_margin_cm` 5 for the front box, the lane and `CF`; movers, the slow zone
+  and the rear box keep `corridor_margin_cm` (10). `scan_speckle.py` wants a lone one- or two-ray return
+  nearer than 2 m to be solid or proven by GARBY's own travel.
+- **Parking.** `backingMove()` counts `heading.meanPositionAt(scan)`, the wheels' travel since the scan.
+  `backIntoPlace()` looks again at rest and finishes the rest (`[PARK back=FINISH steps=.. wall=..]`).
+- **After a return.** `route_place.py` keeps `binToEmpty` in the place record.
+  `automatic_run_blocker()` answers `SENT_BACK` until `_note_bin_emptied()` saw 10 s of a measured level
+  beyond `BIN_FULL_CM` without a gas alert or an executor alarm. `bin_level()` ends the alarm with three
+  echoes beyond 90 cm and 5 cm deeper than the full bin.
+- **Phone.** `trip.stepsCm` (each route step's length) and `launcher.boards` (each controller's firmware).
+  [Side, tilt, dots and parking](docs/side-tilt-2026-12-24.md)
+
+### Ultrasonic behavior before the VL53L1X
 
 Owner scope, 2026-11-19 (`CHECKSON-20261119`): obstacle sonar holds and slows route motion
 only within `safeMoveDistance(..., isNudgeEnabled=true, isADJ=false)`, the long hallway run
@@ -1105,7 +1396,7 @@ steering uses the proven side. See `docs/motor-direction-2026-11-09.md` and
 
 | Parameter | Value |
 | --- | ---: |
-| Normal / caution / turn speed | 6160 / 3900 / 3000 steps/s (normal was 5600 until 2026-11-18) |
+| Normal / caution / turn speed | 8000 / 5000 / 3000 steps/s, 54 / 34 cm/s at the floor's 147 steps/cm (6160 / 3900 until 2026-12-05; normal 5600 until 2026-11-18) |
 | Normal acceleration | 4800 steps/s² |
 | Gentle / safety stop deceleration | 6500 / 14000 steps/s² |
 | Wheel steps/rev / diameter / wheelbase | 1600 / 65 mm / 150 mm (unverified; 4900 steps per 90° implies otherwise, see navigation report) |
@@ -1132,10 +1423,30 @@ lost steps or wheel slip.
 ## Firebase, app, and return identity
 
 Firebase writes for telemetry are background, coalesced multi-location updates.
-Sensor values publish roughly every 5 s; steady weight refreshes every 30 s;
-the Pi heartbeat is every 30 s. The modem initializes and submits SMS from one
-persistent background owner. Parser, motion and GUI paths only enqueue bounded
-notices. No modem UART debug passthrough competes with its transactions.
+The Pi refreshes bin level, gas and steady weight roughly every 5 s while samples
+are available. A weight change of at least 0.05 kg or a change in weight availability
+is queued on the next report. These publications run across motion states. The Pi
+heartbeat is every 30 s. The modem initializes and submits SMS from one persistent
+background owner. Parser, motion and GUI paths only enqueue bounded notices.
+No modem UART debug passthrough competes with its transactions.
+
+### Bin sonar feedback (2026-11-23)
+
+The Pi assembles newline-terminated sensor UART lines across read timeouts. It
+discards overlong lines and partial lines that age past the existing eight-second
+liveness window. A serial reconnect clears incomplete input.
+
+An explicit `ULTRASONIC:999` line from the sensor board reports no echo. The Pi
+keeps the level value at `999` and adds `noEchoAt` equal to `updatedAt` on
+`devices/<id>/sensors/level`. It publishes transitions immediately and refreshes
+ongoing reports at the normal 5 s interval. A measured echo, a disconnected board
+or a quiet level stream over 8 s clears `noEchoAt`. Unavailable level data also
+clears `updatedAt` in both the device and legacy records. The app shows **No echo** for
+a fresh, matching timestamp and explains that the surface may be too close or
+too far. Its distance bar spans roughly 100 cm. The measured number is displayed
+as received. The legacy Firebase value retains `999` for unavailable distance.
+The bin sensor also feeds automatic disposal through the confirmed echoes
+described above. The executor's obstacle sonar serves a dedicated motion role.
 
 ### Completed-route location telemetry (2026-11-17; persisted 2026-11-19)
 
@@ -1197,11 +1508,13 @@ list (`program` "F4000,L980", `speed`, `accel`), read by `parse_run_program`, ch
 mirror's `developerMessage`/`developerResult`/`developerRun`
 (`docs/phone-controls-rundown-2026-11-18.md`).
 
-`PI_REBOOT` / `PI_SHUTDOWN` (the phone's Danger tab, 2026-11-18, `RasPi/pi_power.py`) go to
+`PI_REBOOT` / `PI_SHUTDOWN` (the phone, 2026-11-18, `RasPi/pi_power.py`) go to
 `cloud_pi_power`: `sudo -n -l` must list a password-free root rule for
 `/usr/bin/systemctl reboot|poweroff`, then
-`OperatorControl.pi_power_request` commits (stop latched, confirmed by the executor while the
-link is up; without a link it latches and stores the stop itself). The request is finished
+`OperatorControl.pi_power_request` commits: while the link is up, GARBY parked by the
+controllers' fresh IDLE/AT_DESTINATION report with the stop released (2026-11-25), or the
+stop latched and confirmed by the executor; without a link it latches and stores the stop
+itself unless GARBY was last seen parked or unknown. The request is finished
 `accepted` first; `sudo -n systemctl <verb>` runs 2 s later, after the outcome write even if
 that write failed. Until a failure is reported (`pi_power_result`) no other operator action
 is taken. Nothing is sent to the controllers. The mirror's `canPowerPi` is the Pi's rule and
@@ -1215,6 +1528,54 @@ current scan (before any station wall is taken out) and its markers to
 `devices/<id>/map/frame`, at most every 0.5 s (1 s on a hot Pi), never from a scan older than
 0.8 s. `RasPi/map_frame_golden.json` is also the Android decoder's test input. Details, rules
 and first-use steps: `docs/phone-control-headless-2026-11-15.md`.
+
+The executor reports the optical sweep as
+`[TOF:2:<R|F|O>:<L|R|->:<15 base36 pairs>]`. The pairs cover −70° to +70° in
+10° steps. `00` is no return, `--` is unknown, and positive values are centimetres.
+The 42-byte line fits three default-MTU notifications. The bridge and Pi also
+accept the seven-field `[TOF:1:...]` report. The Pi validates the report and
+its freshness before writing `operator.frontRangeState`. The leased
+`map/frame.frontRange` carries the receipt age, seven legacy `mm` values and the
+optional fifteen-value `p` profile in millimetres. The Map connects neighboring
+positive readings at similar depths. Activity and Map show sensor status even
+without a live LiDAR frame. The reports grant no motion permission.
+
+The look's map travels as `[TOFM:1:<forward>,<left>[p];...]`.
+
+- **Sender.** The executor sends up to 8 points nearest the path's middle, in cm from
+  the sensor, with `p` for a post. It sends every 0.5 s and on change while the link is
+  up, and once empty after the map empties.
+- **Relay.** The S3 forwards it as an ordinary executor line.
+- **Pi.** `cloud_control.decode_front_range_map` checks the format and bounds. The map
+  frame carries the points as `frontRange.o` (`[forward, left, post]`) while they are
+  no more than 1.6 s old.
+- **App.** The app draws them as cyan squares. They are display only.
+- **Hold text.** The mirror's `motionHold` changes once a new value has lasted 1 s
+  (`cloud_control.SettledText`), so the half-second checks at each straight's start no
+  longer redraw the phone's cards. The status file uses the same mirror. The monitor
+  and the logs show every change.
+
+The phone’s stationary **Optical range sweep** test uses its own owner-bound
+`commands/frontRangeMap` lease. The Pi admits it from linked IDLE with a synchronized
+clock, fresh confirmation that the stop is released and front ranging is enabled,
+and no pending operator action. It sends low-priority `[TM:<id>]` renewals. The bridge
+validates their session and queue age. The executor independently checks stationary
+IDLE, the operator stop and whether the sensor is enabled and initialized. It reports each settled
+measurement as `[TR:<id>:<bin>:<mm>]`. The diagnostic profile uses a 20 ms Short-mode
+shot, a 4 × 4 receive window and 4° servo steps. The bridge checks the bearing code and
+limits the relay to one report per 40 ms. The Pi publishes fresh bearings using BLE
+receipt times to `map/frontRange`, independently of LiDAR. The version 1 frame supplies
+the 8° grid and carries the 4° grid in its optional `profile` member. The app traces the visible
+surface at sensor height with fresh, adjacent returns at similar distances. The executor
+parks on timeout and restores the full receive window at 20 ms Short mode before recording
+fresh motion evidence. Developer session events and true ranging dropouts have distinct
+log lines. [Sweep protocol and limits](docs/optical-surface-sweep-2026-12-01.md)
+
+After an emergency stop, Home offers **Continue run** on a confirmed stop and
+the Pi's `canContinue` permission. The command is `[OP:<id>:CONTINUE]` through
+the same operator relay used by Controls. The executor starts at its RAM
+checkpoint with fresh motion evidence. **Release stop** is the Home action
+when there is no resumable route. [Diagnosis and checks](docs/front-range-phone-2026-11-30.md)
 
 The Home trip tracker uses `operator.trip` from `RasPi/trip_progress.py`. Its `direction` matches
 the executor's route and travel mode, `step` is zero-based, `count` is the number of legs, and
@@ -1238,7 +1599,7 @@ outputs created; LOAD a valid HX711 sample under `LOAD_SAMPLE_MAX_AGE_MS`), `[TE
 (the heading stream at the executor) and the S3's `[BRIDGE MPU VALID|INVALID]` /
 `[BRIDGE DIAG .. mpu=<problem>/..]`. A report older than 20 s, an `[MCU READY]` or a down link
 reads unknown. Details carry no changing numbers, so they do not rewrite the mirror. The app's
-Activity tab shows it at the bottom; Home keeps only connections and Pi health. While
+Status tab shows it; the Developer tab keeps the raw numbers. While
 `commands/logs.leaseAt` is under 45 s old, `cloud_control.LogPublisher` writes the run's log
 buffer (`log_support.WindowLogHandler`, now kept in headless runs) to `devices/<id>/logs/lines/<seq
 % 200>` = `{seq, level: I|W|E, text}`: every slot on a new lease (empty ones deleted), then only
@@ -1358,3 +1719,4 @@ release or a power cycle) or `[RESET:<id>]` over OUTBOUND COMPLETE. The executor
 `[RESET FAILED:<id>]` with no side effect. The operator mirror carries `route`; the Developer's
 `DEV_PLACE_*` set the place by hand and `DEV_ROUTE_TO_*` run a route from a place they set first.
 Request gating only: it never grants motion.
+

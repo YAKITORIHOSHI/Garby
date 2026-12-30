@@ -101,7 +101,7 @@ static uint32_t executorStateAtMs = 0;
 #define TRANSPORT_STATS_INTERVAL_MS   10000UL
 #define BRIDGE_CPU_FREQUENCY_MHZ         160
 #define BRIDGE_TX_POWER_DBM                9
-#define BRIDGE_FIRMWARE_ID       "RUNSTART-20261123"
+#define BRIDGE_FIRMWARE_ID       "TOFFIX-20261203"
 
 // Steering is continuous in the executor (HeadingControl.h). Bridge steering
 // tunables, the permission rules and the W line format are in SteeringAssist.h.
@@ -155,14 +155,17 @@ static StaticQueue_t controlQueueState;
 static StaticQueue_t sidesQueueState;
 static StaticQueue_t sensorQueueState;
 static StaticQueue_t healthQueueState;
+static StaticQueue_t tofMapQueueState;
 static uint8_t controlQueueStorage[CONTROL_QUEUE_DEPTH * sizeof(BleFrame)];
 static uint8_t sidesQueueStorage[sizeof(BleFrame)];
 static uint8_t sensorQueueStorage[sizeof(BleFrame)];
 static uint8_t healthQueueStorage[sizeof(BleFrame)];
+static uint8_t tofMapQueueStorage[sizeof(BleFrame)];
 static QueueHandle_t controlQueue = nullptr;
 static QueueHandle_t sidesQueue   = nullptr;
 static QueueHandle_t sensorQueue  = nullptr;
 static QueueHandle_t healthQueue  = nullptr;
+static QueueHandle_t tofMapQueue  = nullptr;
 
 // Counted in the NimBLE host task (callbacks); the session number and the
 // oversize count also in loop(). "++" on a volatile is a separate load and store,
@@ -418,16 +421,21 @@ void sendNotification(const char* msg) {
   // Default ATT MTU allows only 20 notification bytes. A requested MTU of 247
   // does not prove the Pi negotiated it. '~' starts a line, '+' continues it,
   // and newline ends it, so long reset IDs cannot truncate.
+  // Each notification holds one of NimBLE's 12 buffers until it is sent: in 20-byte
+  // pieces a status burst used them all and the Pi's writes were refused
+  // (INSUFFICIENT_RESOURCE, 2026-12-03). So a line goes whole within the negotiated MTU.
   const uint32_t session = connectionSession;
   const uint16_t handle = activeConnHandle;
+  const uint16_t mtu = pServer != nullptr ? pServer->getPeerMTU(handle) : 0;
+  const size_t room = mtu > 23 ? min((size_t)mtu - 3U, (size_t)BLE_FRAME_MAX_BYTES) : 20U;
   size_t offset = 0;
   do {
     if (!deviceConnected || session != connectionSession) return;
-    uint8_t frame[20];
+    uint8_t frame[BLE_FRAME_MAX_BYTES];
     frame[0] = offset == 0 ? '~' : '+';
     size_t used = 1;
-    while (used < sizeof(frame) && offset < length) frame[used++] = msg[offset++];
-    if (offset == length && used < sizeof(frame)) {
+    while (used < room && offset < length) frame[used++] = msg[offset++];
+    if (offset == length && used < room) {
       frame[used++] = '\n';
       offset++;
     }
@@ -707,6 +715,17 @@ static void evaluateSteeringFrame(const String& sidesVal) {
       sendMcuLine(line, false);
     if (formatCentreLine(line, sizeof(line), acquisition, totalAgeMs, f))
       sendMcuLine(line, false);
+
+    float edges = 0;
+    if (totalAgeMs <= STEERING_MAX_AGE_MS &&
+        extractField(sidesVal, "E=", edges) == FieldParseStatus::VALID &&
+        edges >= 0 && edges <= 3 && floorf(edges) == edges) {
+      char payload[42];
+      snprintf(payload, sizeof(payload), "E,%lu,%lu,%u", (unsigned long)acquisition,
+               (unsigned long)totalAgeMs, (unsigned)edges);
+      snprintf(line, sizeof(line), "%s*%02X", payload, (unsigned)lineChecksum(payload));
+      sendMcuLine(line, false);
+    }
   }
 
   // The wall fit is measurement only. It is forwarded with its total age so the
@@ -1138,6 +1157,13 @@ static bool isHealthPacket(const char* bytes, size_t length) {
   return true;
 }
 
+static bool validTofMapId(const char* id) {
+  for (unsigned i = 0; i < 8; ++i) {
+    if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) return false;
+  }
+  return true;
+}
+
 static bool developerDecimal(const String& value, uint64_t* out, bool zero = false) {
   if (!value.length() || value.length() > 16 || (value.length() > 1 && value.charAt(0) == '0')) return false;
   uint64_t number = 0;
@@ -1404,6 +1430,7 @@ static void resetIngressQueues() {
   if (sidesQueue != nullptr)   xQueueReset(sidesQueue);
   if (sensorQueue != nullptr)  xQueueReset(sensorQueue);
   if (healthQueue != nullptr)  xQueueReset(healthQueue);
+  if (tofMapQueue != nullptr)  xQueueReset(tofMapQueue);
 }
 
 static void enqueueBleWrite(const char* bytes, size_t length) {
@@ -1422,6 +1449,12 @@ static void enqueueBleWrite(const char* bytes, size_t length) {
   frame.payload[length] = '\0';
   trimFrame(frame);
   if (frame.length == 0) return;
+  // A diagnostic renewal has its own mailbox and never updates link liveness.
+  if (frameStartsWith(frame, "[TM:")) {
+    if (tofMapQueue != nullptr && length == 13 && memcmp(bytes, "[TM:", 4) == 0 &&
+        bytes[12] == ']' && validTofMapId(bytes + 4)) xQueueOverwrite(tofMapQueue, &frame);
+    return;
+  }
   // Reject malformed health envelopes before generic control classification
   // or protocol-fault handling. They cannot fill safety queues or replace the
   // last valid health snapshot. Validate the untrimmed bytes and exact length.
@@ -1593,10 +1626,19 @@ static void processBleIngress() {
       frameIsCurrent(frame, SENSOR_FRAME_MAX_AGE_MS)) {
     processAndRelayMessage(frame.payload);
   }
-  // Health is the lowest-priority mailbox and never shares sensor capacity.
+  // Health and the diagnostic lease never share sensor capacity.
   if (healthQueue != nullptr && xQueueReceive(healthQueue, &frame, 0) == pdPASS &&
       frameIsCurrent(frame, HEALTH_FRAME_MAX_AGE_MS)) {
     processAndRelayMessage(frame.payload);
+  }
+  if (tofMapQueue != nullptr && xQueueReceive(tofMapQueue, &frame, 0) == pdPASS &&
+      mcuTxMutex != nullptr && xSemaphoreTake(mcuTxMutex, 0)) {
+    // The Developer sweep runs only while the emergency stop holds GARBY (owner, 2026-12-03).
+    if (piReady && mcuReady && bleBridgeSignalSent && operatorStopLatched &&
+        frameIsCurrent(frame, 250U) && ESP_Serial.availableForWrite() >= frame.length + 2) {
+      ESP_Serial.println(frame.payload);  // unacknowledged, no UART flow-control state
+    }
+    xSemaphoreGive(mcuTxMutex);
   }
 }
 
@@ -1684,11 +1726,13 @@ void setup() {
     1, sizeof(BleFrame), sensorQueueStorage, &sensorQueueState);
   healthQueue = xQueueCreateStatic(
     1, sizeof(BleFrame), healthQueueStorage, &healthQueueState);
+  tofMapQueue = xQueueCreateStatic(
+    1, sizeof(BleFrame), tofMapQueueStorage, &tofMapQueueState);
   emergencyQueue = xQueueCreateStatic(
     1, sizeof(BleFrame), emergencyQueueStorage, &emergencyQueueState);
   mcuTxMutex = xSemaphoreCreateMutexStatic(&mcuTxMutexState);
   if (controlQueue == nullptr || sidesQueue == nullptr ||
-      sensorQueue == nullptr || healthQueue == nullptr ||
+      sensorQueue == nullptr || healthQueue == nullptr || tofMapQueue == nullptr ||
       emergencyQueue == nullptr || mcuTxMutex == nullptr) {
     Serial.println("[BRIDGE] ERROR: static transport initialization failed");
   }
@@ -1783,8 +1827,86 @@ static char mcuRxBuffer[MCU_UART_LINE_MAX_BYTES + 1U] = {};
 static size_t mcuRxLength = 0;
 static bool mcuRxDiscarding = false;
 
+static int base36Digit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+  return -1;
+}
+
+// From executor UART only. V1 has seven mm fields; V2 has fifteen two-byte
+// centimetre fields (base36, "--" unknown). Both fit three notifications.
+static bool validFrontRangeFrame(const char* line) {
+  const size_t length = strlen(line);
+  if (length < 25 || length > 46 || strncmp(line, "[TOF:", 5) != 0 || line[6] != ':' ||
+      !strchr("RFO", line[7]) || line[8] != ':' || !strchr("LR-", line[9]) ||
+      line[10] != ':') return false;
+  const bool ready = line[7] == 'R';
+  if (!ready && line[9] != '-') return false;
+  const char* field = line + 11;
+  if (line[5] == '2') {
+    if (length != 42 || line[41] != ']') return false;
+    for (; field < line + 41; field += 2) {
+      if (field[0] == '-' && field[1] == '-') continue;
+      const int high = base36Digit(field[0]), low = base36Digit(field[1]);
+      if (!ready || high < 0 || low < 0 || high * 36 + low > 400) return false;
+    }
+    return true;
+  }
+  if (line[5] != '1') return false;
+  for (unsigned i = 0; i < 7; ++i) {
+    const char* digits = *field == '-' ? field + 1 : field;
+    if (*digits < '0' || *digits > '9') return false;
+    char* end = nullptr;
+    const long mm = strtol(field, &end, 10);
+    if ((mm < 0 && (mm != -1 || end - field != 2)) || mm > 4000 ||
+        (!ready && mm != -1) || (*field == '-' && mm == 0) ||
+        *end != (i < 6 ? ',' : ']')) return false;
+    field = end + 1;
+  }
+  return *field == '\0';
+}
+
+static bool validTofMapReading(const char* line) {
+  const size_t length = strlen(line);
+  if (length < 17 || length > 20 || !validTofMapId(line + 4) || line[12] != ':' ||
+      !strchr("0123456789abcdefghijklmnopqrstuvw", line[13]) ||
+      line[14] != ':' || line[length - 1] != ']') return false;
+  const char* value = line + 15;
+  if (strcmp(value, "-1]") == 0 || strcmp(value, "0]") == 0) return true;
+  if (*value < '1' || *value > '9') return false;
+  char* end = nullptr;
+  const long mm = strtol(value, &end, 10);
+  return end == line + length - 1 && mm <= 4000;
+}
+
 static void handleMcuLine(const char* mcuMsg) {
   if (mcuMsg == nullptr || mcuMsg[0] == '\0') return;
+  if (strncmp(mcuMsg, "[TR:", 4) == 0) {
+    // The executor sends one result per 20 ms shot (TOFSWEEP-20261203); 15 ms passes
+    // them through its poll jitter and still rejects a burst.
+    static uint32_t lastSent = 0, lastSession = 0;
+    const uint32_t now = millis();
+    const uint32_t session = connectionSession;
+    if (deviceConnected && piReady && mcuReady && operatorStopLatched &&
+        (session != lastSession || now - lastSent >= 15) && validTofMapReading(mcuMsg)) {
+      lastSent = now;
+      lastSession = session;
+      sendNotification(mcuMsg);
+    }
+    return;
+  }
+  if (strncmp(mcuMsg, "[TOF:", 5) == 0) {
+    static uint32_t lastSent = 0, lastSession = 0;
+    const uint32_t now = millis();
+    const uint32_t session = connectionSession;
+    if (deviceConnected && mcuReady && (session != lastSession || now - lastSent >= 200) &&
+        validFrontRangeFrame(mcuMsg)) {
+      lastSent = now;
+      lastSession = session;
+      sendNotification(mcuMsg);
+    }
+    return;
+  }
 
   const String operatorMessage(mcuMsg);
   expireDeveloperTest((uint32_t)millis());

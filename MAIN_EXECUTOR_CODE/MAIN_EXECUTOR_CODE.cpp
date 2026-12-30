@@ -1,9 +1,12 @@
 #include "MAIN_EXECUTOR_CODE.h"
+#include "FrontRangeSweep.h"
+#include <Wire.h>
+#include <VL53L1X.h>
 
 // ============================================================
 // GLOBAL OBJECT DEFINITIONS
 // ============================================================
-HX711             scale;
+static HX711      scale;
 HardwareSerial    ESP_Serial(1);
 HardwareSerial    Air780(2);
 Servo             servo;
@@ -32,21 +35,25 @@ bool          idleMode             = false;
 bool          lastConnected        = false;
 bool          movingForward        = false;
 bool          blockedSMSSent       = false;
-bool          loadcellSMSSent      = false;
 float frontDistance = 0.0f;
 float leftDistance  = 0.0f;
 float rightDistance = 0.0f;
-bool isTrashbinFull = false;
 // Fail closed: motion is not allowed until fresh GO packets are confirmed.
 bool shouldStop     = true;
-bool sensorTripped  = false;
 bool pathCommandSeen = false;
 bool linkFaultActive = true;
 unsigned long lastPathCommandMs = 0;
-unsigned long lastSensorPacketMs = 0;
 uint8_t clearPathCommandCount = 0;
 
-ReceivedDatas data;
+// The Pi's latest SENSOR frame: distinct inputs for alarm hysteresis, threshold
+// qualification and the idle-at-Base offer. It ages out independently of path and readiness.
+struct PiSensorEvidence {
+  uint32_t atMs;
+  bool seen, base, binKnown, binFull, gasHigh;
+  bool binQualified, gasQualified;
+};
+static PiSensorEvidence piSensors = {};
+static void forgetPiOffer() { piSensors.base = false; }
 
 GarbyState garbyState  = GarbyState::IDLE;
 bool       resetQueued = false;
@@ -179,51 +186,141 @@ static void abortDeveloperTest(const char* reason) {
   emergencyStopMotors();
 }
 
-static portMUX_TYPE ultrasonicMux = portMUX_INITIALIZER_UNLOCKED;
-static volatile bool ultrasonicAwaitingEcho = false;
-static volatile bool ultrasonicEchoRiseSeen = false;
-static volatile bool ultrasonicEchoReady = false;
-static volatile uint32_t ultrasonicEchoRiseUs = 0;
-static volatile uint32_t ultrasonicEchoWidthUs = 0;
-static bool ultrasonicPingInFlight = false;
-static uint32_t ultrasonicPingStartedUs = 0;
-static unsigned long lastUltrasonicPingMs = 0;
-static unsigned long lastFrontSampleMs = 0;
-static uint32_t frontSampleSequence = 0;
+static constexpr uint32_t TOF_BUDGET_MS = 20;  // VL53L1X Short-mode minimum
+static constexpr uint8_t TOF_FULL_WINDOW = 16;  // receive window, SPADs across
+// A thin armchair foot returns little light, and the driver calls everything under 1.5 MCPS no target
+// (owner, 2026-12-24: "ToF sensor should be able to detect an Armchair foot ... real damn thin"). The
+// chip now reports down to TOF_FAINT_MCPS (ST's own default is 1); a return under TOF_SOLID_MCPS
+// counts only when FaintRun finds it narrow, so the floor's faint return at every bearing does not.
+// Estimate until the bench check of the hallway's armchair ([TOF SEES ..] in the log).
+static constexpr float TOF_SOLID_MCPS = 1.5f, TOF_FAINT_MCPS = 0.5f;
+static constexpr uint16_t TOF_FAINT_FAR_MM = 800;  // as far as a hold reaches; the floor shows farther out
+static constexpr uint32_t TOF_POLL_MS = 2;
+static constexpr uint32_t TOF_RESULT_TIMEOUT_MS = 180;
+static constexpr uint32_t TOF_TIMING_SLACK_MS = 12;  // a sweeping result read later has no reliable bearing
+static constexpr uint32_t TOF_RETRY_MS = 2000;
+static constexpr uint32_t TOF_PARKED_INTERVAL_MS = 250;
+static constexpr int16_t TOF_MAX_MM = 4000;
+static constexpr uint16_t TOF_WEAK_HOLD_MM = (uint16_t)(FRONT_RANGE_CLEAR_DISTANCE_CM * 10.0f);
+static constexpr uint16_t TOF_WEAK_FAR_MM = 1300;  // about Short mode's reach
+static VL53L1X tof;
+static bool tofBusStarted = false;
+static bool tofInitialized = false;
+static bool tofRanging = false;        // back-to-back ranging started (owner, 2026-12-03)
+static bool tofFailureReported = false;
+static uint32_t tofReadyAtMs = 0;      // last result, or the start: the timeout reference
+static uint32_t tofPolledAtMs = 0;
+static uint32_t tofRetryAtMs = 0;
+static uint32_t tofRecordedAtMs = 0;   // last parked result kept
+static uint32_t tofDoneAfterMs = 0;    // the shot in progress ends after this
+static bool tofSettling = false;       // results wait for tofValidFromMs
+static uint32_t tofValidFromMs = 0;    // a result whose shot began earlier is discarded
+static int32_t tofShotPosition = 0;    // wheels when the shot in progress began
+static char tofNudge = '-';
+static constexpr uint32_t TOF_MAP_LEASE_MS = 1500;
+// Keep the original 8-degree codes at their bearings. The intervening letters
+// report the extra 4-degree bearings over the same UART/BLE frame.
+static constexpr char TOF_MAP_BINS[] = "0h1i2j3k4l5m6n7o8p9qarbsctduevfwg";
+static constexpr int TOF_MAP_CENTRE_BIN = (sizeof(TOF_MAP_BINS) - 1) / 2;
+static constexpr int TOF_MAP_STEP_DEG = 4;
+static char tofMapId[9] = {};
+static uint32_t tofMapLeaseAtMs = 0;
+static uint8_t tofWindow = 0;  // the receive window set, SPADs across
+// The look (owner, 2026-12-04; serviceLook).
+enum class LookPhase : uint8_t { OFF, AIM, SWEEP };
+static constexpr float LOOK_POSITIONS_PER_MS = FrontRangeSweep::LOOK_DEG_PER_S * 1023.0f / 180000.0f;
+// The route sweep releases a passer-by within about a second; a hold that outlasts this
+// gets the look.
+static constexpr uint32_t LOOK_AFTER_MS = 1500;
+static constexpr uint32_t LOOK_REPEAT_MS = 5000;
+static constexpr uint32_t LOOK_TIMEOUT_MS = 6000;  // aim plus two passes take about 2.5 s
+static LookPhase lookPhase = LookPhase::OFF;
+static uint8_t lookPass = 0;
+static bool lookFull = false;  // the second look, with the full window (FrontRangeSweep::Look::UNSEEN)
+static int lookDirection = 1;  // the sweep's way in the pass under way
+static uint32_t lookStartedMs = 0, lookNextAtMs = 0, lookHeldSinceMs = 0;
+static bool lookHeld = false;
+static FrontRangeSweep::Look lookVerdict = FrontRangeSweep::Look::NONE;
+static bool frontRangeMapChanged = false;
+
+static uint32_t lastFrontSampleMs = 0;
 static bool latestFrontSampleValid = false;
-static float latestFrontRawCm = 999.0f;
 static float frontFilterWindow[3] = {999.0f, 999.0f, 999.0f};
 static uint8_t frontFilterIndex = 0;
 static uint8_t frontFilterCount = 0;
-static uint8_t ultrasonicBlockedCount = 0;
-static uint8_t ultrasonicClearCount = 0;
+static uint8_t frontBlockedCount = 0;
+static uint8_t frontClearCount = 0;
 static bool frontObstacleLatched = false;
 static bool frontEmergencyActive = false;
-// Every completed sonar sample at any bearing: a hold's clearance evidence clock.
-static uint32_t sonarEvidenceSequence = 0;
+// Every usable range at any bearing advances a hold's clearance evidence.
+static uint32_t frontRangeEvidenceSequence = 0;
 
-// Sonar sweep (2026-11-12): where the servo points and what each bearing saw.
-static SonarSweep sonarSweep;
-static int ultrasonicPingCommand = DEFAULT_VIEW;    // servo command the ping in flight was aimed at
-static unsigned long ultrasonicEchoHighSinceMs = 0;
-static bool spinInProgress = false;                 // spinning in place: forward-only pings
+static FrontRangeSweep frontRangeSweep;
+static bool spinInProgress = false;                 // spinning in place: forward-only ranges
 static bool spinSonarCheck = false;                 // inside a turn: floor-level spin clearance applies
-// Owner, 2026-11-19: "Sonar detection will only work during the long hallway run and
-// not on centering and turning, let the lidar handle that." Inside a route the
-// obstacle sonar holds and slows only the long hallway straight (the straight that
-// centres on the walls: safeMoveDistance with nudging on, set below). Turns, calibration
-// bumps, the leaving steps and parking leave it out; the LiDAR holds them (since the
-// evening of 2026-11-19 only moving objects, outside the long hallway: the Pi's
-// movers-only steps). Outside a route nothing changes,
-// and a Developer test keeps its own sonar selection.
+// The VL53L1X protects the leaving straight and the long hallway in either
+// normal route, plus the long hallway on reverse traversal. Other steps use
+// their existing LiDAR gates. Developer tests keep their selected sensors.
 static bool sonarHallwayRun = false;
-// True while a route drives anything but that straight: the sonar neither holds nor
-// slows it then. Its pings and sweep go on (telemetry and the next hallway run).
+static int32_t meanWheelPosition() {
+  if (!stepper1 || !stepper2) return 0;
+  return (int32_t)(((int64_t)stepper1->getCurrentPosition() + stepper2->getCurrentPosition()) / 2);
+}
+
+struct LeavingStraight {
+  LeavingStraight(int32_t startPosition, int32_t maxSteps, int32_t& target)
+      : start(startPosition), limit(maxSteps), goal(target) {}
+
+  const int32_t start;
+  const int32_t limit;
+  int32_t& goal;
+  HeadingControl::CentreGuide guide;
+  bool limited = false;
+
+  bool centreTravel(uint32_t now, int32_t* out) {
+    HeadingControl::CentreView view;
+    int32_t atScan = 0;
+    if (heading.centreViewSince(now - HeadingControl::WALL_MAX_AGE_MS, now, &view) &&
+        heading.meanPositionAt(view.scanMs, now, &atScan)) {
+      guide.addView(view.acquisition, atScan, view.offsetCm);
+    }
+    if (!guide.confirmed()) return false;
+    const int64_t centre = (int64_t)guide.centrePosition() - start;
+    limited = centre > limit;
+    *out = centre < 0 ? 0 : limited ? limit : (int32_t)centre;
+    return true;
+  }
+};
+
+static LeavingStraight* leavingStraight = nullptr;
+
+static bool routeFrontRangeActive() {
+  return leavingStraight || sonarHallwayRun;
+}
+
+// The look's map rides on odometry: wheel travel along the heading from the hallway's (the
+// walls', else the route's). The centring's wall-fused lateral estimate can jump, or stand
+// still without walls.
+static int32_t mapOdometryPosition = 0;
+static float mapOdometryLateralCm = 0.0f;
+
+static FrontRangeSweep::Path frontRangePath() {
+  const int32_t position = meanWheelPosition();
+  const float headingDeg = heading.heading() - heading.parallelHeading((uint32_t)millis());
+  const float scale = leavingStraight ? leavingStraight->guide.stepsPerCm() : HeadingControl::PARK_FLOOR_STEPS_PER_CM;
+  mapOdometryLateralCm += (float)(position - mapOdometryPosition) / scale * sinf((float)(headingDeg * DEG_TO_RAD));
+  mapOdometryPosition = position;
+  if (!leavingStraight) return {position, scale, -1.0f, mapOdometryLateralCm, headingDeg};
+  const int64_t left = (int64_t)leavingStraight->start + leavingStraight->goal - position;
+  return {position, scale, fmaxf(0.0f, (float)left / scale) + LEAVING_FRONT_RANGE_MARGIN_CM,
+          mapOdometryLateralCm, headingDeg};
+}
+
 static bool sonarLeftOut() {
   if (developerExecuting) return false;  // the test's own selection (testBypassesSonar)
   const bool route = garbyState == GarbyState::RUNNING || garbyState == GarbyState::RETURNING ||
                      garbyState == GarbyState::REVERSING;
-  return route && !sonarHallwayRun;
+  return route && !routeFrontRangeActive();
 }
 // Reverse parking (2026-11-16): between [BACK:START] and [BACK:END] the robot drives
 // backwards. The sonar faces away from that travel: it neither holds nor slows it.
@@ -238,17 +335,11 @@ static const char* parkingHoldReason = nullptr;
 static bool stationStep = false;                    // LiDAR walls are the station's: no wall alignment
 static bool stationWallAhead = false;               // the sonar faces the station wall
 static int32_t stationStepsBeyondLeg = 0;           // straight travel toward that wall after this leg
-// Leaving a parking spot for the hallway centre (2026-11-18): straight travel after
-// this leg before the route turns, or -1 on every other step.
-static int32_t leavingStepsBeyondLeg = -1;
 static char legNotice[40] = "";
 static unsigned long legNoticeSentMs = 0;
 static char tripNoticePrefix[16] = "";
 static unsigned long tripNoticeSentMs = 0;
 static void serviceLegReport();
-static bool surveyPassActive = false;               // a low-power hold's periodic survey
-static unsigned long lastSurveyPassMs = 0;
-static int surveyPassSteps = 0;
 
 // Low-power hold and buzzer state (2026-11-12).
 static bool lowPowerActive = false;
@@ -266,16 +357,28 @@ static bool operatorEmergencyLatched = false;
 static void restoreOperatorStop() {
   operatorEmergencyLatched = operatorStopMarker == OPERATOR_STOP_MARKER;
 }
+// A threshold may not start a run by itself until the operator starts one, sets the place to
+// Base, or (after a reverse run or a return to Base) the thresholds clear. Set where the wheels
+// were driven off the route: a Developer test or arrow, "Reverse to start", and a return to Base
+// (2026-12-05 evening: the same full bin set off again). Until 2026-11-25 the emergency stop
+// and its Release set it too, so after every power-on (the phone's shutdown needed the stop)
+// nothing ran by itself: the owner, "it should bypass release stop and all and run all by itself".
 static bool operatorManualStartRequired = false;
+static bool automaticHeldUntilClear = false;  // ... a reverse run or a return: emptying the bin re-arms it
 static bool operatorSonarEnabled = true;
 void initOperatorControls() { restoreOperatorStop(); }
-bool operatorAutomaticStartAllowed() { return !operatorManualStartRequired; }
 static String operatorLastId, operatorLastAction, operatorLastFailure;
 static bool operatorLastAccepted = false;
 static bool operatorRebootScheduled = false;
 static unsigned long operatorRebootAtMs = 0;
 static bool motorsRunning();
-static void cancelUltrasonicPing();
+static bool frontRangeCoverageFresh();
+static bool sonarClearForResume();
+static void resetFrontRangeEvidence(bool requireClear = true);
+static void serviceFrontRangeReport();
+static void serviceFrontRangeMapReport();
+static void stopTofMap(const char* event = "[TOF MAP:STOP]");
+static void renewTofMap(const String& packet);
 static void sendOperatorStatus();
 static void serviceOperatorReboot();
 
@@ -290,10 +393,9 @@ static void serviceDeveloperWatchdog() {
                            ? developerHoldCode("TEST_TIMEOUT") : "TEST_TIMEOUT");
 }
 
-// Defined with the ultrasonic/servo implementation below. These declarations
-// let every motor loop service safety sensing without blocking on pulseIn().
+// The servo position is shared by the route loops and the ToF sweep.
 static void commandServoTracked(int angle);
-static bool servoSettled();
+static bool frontRangeSweeping();
 
 static volatile bool smsWorkerBusy = false;
 static volatile bool modemServiceBusy = false;
@@ -346,55 +448,222 @@ static uint32_t blockedNoticeAtMs = 0;
 
 static portMUX_TYPE loadCellMux = portMUX_INITIALIZER_UNLOCKED;
 static float sampledLoadKg = -1.0f;
-static uint32_t loadSampleSequence = 0;
+static float loadWindowKg[3] = {};
+static uint8_t loadWindowNext = 0;
 static uint32_t lastLoadSampleMs = 0;
 static bool loadSampleValid = false;
+static bool loadAboveThreshold = false;
+static uint32_t loadAboveSinceMs = 0;
+enum class ThresholdEvidence : uint8_t { UNKNOWN, BELOW, BETWEEN, OVER };
+// What the worker last saw of the converter, for the [LOAD ..] line (telemetry only).
+enum class LoadState : uint8_t { NO_CONVERTER, ZEROING, OK, SATURATED, STUCK, NEGATIVE, HEAVY };
+static LoadState loadWorkerState = LoadState::NO_CONVERTER;
+static long loadRawCounts = 0, loadZeroCounts = 0;
+static uint32_t lastLoadReadMs = 0;
+static bool loadReadSeen = false;
+static bool loadDetailDue = true;
 
-static void recordLoadCellSample(float readingKg) {
-  float corrected = readingKg - 0.010f;
-  if (corrected > -0.05f && corrected < 0.05f) corrected = 0.0f;
-  const bool valid = isfinite(corrected) && corrected >= 0.0f && corrected <= LOAD_VALID_MAX_KG;
-  portENTER_CRITICAL(&loadCellMux);
-  sampledLoadKg = valid ? corrected : -1.0f;
-  loadSampleValid = valid;
-  lastLoadSampleMs = (uint32_t)millis();
-  loadSampleSequence++;
-  portEXIT_CRITICAL(&loadCellMux);
+static float medianOfThree(float a, float b, float c) {
+  if (a > b) { const float t = a; a = b; b = t; }
+  if (b > c) { const float t = b; b = c; c = t; }
+  if (a > b) { const float t = a; a = b; b = t; }
+  return b;
 }
 
-bool getLoadCellSample(float& kilograms, uint32_t& sequence) {
+// Call with loadCellMux held.
+static bool loadCellSampleFresh(uint32_t now) {
+  return loadSampleValid && now - lastLoadSampleMs <= LOAD_SAMPLE_MAX_AGE_MS;
+}
+
+static float recordLoadCellSample(float kilograms) {
+  if (kilograms < 0.05f && kilograms >= -LOAD_ZERO_BAND_KG) kilograms = 0.0f;
+  const bool valid = isfinite(kilograms) && kilograms >= 0.0f && kilograms <= LOAD_VALID_MAX_KG;
   portENTER_CRITICAL(&loadCellMux);
-  kilograms = sampledLoadKg;
-  sequence = loadSampleSequence;
-  const bool valid = loadSampleValid &&
-      (uint32_t)((uint32_t)millis() - lastLoadSampleMs) <= LOAD_SAMPLE_MAX_AGE_MS;
+  const uint32_t now = (uint32_t)millis();
+  const bool wasFresh = loadCellSampleFresh(now);
+  const bool continuesAbove = wasFresh && loadAboveThreshold;
+  if (!wasFresh || !valid) {
+    for (float& entry : loadWindowKg) entry = kilograms;
+    loadWindowNext = 0;
+  }
+  if (valid) {
+    loadWindowKg[loadWindowNext] = kilograms;
+    loadWindowNext = (loadWindowNext + 1) % 3;
+    sampledLoadKg = medianOfThree(loadWindowKg[0], loadWindowKg[1], loadWindowKg[2]);
+  } else {
+    sampledLoadKg = -1.0f;
+  }
+  // Use every conversion, including one between polls that the filtered view can miss.
+  loadAboveThreshold = valid && kilograms >= LOAD_TRIGGER_KG;
+  if (loadAboveThreshold && !continuesAbove) loadAboveSinceMs = now;
+  loadSampleValid = valid;
+  lastLoadSampleMs = now;
+  const float filteredKg = sampledLoadKg;
+  portEXIT_CRITICAL(&loadCellMux);
+  return filteredKg;
+}
+
+bool getLoadCellSample(float& kilograms) {
+  portENTER_CRITICAL(&loadCellMux);
+  const bool valid = loadCellSampleFresh((uint32_t)millis());
+  kilograms = valid ? sampledLoadKg : -1.0f;
   portEXIT_CRITICAL(&loadCellMux);
   return valid;
 }
 
+static ThresholdEvidence weightEvidence() {
+  portENTER_CRITICAL(&loadCellMux);
+  const bool fresh = loadCellSampleFresh((uint32_t)millis());
+  const bool qualified = fresh && loadAboveThreshold &&
+      lastLoadSampleMs - loadAboveSinceMs >= THRESHOLD_HOLD_MS;
+  const float kilograms = sampledLoadKg;
+  portEXIT_CRITICAL(&loadCellMux);
+  if (!fresh) return ThresholdEvidence::UNKNOWN;
+  if (qualified) return ThresholdEvidence::OVER;
+  return kilograms < LOAD_RELEASE_KG ? ThresholdEvidence::BELOW : ThresholdEvidence::BETWEEN;
+}
+
+static const char* loadStateName(LoadState state) {
+  switch (state) {
+    case LoadState::ZEROING:   return "ZEROING";
+    case LoadState::OK:        return "OK";
+    case LoadState::SATURATED: return "SATURATED";
+    case LoadState::STUCK:     return "STUCK";
+    case LoadState::NEGATIVE:  return "NEGATIVE";
+    case LoadState::HEAVY:     return "HEAVY";
+    default:                   return "NO_CONVERTER";
+  }
+}
+
+static void noteLoadRead(LoadState state, long rawCounts, long zeroCounts) {
+  portENTER_CRITICAL(&loadCellMux);
+  loadWorkerState = state;
+  loadRawCounts = rawCounts;
+  loadZeroCounts = zeroCounts;
+  lastLoadReadMs = (uint32_t)millis();
+  loadReadSeen = true;
+  portEXIT_CRITICAL(&loadCellMux);
+}
+
+// Raw counts, power-on zero and converter state for the Pi's log, so the scale can be checked
+// and calibrated from the phone's Logs tab without a USB cable: when any of them changes, and
+// once per new Pi session. The one-second LOAD_CELL line is the dashboard's weight.
+static void serviceLoadCellDetail() {
+  static uint32_t sentMs = 0;
+  static LoadState sentState = LoadState::NO_CONVERTER;
+  static long sentZero = 0;
+  static float sentKg = -1.0f;
+  const uint32_t now = (uint32_t)millis();
+  if (now - sentMs < 3000UL) return;
+  portENTER_CRITICAL(&loadCellMux);
+  LoadState state = loadWorkerState;
+  const long raw = loadRawCounts, zero = loadZeroCounts;
+  const bool reading = loadReadSeen && now - lastLoadReadMs <= LOAD_SAMPLE_MAX_AGE_MS;
+  const float kg = loadCellSampleFresh(now) ? sampledLoadKg : -1.0f;
+  portEXIT_CRITICAL(&loadCellMux);
+  if (!reading) state = LoadState::NO_CONVERTER;
+  const bool changed = state != sentState || zero != sentZero ||
+                       (state == LoadState::OK && fabsf(kg - sentKg) >= 0.25f);
+  constexpr int maxLineBytes = sizeof("[LOAD RAW=-8388608 ZERO=-8388608 KG=-20.00 STATE=NO_CONVERTER]\n");
+  if ((!changed && !loadDetailDue) || ESP_Serial.availableForWrite() < maxLineBytes) return;
+  sentMs = now;
+  sentState = state;
+  sentZero = zero;
+  sentKg = kg;
+  loadDetailDue = false;
+  ESP_Serial.printf("[LOAD RAW=%ld ZERO=%ld KG=%.2f STATE=%s]\n", raw, zero, kg, loadStateName(state));
+}
+
+static void serviceLoadCellReport() {
+  static uint32_t lastReportMs = 0;
+  const uint32_t now = (uint32_t)millis();
+  // Send telemetry once per second when the UART can take a full line.
+  constexpr int maxLineBytes = sizeof("LOAD_CELL:20.00\n") - 1;
+  if (now - lastReportMs < 1000UL || ESP_Serial.availableForWrite() < maxLineBytes) return;
+
+  float kilograms;
+  getLoadCellSample(kilograms);
+  lastReportMs = now;
+  ESP_Serial.printf("LOAD_CELL:%.2f\n", kilograms);
+}
+
+static bool usableHx711Count(long counts) {
+  // The HX711 holds either endpoint of signed 24-bit output while saturated.
+  return counts > -8388608L && counts < 8388607L;
+}
+
 static void loadCellWorkerTask(void*) {
-  // HX711 reads/taring may wait for the converter. Keep all such waits out of
-  // boot readiness, UART, sonar, and the motor executor.
-  scale.set_scale(CALIBRATION_FACTOR);
+  // Stretch clock pulses for the ESP32. Reset to channel A, gain 128 without
+  // the library's blocking read during begin(); the worker polls DOUT below.
+  scale.begin(LOADCELL_DOUT_PIN, LOADCELL_SCK_PIN, /*fastProcessor=*/true, /*doReset=*/false);
+  scale.power_down();
+  scale.power_up();
+  const uint32_t poweredUpAt = (uint32_t)millis();
   int64_t zeroSum = 0;
   uint8_t zeroCount = 0;
   uint32_t tareStarted = (uint32_t)millis();
   uint32_t lastTareWarning = tareStarted;
-  bool tared = false;
+  long tareCounts = LOAD_CELL_EMPTY_COUNTS;
+  bool tared = usableHx711Count(tareCounts);
+  const bool measuredZero = tared;   // LOAD_CELL_EMPTY_COUNTS: a commissioned, fixed zero
+  long lastRaw = 0, tareFirst = 0;
+  uint8_t sameReads = 0;
+  bool readBefore = false, tareIdentical = false;
+  if (tared) Serial.printf("[LoadCell] Using measured empty-bin counts: %ld\n", tareCounts);
+#if GARBY_LOAD_CELL_DIAGNOSTICS
+  uint32_t lastDiagnosticAt = 0;
+#endif
   for (;;) {
-    if (scale.is_ready()) {
-      if (!tared) {
-        zeroSum += scale.read();
-        if (++zeroCount == 5) {
-          scale.set_offset((long)(zeroSum / zeroCount));
-          tared = true;
-          Serial.printf("[LoadCell] Ready and tared. Zero factor: %ld\n", scale.get_offset());
+    const uint32_t now = (uint32_t)millis();
+    if (scale.is_ready() && (uint32_t)(now - poweredUpAt) < LOAD_POWER_UP_SETTLE_MS) {
+      // Not settled since power-up (LOAD_POWER_UP_SETTLE_MS): clock the conversion out and
+      // use it for nothing, neither the zero nor a weight (2026-11-27).
+      noteLoadRead(LoadState::ZEROING, (long)scale.read(), tared ? tareCounts : 0);
+    } else if (scale.is_ready()) {
+      const long rawCounts = (long)scale.read();
+      if (readBefore && rawCounts == lastRaw) { if (sameReads < LOAD_STUCK_READS) ++sameReads; }
+      else sameReads = 0;
+      lastRaw = rawCounts;
+      readBefore = true;
+      const bool stuck = sameReads >= LOAD_STUCK_READS;
+      const bool rawValid = usableHx711Count(rawCounts) && !stuck;
+      if (stuck && tared && tareIdentical && !measuredZero) {
+        // The zero itself was read from the dead line: measure it again once the line lives.
+        tared = false;
+        zeroSum = 0;
+        zeroCount = 0;
+        tareStarted = now;
+      }
+      const float kilograms = tared && rawValid ? (float)(rawCounts - tareCounts) / LOAD_CELL_COUNTS_PER_KG : NAN;
+      noteLoadRead(stuck ? LoadState::STUCK : !rawValid ? LoadState::SATURATED :
+                   !tared ? LoadState::ZEROING : kilograms < -LOAD_ZERO_BAND_KG ? LoadState::NEGATIVE :
+                   kilograms > LOAD_VALID_MAX_KG ? LoadState::HEAVY : LoadState::OK,
+                   rawCounts, tared ? tareCounts : 0);
+      if (tared) {
+        const float filteredKg = recordLoadCellSample(kilograms);
+#if GARBY_LOAD_CELL_DIAGNOSTICS
+        if (now - lastDiagnosticAt >= 1000UL) {
+          lastDiagnosticAt = now;
+          Serial.printf("[LoadCell] raw=%ld tare=%ld kg=%.3f median=%.3f\n",
+                        rawCounts, tareCounts, kilograms, filteredKg);
         }
+#else
+        (void)filteredKg;
+#endif
+      } else if (!rawValid) {
+        zeroSum = 0;
+        zeroCount = 0;
       } else {
-        recordLoadCellSample(scale.get_units(1));
+        if (zeroCount == 0) { tareFirst = rawCounts; tareIdentical = true; }
+        else if (rawCounts != tareFirst) tareIdentical = false;
+        zeroSum += rawCounts;
+        if (++zeroCount == 5) {
+          tareCounts = (long)(zeroSum / zeroCount);
+          tared = true;
+          Serial.printf("[LoadCell] Ready and tared. Empty-bin counts: %ld\n", tareCounts);
+        }
       }
     }
-    const uint32_t now = (uint32_t)millis();
     if (!tared && (uint32_t)(now - tareStarted) >= 2000UL) {
       zeroSum = 0;
       zeroCount = 0;
@@ -727,150 +996,45 @@ void responsiveDelay(unsigned long durationMs) {
   const unsigned long started = millis();
   while (millis() - started < durationMs) {
     pollESP();
-    serviceUltrasonic();
+    serviceFrontRange();
     serviceBridgeRecovery();
     enforcePathWatchdog();
     vTaskDelay(pdMS_TO_TICKS(2));
   }
 }
 
-// ============================================================
-// PARSE DATA — ReceivedDatas (unchanged)
-// ============================================================
-void ReceivedDatas::setUS(int val) {
-  us.value = val;
-  if      (val == 999) us.status = UltrasonicStatus::UNAVAILABLE;
-  else if (val < 20)   us.status = UltrasonicStatus::EMPTY;
-  else if (val < 40)   us.status = UltrasonicStatus::HALFWAY;
-  else                 us.status = UltrasonicStatus::FULL;
-}
-void ReceivedDatas::setMQ4(int val) {
-  mq4.value = val;
-  if      (val < 0)   mq4.status = MQ4Status::UNAVAILABLE;
-  else if (val < 400) mq4.status = MQ4Status::NORMAL;
-  else if (val < 700) mq4.status = MQ4Status::WARNING;
-  else                mq4.status = MQ4Status::DANGER;
-}
-void ReceivedDatas::setMQ135(int val) {
-  mq135.value = val;
-  if      (val < 0)   mq135.status = MQ135Status::UNAVAILABLE;
-  else if (val < 300) mq135.status = MQ135Status::CLEAN;
-  else if (val < 500) mq135.status = MQ135Status::MODERATE;
-  else if (val < 700) mq135.status = MQ135Status::POOR;
-  else                mq135.status = MQ135Status::VERY_POOR;
-}
-void ReceivedDatas::setMQ137(int val) {
-  mq137.value = val;
-  if      (val < 0)   mq137.status = MQ137Status::UNAVAILABLE;
-  else if (val < 400) mq137.status = MQ137Status::NORMAL;
-  else if (val < 700) mq137.status = MQ137Status::WARNING;
-  else                mq137.status = MQ137Status::DANGER;
-}
-static bool parseSensorNumber(const String& text,
-                              float minimum,
-                              float maximum,
-                              int& out) {
-  String value = text;
-  value.trim();
-  if (value.length() == 0) return false;
-
-  bool hasDigit = false;
-  for (unsigned int i = 0; i < value.length(); ++i) {
-    const char c = value.charAt(i);
-    if (isDigit(c)) {
-      hasDigit = true;
-      continue;
-    }
-    if (c != '+' && c != '-' && c != '.' && c != 'e' && c != 'E') {
-      return false;
-    }
-  }
-  if (!hasDigit) return false;
-
+// SENSOR:US=<cm>|AUTO=<0|1>[|GAS=1][|ARM=1]|Q=<bin><gas>, about once a second.
+// US and GAS include hysteresis. Each Q digit is 1 only with ten seconds of measured evidence.
+// AUTO=1 offers a dispatch from Base. ARM=1 follows a manual place setting.
+struct PiSensorFrame {
+  bool base, binKnown, binFull, gasHigh, arm;
+  bool binQualified, gasQualified;
+};
+static bool parsePiSensorFrame(const String& packet, PiSensorFrame& frame) {
+  constexpr char prefix[] = "SENSOR:US=";
+  if (!packet.startsWith(prefix)) return false;
+  const char* start = packet.c_str() + sizeof(prefix) - 1;
   char* end = nullptr;
-  const char* start = value.c_str();
-  const float parsed = strtof(start, &end);
-  if (end == start || end == nullptr || *end != '\0' || !isfinite(parsed) ||
-      parsed < minimum || parsed > maximum) {
-    return false;
-  }
-  out = (int)lroundf(parsed);
-  return true;
-}
-
-bool ReceivedDatas::parse(const String& raw) {
-  if (!raw.startsWith("SENSOR:")) return false;
-  String body = raw.substring(7);
-  body.trim();
-  if (body.length() == 0) return false;
-
-  int nextUS = 0, nextMQ4 = 0, nextMQ135 = 0, nextMQ137 = 0;
-  bool seenUS = false, seenMQ4 = false, seenMQ135 = false, seenMQ137 = false;
-  int segStart = 0;
-  while (segStart < (int)body.length()) {
-    int pipe = body.indexOf('|', segStart);
-    String seg = (pipe == -1) ? body.substring(segStart)
-                              : body.substring(segStart, pipe);
-    seg.trim();
-    segStart = (pipe == -1) ? (int)body.length() : pipe + 1;
-    if (seg.length() == 0) return false;
-
-    const int eq = seg.indexOf('=');
-    if (eq <= 0 || seg.indexOf('=', eq + 1) != -1) return false;
-    String key = seg.substring(0, eq);
-    String value = seg.substring(eq + 1);
-    key.trim();
-
-    if (key == "US") {
-      if (seenUS || !parseSensorNumber(value, 0.0f, 999.0f, nextUS)) return false;
-      seenUS = true;
-    } else if (key == "MQ4") {
-      if (seenMQ4 || !parseSensorNumber(value, -1.0f, 100000.0f, nextMQ4)) return false;
-      seenMQ4 = true;
-    } else if (key == "MQ135") {
-      if (seenMQ135 || !parseSensorNumber(value, -1.0f, 100000.0f, nextMQ135)) return false;
-      seenMQ135 = true;
-    } else if (key == "MQ137") {
-      if (seenMQ137 || !parseSensorNumber(value, -1.0f, 100000.0f, nextMQ137)) return false;
-      seenMQ137 = true;
-    } else {
-      return false;
-    }
-  }
-
-  // Commit atomically only after the complete telemetry packet validates.
-  if (!seenUS || !seenMQ4 || !seenMQ135 || !seenMQ137) return false;
-  setUS(nextUS);
-  setMQ4(nextMQ4);
-  setMQ135(nextMQ135);
-  setMQ137(nextMQ137);
-  return true;
-}
-int ReceivedDatas::getUSValue()    { return us.value;    }
-int ReceivedDatas::getMQ4Value()   { return mq4.value;   }
-int ReceivedDatas::getMQ135Value() { return mq135.value; }
-int ReceivedDatas::getMQ137Value() { return mq137.value; }
-ReceivedDatas::UltrasonicStatus ReceivedDatas::getUSStatus()    { return us.status;    }
-ReceivedDatas::MQ4Status        ReceivedDatas::getMQ4Status()   { return mq4.status;   }
-ReceivedDatas::MQ135Status      ReceivedDatas::getMQ135Status() { return mq135.status; }
-ReceivedDatas::MQ137Status      ReceivedDatas::getMQ137Status() { return mq137.status; }
-void ReceivedDatas::printAll() {
-  Serial.println("=== ReceivedDatas ===");
-  Serial.printf("  US:    val=%d  status=%d\n", us.value,    (int)us.status);
-  Serial.printf("  MQ4:   val=%d  status=%d\n", mq4.value,   (int)mq4.status);
-  Serial.printf("  MQ135: val=%d  status=%d\n", mq135.value, (int)mq135.status);
-  Serial.printf("  MQ137: val=%d  status=%d\n", mq137.value, (int)mq137.status);
-}
-
-bool sensorReadDecisionMaker(ReceivedDatas& d) {
-  if (d.getMQ4Status()   == ReceivedDatas::MQ4Status::DANGER)      return true;
-  if (d.getMQ135Status() == ReceivedDatas::MQ135Status::VERY_POOR) return true;
-  if (d.getMQ137Status() == ReceivedDatas::MQ137Status::DANGER)     return true;
-  int secondHighCount = 0;
-  if (d.getMQ4Status()   == ReceivedDatas::MQ4Status::WARNING)      secondHighCount++;
-  if (d.getMQ135Status() == ReceivedDatas::MQ135Status::POOR)       secondHighCount++;
-  if (d.getMQ137Status() == ReceivedDatas::MQ137Status::WARNING)    secondHighCount++;
-  return (secondHighCount >= 3);
+  const float distanceCm = strtof(start, &end);
+  if (end == start || start + strspn(start, "0123456789.") != end || !isfinite(distanceCm)) return false;
+  if (distanceCm != 999.0f && (distanceCm <= 0.0f || distanceCm > 600.0f)) return false;
+  if (strncmp(end, "|AUTO=0", 7) != 0 && strncmp(end, "|AUTO=1", 7) != 0) return false;
+  frame.base = end[6] == '1';
+  const char* rest = end + 7;
+  frame.gasHigh = strncmp(rest, "|GAS=1", 6) == 0;
+  if (frame.gasHigh) rest += 6;
+  frame.arm = strncmp(rest, "|ARM=1", 6) == 0;
+  if (frame.arm) rest += 6;
+  frame.binKnown = distanceCm != 999.0f;  // no level is neither full nor empty
+  frame.binFull = distanceCm <= BIN_FULL_DISTANCE_CM;
+  frame.binQualified = frame.gasQualified = false;
+  if (*rest == '\0') return true;  // older Pi: retain its Base offer for the local load cell
+  if (strncmp(rest, "|Q=", 3) != 0 ||
+      (rest[3] != '0' && rest[3] != '1') ||
+      (rest[4] != '0' && rest[4] != '1') || rest[5] != '\0') return false;
+  frame.binQualified = rest[3] == '1';
+  frame.gasQualified = rest[4] == '1';
+  return (!frame.binQualified || frame.binFull) && (!frame.gasQualified || frame.gasHigh);
 }
 
 // ============================================================
@@ -967,6 +1131,233 @@ static bool manualStartConnectionReady() {
          millis() - lastBridgeRxMs <= BRIDGE_RX_STALE_MS;
 }
 
+// ============================================================
+// BIN THRESHOLDS: BUZZER ALARM AND AUTOMATIC RUN (owner, 2026-11-25)
+// ============================================================
+// Weight from the local load cell; bin level and gas confirmed by the Pi. The alarm never
+// depends on whether GARBY may drive: before this, a threshold made no sound at all, and bin
+// and gas evidence did not even reach this controller unless a run was allowed.
+enum ThresholdBit : uint8_t { THRESHOLD_WEIGHT = 1, THRESHOLD_BIN = 2, THRESHOLD_GAS = 4 };
+struct ThresholdAlert {
+  bool active, below;
+  uint32_t belowSinceMs, knownMs;
+};
+static ThresholdAlert weightAlert = {false, false, 0, 0};
+static ThresholdAlert binAlert = {false, false, 0, 0};
+static ThresholdAlert gasAlert = {false, false, 0, 0};
+static uint32_t lastBuzzerAlarmMs = 0;       // the last alarm or reminder
+static uint32_t thresholdsOverMs = 0;        // the last time any threshold was over
+static uint8_t reportedThresholds = 0;
+static const char* reportedAutoWait = "";
+static uint32_t autoWaitReportedMs = 0;
+static bool autoStartPending = false;        // the warning before an automatic run is sounding
+static uint32_t autoStartSinceMs = 0, autoStartOkMs = 0, autoStartWarnedMs = 0;
+static bool autoStartWarned = false;
+
+// True when the threshold has just been reached.
+static bool updateThreshold(ThresholdAlert& alert, ThresholdEvidence evidence, uint32_t now) {
+  if (evidence == ThresholdEvidence::OVER || evidence == ThresholdEvidence::BETWEEN) {
+    const bool rising = evidence == ThresholdEvidence::OVER && !alert.active;
+    if (rising) alert.active = true;
+    alert.below = false;
+    alert.knownMs = now;
+    return rising;
+  }
+  if (evidence == ThresholdEvidence::BELOW) {
+    if (!alert.below) { alert.below = true; alert.belowSinceMs = now; }
+    alert.knownMs = now;
+    if (now - alert.belowSinceMs >= THRESHOLD_CLEAR_MS) alert.active = false;
+    return false;
+  }
+  alert.below = false;  // silence is neither over nor below
+  if (now - alert.knownMs >= THRESHOLD_UNKNOWN_CLEAR_MS) alert.active = false;
+  return false;
+}
+
+static bool piSensorsFresh(uint32_t now) {
+  return piSensors.seen && now - piSensors.atMs <= PI_SENSOR_MAX_AGE_MS;
+}
+
+static ThresholdEvidence piEvidence(bool known, bool held, bool qualified, uint32_t now) {
+  if (!known || !piSensorsFresh(now)) return ThresholdEvidence::UNKNOWN;
+  if (qualified) return ThresholdEvidence::OVER;
+  return held ? ThresholdEvidence::BETWEEN : ThresholdEvidence::BELOW;
+}
+
+static uint8_t thresholdBits() {
+  return (weightAlert.active ? THRESHOLD_WEIGHT : 0) | (binAlert.active ? THRESHOLD_BIN : 0) |
+         (gasAlert.active ? THRESHOLD_GAS : 0);
+}
+
+// Thresholds over right now, on evidence that is still arriving: what may start a run.
+static uint8_t thresholdTriggers(uint32_t now) {
+  const bool fresh = piSensorsFresh(now);
+  return (weightAlert.active && weightEvidence() == ThresholdEvidence::OVER ? THRESHOLD_WEIGHT : 0) |
+         (binAlert.active && fresh && piSensors.binQualified ? THRESHOLD_BIN : 0) |
+         (gasAlert.active && fresh && piSensors.gasQualified ? THRESHOLD_GAS : 0);
+}
+
+// Why a threshold cannot start the route now, or nullptr. An emergency stop is always first,
+// except in the reason told to the Pi (stopLast): there it is named only when nothing else of
+// this controller's own holds the run, and the Pi may then release it (owner, 2026-12-03).
+static const char* automaticRunBlock(uint32_t now, bool stopLast = false) {
+  const bool stopped = operatorEmergencyLatched || lastStopReason == "STOP:OPERATOR";
+  if (stopped && !stopLast) return "EMERGENCY_STOP";
+  if (garbyState != GarbyState::IDLE || outboundComplete) return "NOT_IDLE";
+  if (operatorRebootScheduled) return "RESTARTING";
+  if (routeFaultLatched || resetQueued) return "ROUTE_FAULT";
+  if (!stepper1 || !stepper2) return "MOTORS_UNAVAILABLE";
+  if (motorsRunning()) return "MOVING";
+  if (operatorManualStartRequired) return automaticHeldUntilClear ? "SENT_BACK" : "MOVED_BY_HAND";
+  if (!manualStartConnectionReady()) return "NOT_CONNECTED";
+  if (!heading.headingReady(now)) return "HEADING";
+  if (stopped) return "EMERGENCY_STOP";
+  if (!piSensorsFresh(now) || !piSensors.base) return "NOT_OFFERED";  // the Pi offers none while stopped
+  return nullptr;
+}
+
+// A late BLE write or one missed gyro sample: the warning may ride over it, never the start.
+static bool briefAutoBlock(const char* block) {
+  return block == nullptr || strcmp(block, "NOT_OFFERED") == 0 || strcmp(block, "HEADING") == 0 ||
+         strcmp(block, "NOT_CONNECTED") == 0;
+}
+
+static void cancelAutomaticStart() { autoStartPending = false; }
+
+// A Developer test or arrow that drove the wheels may have left the Base: GARBY's place is
+// no longer certain, so no threshold starts it until the operator says so.
+static void holdAutomaticRuns(bool moved) {
+  cancelAutomaticStart();
+  if (!moved) return;
+  operatorManualStartRequired = true;
+  automaticHeldUntilClear = false;
+}
+
+static void noteAutomaticRunChosen() {
+  // The operator chose a run (or where GARBY stands): thresholds may start the next one.
+  operatorManualStartRequired = false;
+  automaticHeldUntilClear = false;
+}
+
+static void notePiSensorFrame(const PiSensorFrame& frame, uint32_t now) {
+  piSensors.seen = true;
+  piSensors.atMs = now;
+  piSensors.base = frame.base;
+  piSensors.binKnown = frame.binKnown;
+  piSensors.binFull = frame.binFull;
+  piSensors.gasHigh = frame.gasHigh;
+  piSensors.binQualified = frame.binQualified;
+  piSensors.gasQualified = frame.gasQualified;
+  if (frame.arm && garbyState == GarbyState::IDLE) noteAutomaticRunChosen();
+}
+
+static void printThresholdLine(uint8_t bits) {
+  ESP_Serial.printf("[AUTO ALARM:%s]\n",
+      bits == 0 ? "NONE" :
+      bits == THRESHOLD_WEIGHT ? "WEIGHT" : bits == THRESHOLD_BIN ? "BIN" : bits == THRESHOLD_GAS ? "GAS" :
+      bits == (THRESHOLD_WEIGHT | THRESHOLD_BIN) ? "WEIGHT+BIN" :
+      bits == (THRESHOLD_WEIGHT | THRESHOLD_GAS) ? "WEIGHT+GAS" :
+      bits == (THRESHOLD_BIN | THRESHOLD_GAS) ? "BIN+GAS" : "WEIGHT+BIN+GAS");
+}
+
+static void soundThresholdAlarm(uint32_t now) {
+  buzzerAlert(BuzzerAlert::THRESHOLD);
+  lastBuzzerAlarmMs = now;
+}
+
+// The current alarm and what it waits for, for a Pi that has just (re)connected.
+static void reportThresholds() {
+  if (reportedThresholds == 0) return;
+  printThresholdLine(reportedThresholds);
+  if (reportedAutoWait[0]) ESP_Serial.printf("[AUTO WAIT:%s]\n", reportedAutoWait);
+}
+
+// From pollESP(), so in every motion, hold, idle and emergency-stop loop.
+static void serviceThresholds() {
+  const uint32_t now = (uint32_t)millis();
+  const auto weight = weightEvidence();
+  const auto bin = piEvidence(piSensors.binKnown, piSensors.binFull, piSensors.binQualified, now);
+  const auto gas = piEvidence(true, piSensors.gasHigh, piSensors.gasQualified, now);
+  bool reached = updateThreshold(weightAlert, weight, now);
+  reached = updateThreshold(binAlert, bin, now) || reached;
+  reached = updateThreshold(gasAlert, gas, now) || reached;
+  const uint8_t bits = thresholdBits();
+  if (reached) {
+    soundThresholdAlarm(now);
+  } else if (bits && garbyState == GarbyState::IDLE && now - lastBuzzerAlarmMs >= BUZZER_REMIND_EVERY_MS) {
+    buzzerAlert(BuzzerAlert::REMINDER);
+    lastBuzzerAlarmMs = now;
+  }
+  if (bits != reportedThresholds) {
+    reportedThresholds = bits;
+    printThresholdLine(bits);
+    Serial.printf("[THRESHOLD] weight=%d bin=%d gas=%d\n", weightAlert.active ? 1 : 0,
+                  binAlert.active ? 1 : 0, gasAlert.active ? 1 : 0);
+  }
+  if (bits || weight == ThresholdEvidence::BETWEEN ||
+      bin == ThresholdEvidence::BETWEEN || gas == ThresholdEvidence::BETWEEN) thresholdsOverMs = now;
+  else if (automaticHeldUntilClear && now - thresholdsOverMs >= THRESHOLD_CLEAR_MS)
+    noteAutomaticRunChosen();  // the bin was emptied after the reverse run
+  // What keeps a reached threshold from starting the run, named once per change.
+  const char* wait = "";
+  if (bits && garbyState == GarbyState::IDLE) {
+    const char* block = automaticRunBlock(now, true);
+    if (block) wait = block;
+  }
+  if (strcmp(wait, reportedAutoWait) != 0 && now - autoWaitReportedMs >= 2000UL) {
+    reportedAutoWait = wait;
+    autoWaitReportedMs = now;
+    ESP_Serial.printf("[AUTO WAIT:%s]\n", wait[0] ? wait : "NONE");
+  }
+}
+
+// IDLE only (loop()). Any threshold starts the outbound route by itself: first the alarm for
+// AUTO_START_WARNING_MS, with every gate still open at its end, then the normal route behind
+// the normal motion gates. An emergency stop during the warning ends it.
+void serviceAutomaticDisposal() {
+  const uint32_t now = (uint32_t)millis();
+  const uint8_t triggers = thresholdTriggers(now);
+  const char* block = automaticRunBlock(now);
+  if (autoStartPending && now - autoStartOkMs > AUTO_START_GAP_MS) cancelAutomaticStart();
+  if (!triggers || block) {
+    if (!briefAutoBlock(block)) cancelAutomaticStart();
+    return;
+  }
+  autoStartOkMs = now;
+  if (!autoStartPending) {
+    if (autoStartWarned && now - autoStartWarnedMs < AUTO_START_RETRY_MS) return;
+    autoStartPending = true;
+    autoStartWarned = true;
+    autoStartSinceMs = autoStartWarnedMs = now;
+    soundThresholdAlarm(now);
+    ESP_Serial.println("[AUTO START]");
+    Serial.println("[THRESHOLD] Automatic run starts after the alarm");
+    return;
+  }
+  if (now - autoStartSinceMs < AUTO_START_WARNING_MS) return;
+  if (now - piSensors.atMs > AUTO_START_OFFER_MAX_AGE_MS) return;  // the next frame decides
+
+  const char* cause = "[AUTO DISPOSAL:LOAD_CELL]";
+  const char* notice = "GARBY: Load threshold reached. Outbound run requested; motion awaits safety clearance.";
+  if (triggers & THRESHOLD_BIN) {
+    cause = "[AUTO DISPOSAL:BIN_LEVEL]";
+    notice = "GARBY: Bin fill threshold reached. Outbound run requested; motion awaits safety clearance.";
+  } else if (triggers & THRESHOLD_GAS) {
+    cause = "[AUTO DISPOSAL:GAS]";
+    notice = "GARBY: Bin gas threshold reached. Outbound run requested; motion awaits safety clearance.";
+  }
+
+  cancelAutomaticStart();
+  forgetPiOffer();
+  returnComplete = false;
+  routeResume.discard();
+  garbyState = GarbyState::RUNNING;
+  ESP_Serial.println("[RUNNING]");
+  ESP_Serial.println(cause);
+  Serial.println(cause);
+  queueSMSNotice(SmsNoticeKind::TRIP, notice);
+}
+
 static void reportMotionStatus(bool force) {
   String reason;
   if (operatorEmergencyLatched) reason = "EMERGENCY_STOP";
@@ -975,7 +1366,17 @@ static void reportMotionStatus(bool force) {
   else if (developerExecuting && headingFeedbackRequired() && !heading.headingReady(millis())) reason = "STOP:MPU";
   else if (!pathCommandFresh()) reason = "WAITING_FOR_PATH";
   else if (shouldStop) reason = lastStopReason.length() ? lastStopReason : String("WAITING_FOR_PATH");
-  else if (frontObstacleDetected() || (haltWaitingForClearance && haltRequiresLocal)) reason = "LOCAL_OBSTACLE";
+  // A local hold stays named until its clearance is met; then it is only confirming
+  // (2026-12-04: every straight's start showed "obstacle" while its first coverage was
+  // confirmed).
+  else if ((!frontRangeMapActive() && frontObstacleDetected()) ||
+           (haltWaitingForClearance && haltRequiresLocal && !sonarClearForResume())) {
+    reason = lookPhase != LookPhase::OFF ?
+                 (lookVerdict == FrontRangeSweep::Look::MOVING ? "LOCAL_MOVING" : "LOCAL_LOOK") :
+             !frontRangeCoverageFresh() ?
+                 (tofInitialized && routeFrontRangeActive() ? "TOF_COVERAGE" : "TOF_UNAVAILABLE") :
+             frontRangeSweep.thinHolding(millis(), frontRangePath()) ? "LOCAL_THIN" : "LOCAL_OBSTACLE";
+  }
   else if (haltWaitingForClearance) reason = "CONFIRMING_CLEARANCE";
   else if (parkingHoldReason) reason = parkingHoldReason;
   else reason = "CLEAR";
@@ -1028,7 +1429,43 @@ void discardRunCheckpoint() {
   runSavedId = "";
 }
 
+// Which firmware runs and why this board last started (2026-11-27). The Pi's log then names a
+// brownout or a crash, and whether this board was flashed, without a USB cable. Telemetry only.
+static const char* executorResetLabel() {
+#if defined(ARDUINO_ARCH_ESP32)
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXTERNAL";
+    case ESP_RST_SW:        return "SOFTWARE";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WATCHDOG";
+    case ESP_RST_TASK_WDT:  return "TASK_WATCHDOG";
+    case ESP_RST_WDT:       return "WATCHDOG";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "OTHER";
+  }
+#else
+  return "UNKNOWN";
+#endif
+}
+
+// Sent when a Bluetooth session starts and again with a status reply at least 5 s later, in
+// case the first was lost in the connection burst. Older Pi software ignores the line.
+static uint8_t executorBootReportsDue = 0;
+static uint32_t executorBootReportAtMs = 0;
+static void serviceExecutorBootReport() {
+  const uint32_t now = (uint32_t)millis();
+  if (executorBootReportsDue == 0 || (int32_t)(now - executorBootReportAtMs) < 0) return;
+  --executorBootReportsDue;
+  executorBootReportAtMs = now + 5000UL;
+  ESP_Serial.printf("[EXECUTOR BOOT:FW=%s:RESET=%s:UP_S=%lu]\n", EXECUTOR_BUILD_ID,
+                    executorResetLabel(), (unsigned long)(now / 1000UL));
+}
+
 static void reportRobotStatus() {
+  serviceExecutorBootReport();
   // Replay the whole turn scope, including holds, before announcing readiness.
   // A restarted bridge has no RAM history of the original TURN:START notice.
   ESP_Serial.println(spinSonarCheck ? "[TURN:START]" : "[TURN:END]");
@@ -1056,10 +1493,10 @@ static void reportRobotStatus() {
   // The phone's general status (owner, 2026-11-19): SIM module, motor step outputs and
   // load cell. Telemetry only, like the rest of this reply; it never grants motion.
   float partLoadKg = 0.0f;
-  uint32_t partLoadSequence = 0;
-  const bool partLoadValid = getLoadCellSample(partLoadKg, partLoadSequence);
+  const bool partLoadValid = getLoadCellSample(partLoadKg);
   ESP_Serial.printf("[PARTS SIM=%c MOT=%d LOAD=%d]\n", (char)modemPartCode,
                     (stepper1 && stepper2) ? 1 : 0, partLoadValid ? 1 : 0);
+  reportThresholds();
   if (garbyState == GarbyState::TESTING) ESP_Serial.println("[TESTING]");
   else if (routeFaultLatched) ESP_Serial.println("[ROUTE FAULT]");
   else if (outboundComplete) ESP_Serial.println("[OUTBOUND COMPLETE]");
@@ -1255,7 +1692,7 @@ static bool processDeveloperCommand(const String& message) {
   developerAction = action; developerAmount = (uint16_t)amount; developerSensors = (uint8_t)sensors;
   developerHoldEnded = false;
   developerLeaseAt = developerStartedAt = millis(); developerQueued = true;
-  operatorManualStartRequired = true;
+  holdAutomaticRuns(action != 'I');
   routeResume.endRoute(); routeResume.discard();
   garbyState = GarbyState::TESTING;
   returnComplete = false;
@@ -1283,7 +1720,9 @@ static void latchOperatorEmergency() {
   const bool firstStop = !operatorEmergencyLatched;
   operatorStopMarker = OPERATOR_STOP_MARKER;
   operatorEmergencyLatched = true;
-  operatorManualStartRequired = true;
+  stopTofMap();
+  cancelAutomaticStart();  // pressed during the warning: no run
+  forgetPiOffer();
   shouldStop = true;
   resetQueued = true;  // unwind any active route before allowing RELEASE
   routeFaultLatched = true;
@@ -1366,7 +1805,9 @@ static void processOperatorCommand(const String& espMsg) {
     else {
       operatorStopMarker = 0;
       operatorEmergencyLatched = false;
-      operatorManualStartRequired = !continuing;
+      // Release leaves GARBY stopped at IDLE. A threshold may then start it by itself (owner,
+      // 2026-11-25), after its alarm and behind the Pi's idle-at-Base offer and fresh GO.
+      if (continuing) noteAutomaticRunChosen();
       // None of them grants GO evidence: the route moves only after fresh clearance.
       shouldStop = true;
       pathCommandSeen = false;
@@ -1396,7 +1837,7 @@ static void processOperatorCommand(const String& espMsg) {
         routeResume.endRoute();
         routeResume.discard();
         queueSMSNotice(SmsNoticeKind::EMERGENCY,
-            "GARBY: Emergency stop released. Robot remains stopped until a deliberate fresh start.", 'U');
+            "GARBY: Emergency stop released. Robot is idle; Go or a reached bin threshold at Base starts it.", 'U');
       }
     }
   } else if (action == "REBOOT") {
@@ -1407,17 +1848,9 @@ static void processOperatorCommand(const String& espMsg) {
       operatorLastAccepted = true;
     }
   } else {
-    // This controls only the executor's obstacle sonar, not bin-level sonar.
+    // The legacy SONAR command controls the executor's front ranging checks.
     operatorSonarEnabled = action == "SONAR_ON";
-    cancelUltrasonicPing();
-    digitalWrite(TRIG_PIN, LOW);
-    latestFrontSampleValid = false;
-    lastFrontSampleMs = 0;
-    frontFilterCount = frontFilterIndex = 0;
-    ultrasonicBlockedCount = ultrasonicClearCount = 0;
-    frontObstacleLatched = operatorSonarEnabled;  // fresh clear streak to rearm
-    frontEmergencyActive = false;
-    sonarSweep.reset();  // no bearing's old echo can block or clear the new mode
+    resetFrontRangeEvidence();
     commandServoTracked(DEFAULT_VIEW);
     operatorLastAccepted = true;
   }
@@ -1446,6 +1879,10 @@ static void processESPMessage(const String& espMsg) {
     // freshness, and it can never release a STOP.
     if (heading.handleLine(espMsg.c_str(), (uint32_t)millis())) return;
     if (processDeveloperCommand(espMsg)) return;
+    if (espMsg.startsWith("[TM:")) {
+      renewTofMap(espMsg);
+      return;
+    }
     if (espMsg.startsWith("[HEALTH:")) {
       // Operational telemetry is ACKed for bridge flow control, but never
       // counts as path evidence, a startup handshake, or bridge readiness.
@@ -1463,10 +1900,16 @@ static void processESPMessage(const String& espMsg) {
     }
     if (espMsg == "[BLE CONNECTION ESTABLISHED]") {
       abortDeveloperTest("SESSION_CHANGED");
-      // A new Pi process restarts A at zero. Only rear evidence is reset; the
-      // continuous gyro frame and route/checkpoint remain intact.
+      stopTofMap();
+      // A new Pi process restarts A at zero. Discard sensor evidence from the
+      // previous session and keep the continuous gyro frame and route/checkpoint.
       heading.resetRearEvidence();
       heading.resetCentreEvidence();
+      heading.resetEdgeEvidence();
+      piSensors = {};
+      loadDetailDue = true;     // the new session's log starts with the scale's zero
+      executorBootReportsDue = 2;   // firmware and last reset, now and 5 s later
+      executorBootReportAtMs = (uint32_t)millis();
       noteBridgeRx();
       bridgeLinkObserved = bridgeLinkUp = true;
       observeNotice(linkMonitor, 'U', (uint32_t)millis());
@@ -1529,16 +1972,16 @@ static void processESPMessage(const String& espMsg) {
       else if (garbyState != GarbyState::IDLE || outboundComplete) startFailure = "NOT_IDLE";
       else if (!stepper1 || !stepper2) startFailure = "MOTORS_UNAVAILABLE";
       else {
-        // Same route and motion gates as the automatic trigger. Keep STOP,
+        // Same route and motion gates as an automatic start. Keep STOP,
         // path freshness, and local obstacle sensing in charge of the wheels.
         outboundComplete = false;
         garbyState = GarbyState::RUNNING;
         returnComplete = false;
         routeResume.discard();
         startAccepted = true;
-        operatorManualStartRequired = false;
+        noteAutomaticRunChosen();
         startFailure = "";
-        Serial.println("[STATE] IDLE -> RUNNING (manual disposal; bin/gas/load triggers bypassed)");
+        Serial.println("[STATE] IDLE -> RUNNING (manual disposal)");
         queueSMSNotice(SmsNoticeKind::TRIP, "GARBY: Manual disposal requested. Motion awaits safety clearance.");
       }
       sendStartOutcome();
@@ -1623,7 +2066,7 @@ static void processESPMessage(const String& espMsg) {
         garbyState = GarbyState::RUNNING;
         resetQueued = true;
         // As a manual start: the operator chose this run, and the next cycle may start itself.
-        operatorManualStartRequired = false;
+        noteAutomaticRunChosen();
         sendResetOutcome(id, ResetOutcome::ACTIVE);
         Serial.println("[RESET] Return to base from the collection point (idle there) queued");
         ESP_Serial.println(ACK_MSG);
@@ -1759,13 +2202,10 @@ static void processESPMessage(const String& espMsg) {
     }
 
     if (espMsg.startsWith("SENSOR:")) {
-      noteBridgeRx();
-      bool ok = data.parse(espMsg);
-      if (ok) {
-        lastSensorPacketMs = millis();
-        sensorTripped = sensorReadDecisionMaker(data);
-      }
-      else Serial.println("[WARN] Bad SENSOR message: " + espMsg);
+      // Bin and gas evidence for the alarm, and the Pi's idle-at-Base offer. It grants
+      // neither path clearance nor bridge handshake evidence, and it ages out.
+      PiSensorFrame frame;
+      if (parsePiSensorFrame(espMsg, frame)) notePiSensorFrame(frame, (uint32_t)millis());
       ESP_Serial.println(ACK_MSG);
       return;
     }
@@ -1845,10 +2285,19 @@ void pollESP() {
   // Health timing and heading-stream freshness therefore continue during long
   // routes and obstacle holds.
   heading.serviceLink((uint32_t)millis());
+  if (leavingStraight && !motorsRunning()) {
+    int32_t centre = 0;
+    if (leavingStraight->centreTravel(millis(), &centre)) leavingStraight->goal = centre;
+  }
   serviceNoticeMonitoring((uint32_t)millis());
   serviceBuzzerPattern();
+  serviceThresholds();
   serviceDriveReport();
   serviceLegReport();
+  serviceLoadCellReport();
+  serviceLoadCellDetail();
+  serviceFrontRangeReport();
+  serviceFrontRangeMapReport();
 }
 
 class ClearanceWaitNotice {
@@ -1870,10 +2319,12 @@ static bool sonarClearForResume() {
   if (testBypassesSonar()) return true;
   if (backingActive) return true;  // it faces away from a backing move
   if (!operatorSonarEnabled) return true;
-  if (sonarLeftOut()) return true;  // only the long hallway run waits for the sonar
+  if (sonarLeftOut()) return true;
   if (frontObstacleDetected()) return false;
-  if (spinSonarCheck) return true;
-  return frontDistanceFresh() && latestFrontDistance() >= ULTRASONIC_CLEAR_DISTANCE_CM;
+  if (spinSonarCheck || routeFrontRangeActive() || stationWallAhead) return true;
+  return frontDistanceFresh() &&
+      frontRangeSweep.reading(FrontRangeSweep::CENTER_SECTOR, millis(), FRONT_RANGE_SAMPLE_MAX_AGE_MS) >= 0 &&
+      latestFrontDistance() >= FRONT_RANGE_CLEAR_DISTANCE_CM;
 }
 
 // Every way out of a hold restores normal power first.
@@ -1886,7 +2337,6 @@ static bool holdForHeading(bool verifyDirection = true);
 void haltAndWait(const String& reason) {
   activeBrakeStopMotors();
   movingForward = false;
-  commandServoTracked(DEFAULT_VIEW);
 
   blockedNoticeActive = true;
   blockedNoticeAtMs = (uint32_t)millis();
@@ -1901,6 +2351,7 @@ void haltAndWait(const String& reason) {
   unsigned long lastDiagnosticMs = 0;
   unsigned long lastClearEvidenceMs = millis();
   uint8_t clearanceCount = 0;
+  unsigned long clearanceSinceMs = 0;
   unsigned long evaluatedPathCommandMs = 0;
   bool requiresLocal = frontObstacleDetected() ||
                              reason.indexOf("HUMAN") >= 0 ||
@@ -1920,7 +2371,7 @@ void haltAndWait(const String& reason) {
     }
 
     pollESP();
-    serviceUltrasonic();
+    serviceFrontRange();
     serviceBridgeRecovery();
     enforcePathWatchdog();
 
@@ -1942,8 +2393,8 @@ void haltAndWait(const String& reason) {
 
     bool newClearanceEvidence = false;
     bool localClear = true;
-    if (requiresLocal && sonarEvidenceSequence != lastLocalCheck) {
-      lastLocalCheck = sonarEvidenceSequence;
+    if (requiresLocal && frontRangeEvidenceSequence != lastLocalCheck) {
+      lastLocalCheck = frontRangeEvidenceSequence;
       localClear = sonarClearForResume();
       newClearanceEvidence = true;
     } else if (requiresLocal) {
@@ -1953,14 +2404,11 @@ void haltAndWait(const String& reason) {
       newClearanceEvidence = true;
     }
 
-    if (newClearanceEvidence) {
-      const bool lidarClear = pathCommandFresh() && !shouldStop;
-      const bool allClear = requiresLocal ? (lidarClear && localClear) : lidarClear;
-      if (allClear) {
-        if (clearanceCount < ULTRASONIC_CLEAR_CONFIRM_SAMPLES) clearanceCount++;
-      } else {
-        clearanceCount = 0;
-      }
+    if (!pathCommandFresh() || shouldStop || (requiresLocal && !localClear)) {
+      clearanceCount = 0;
+    } else if (newClearanceEvidence && clearanceCount < FRONT_RANGE_CLEAR_CONFIRM_SAMPLES) {
+      if (clearanceCount == 0) clearanceSinceMs = now;
+      ++clearanceCount;
     }
 
     // Low power only while nothing suggests the path is clearing. The first
@@ -1973,7 +2421,8 @@ void haltAndWait(const String& reason) {
       enterLowPower(reason.c_str());
     }
 
-    if (clearanceCount >= ULTRASONIC_CLEAR_CONFIRM_SAMPLES) {
+    if (clearanceCount >= FRONT_RANGE_CLEAR_CONFIRM_SAMPLES &&
+        (!requiresLocal || now - clearanceSinceMs >= FRONT_RANGE_RESUME_MIN_MS)) {
       Serial.println("[HALT] Clearance confirmed -- resuming");
       blockedSMSSent = false;
       blockedNoticeActive = false;
@@ -1988,7 +2437,7 @@ void haltAndWait(const String& reason) {
       Serial.printf("[HALT] path=%s sonar=%s distance=%.1fcm confirmations=%u/%u%s\n",
                     !pathCommandFresh() ? "STALE" : shouldStop ? "BLOCKED" : "CLEAR",
                     frontDistanceFresh() ? "VALID" : "UNKNOWN",
-                    latestFrontDistance(), clearanceCount, ULTRASONIC_CLEAR_CONFIRM_SAMPLES,
+                    latestFrontDistance(), clearanceCount, FRONT_RANGE_CLEAR_CONFIRM_SAMPLES,
                     lowPowerActive ? " power=LOW" : "");
     }
 
@@ -1998,7 +2447,11 @@ void haltAndWait(const String& reason) {
           "GARBY: Still blocked after a further 10 minutes. Check obstacles and controller safety status.");
     }
 
-    vTaskDelay(pdMS_TO_TICKS(lowPowerActive ? 40 : 20));
+    // Keep servicing a guarded straight's or any moving sweep, including at 80 MHz.
+    // Results need prompt reads for their bearing, and a slower cadence would age
+    // out the far bearings before release.
+    vTaskDelay(pdMS_TO_TICKS((routeFrontRangeActive() && operatorSonarEnabled) || frontRangeSweeping() ? 5 :
+                           lowPowerActive ? 40 : 20));
   }
 }
 
@@ -2038,7 +2491,6 @@ static bool waitUntilMotionPermitted(const char* where) {
 // ── movementGate ───────────────────────────────────────────────
 bool movementGate(bool isNudgeEnabled) {
   (void)isNudgeEnabled;
-  commandServoTracked(DEFAULT_VIEW);
   const unsigned long start = millis();
   do {
     // Re-request while waiting. requestStatus() is internally rate-limited to
@@ -2046,7 +2498,7 @@ bool movementGate(bool isNudgeEnabled) {
     // layers without relying on the slower periodic status cadence.
     requestStatus();
     pollESP();
-    serviceUltrasonic();
+    serviceFrontRange();
     serviceBridgeRecovery();
     enforcePathWatchdog();
     if (resetQueued || operatorEmergencyLatched || routeFaultLatched) return false;
@@ -2054,14 +2506,13 @@ bool movementGate(bool isNudgeEnabled) {
     vTaskDelay(pdMS_TO_TICKS(10));
   } while (millis() - start < MOTION_GATE_TIMEOUT_MS);
 
-  // Give the centred sonar one bounded opportunity to refresh before moving: it
-  // is the only sensor below the LiDAR plane. No echo counts as a sample, so
-  // this only waits for a ping that is already due.
+  // Give the centre sector time to get its first valid ranging result.
   const unsigned long sampleWaitStarted = millis();
-  while (operatorSonarEnabled && !testBypassesSonar() && !sonarLeftOut() && !frontDistanceFresh() &&
-         millis() - sampleWaitStarted < ULTRASONIC_SAMPLE_MAX_AGE_MS) {
+  while (operatorSonarEnabled && !testBypassesSonar() && !sonarLeftOut() &&
+         (!frontDistanceFresh() || (frontBlockedCount > 0 && frontBlockedCount < FRONT_RANGE_BLOCK_CONFIRM_SAMPLES)) &&
+         millis() - sampleWaitStarted < FRONT_RANGE_SAMPLE_MAX_AGE_MS) {
     pollESP();
-    serviceUltrasonic();
+    serviceFrontRange();
     enforcePathWatchdog();
     if (resetQueued) return false;
     vTaskDelay(pdMS_TO_TICKS(2));
@@ -2079,22 +2530,11 @@ struct SonarHallwayScope {
 };
 
 bool safeMoveDistance(int32_t steps, bool isADJ, bool isNudgeEnabled) {
-  SonarHallwayScope sonar(isNudgeEnabled && !isADJ);
+  const bool hallway = isNudgeEnabled && !isADJ;
+  SonarHallwayScope sonar(hallway);
+  if (hallway) resetFrontRangeEvidence(false);
   if (!movementGate(isNudgeEnabled)) return false;
   return moveDistance(steps, isADJ, isNudgeEnabled);
-}
-
-// The leaving straight to the hallway centre (owner, 2026-11-20: "instead of having the step
-// for it with 8200 let's just make the lidar work for it"). driveStraight ends this one where
-// the LiDAR puts the centre (HeadingControl LEAVING_CENTRE_*). Every gate is the ordinary
-// straight's: fresh GO, no STOP, heading feedback.
-static bool centreLedStraight = false;
-bool driveToHallwayCentre(int32_t maxSteps) {
-  struct Scope {
-    Scope() { centreLedStraight = true; }
-    ~Scope() { centreLedStraight = false; }
-  } scope;
-  return safeMoveDistance(maxSteps, false, false);
 }
 
 bool safeTurnLeft(float degrees, bool alignAfter, bool rearLed) {
@@ -2116,17 +2556,24 @@ void fullReset(bool returnSucceeded) {
   pathCommandSeen = false;
   linkFaultActive = true;
   lastPathCommandMs = 0;
-  lastSensorPacketMs = 0;
+  forgetPiOffer();
+  cancelAutomaticStart();
   resetGoEvidence();
-  sensorTripped = false;
   movingForward = false;
   blockedSMSSent = false;
-  loadcellSMSSent = false;
   resetQueued = false;
   routeFaultLatched = false;
   routeFaultNoticeRaised = false;
   outboundComplete = false;
   returnComplete = arrived;
+  if (arrived) {
+    // Back from the Collection area with the bin not emptied there: the same full bin must not
+    // set off again at once (owner, 2026-12-05 evening: "when garby returns to the base after going
+    // to collection it automatically runs itself going to the collection again"). Emptying it, a
+    // start, or setting the place to Base re-arms the thresholds, as after a reverse run.
+    operatorManualStartRequired = true;
+    automaticHeldUntilClear = true;
+  }
   garbyState = GarbyState::IDLE;
   routeResume.endRoute();
   routeResume.discard();
@@ -2177,7 +2624,7 @@ static void controlledStopMotors(uint32_t deceleration,
   const unsigned long started = millis();
   while (motorsRunning() && millis() - started < timeoutMs) {
     pollESP();
-    serviceUltrasonic();
+    serviceFrontRange();
     delay(1);
   }
   if (motorsRunning()) {
@@ -2250,6 +2697,7 @@ struct WallLead {
   float commandedDeg = 0.0f;  // the route's heading: the walls may move the stop this far
   float targetDeg = 0.0f;     // where the walls last said square is (valid once updates > 0)
   uint8_t updates = 0;        // scans that moved the stop, over the whole turn
+  float limitDeg = HeadingControl::TURN_ALIGN_MAX_CORRECTION_DEG;  // turnAlignLimitDeg(turn)
 };
 
 // The bridge adds the LiDAR turn-sweep clearance (P frame T=) to its GO
@@ -2287,10 +2735,10 @@ static void waitForSpinSurvey() {
   if (!operatorSonarEnabled || testBypassesSonar() || sonarLeftOut() || operatorEmergencyLatched ||
       stationWallAhead) return;
   const uint32_t since = (uint32_t)millis();
-  while (sonarSweep.spinClearance(since, (uint32_t)millis()) == SonarSweep::Spin::UNKNOWN &&
+  while (frontRangeSweep.spinClearance(since, (uint32_t)millis()) == FrontRangeSweep::Spin::UNKNOWN &&
          (uint32_t)millis() - since < SPIN_SURVEY_WAIT_MS) {
     pollESP();
-    serviceUltrasonic();
+    serviceFrontRange();
     serviceBridgeRecovery();
     enforcePathWatchdog();
     if (resetQueued || routeFaultLatched) return;
@@ -2300,7 +2748,7 @@ static void waitForSpinSurvey() {
 
 static void serviceTurnSafety() {
   pollESP();
-  serviceUltrasonic();
+  serviceFrontRange();
   serviceBridgeRecovery();
   enforcePathWatchdog();
 }
@@ -2356,7 +2804,7 @@ static bool leadWallAxis(TurnLead kind, uint32_t sinceMs, uint32_t now, float* a
 // One spin in place toward the target, stopping on the MPU heading. With a wall lead, the
 // last TURN_LIDAR_WINDOW_DEG before the commanded heading turn slowly and each fresh scan of
 // the leading walls moves the stop to where they say square is (at most
-// TURN_ALIGN_MAX_CORRECTION_DEG from the command); lead->targetDeg returns it.
+// lead->limitDeg from the command); lead->targetDeg returns it.
 static SpinResult spinToward(float targetDeg, uint32_t maxSpeedHz, WallLead* lead = nullptr) {
   SpinInProgress spinning;
   const float startHeading = heading.heading();
@@ -2365,9 +2813,8 @@ static SpinResult spinToward(float targetDeg, uint32_t maxSpeedHz, WallLead* lea
   const long start1 = stepper1->getCurrentPosition();
   const long start2 = stepper2->getCurrentPosition();
   const bool walls = lead != nullptr && lead->kind != TurnLead::NONE;
-  // The walls may carry the stop up to TURN_ALIGN_MAX_CORRECTION_DEG past the command.
-  const float stepLimit = (fabsf(startError) +
-                           (walls ? HeadingControl::TURN_ALIGN_MAX_CORRECTION_DEG : 0.0f)) *
+  // The walls may carry the stop up to lead->limitDeg past the command.
+  const float stepLimit = (fabsf(startError) + (walls ? lead->limitDeg : 0.0f)) *
                           heading.stepsPerDeg() * HeadingControl::TURN_STEP_LIMIT_FACTOR + 300.0f;
   bool windowOpen = false, haveScan = false;
   uint32_t windowSinceMs = 0, lastScan = 0;
@@ -2438,7 +2885,7 @@ static SpinResult spinToward(float targetDeg, uint32_t maxSpeedHz, WallLead* lea
         haveScan = true;
         lastScan = acquisition;
         const float square = lead->commandedDeg + HeadingControl::wrap180(axis - lead->commandedDeg);
-        if (fabsf(square - lead->commandedDeg) <= HeadingControl::TURN_ALIGN_MAX_CORRECTION_DEG) {
+        if (fabsf(square - lead->commandedDeg) <= lead->limitDeg) {
           targetDeg = square;
           lead->targetDeg = square;
           if (lead->updates < 255) ++lead->updates;
@@ -2657,7 +3104,8 @@ static const char* alignText(AlignResult result) {
 // is. That removes the gyro's scale error and accumulated drift from the route:
 // the next straight and the next turn start from the measured hallway axis.
 // Without two agreeing scans nothing is changed.
-static AlignResult alignToWalls(float gyroTargetDeg, float* beforeDeg, float* afterDeg) {
+static AlignResult alignToWalls(float gyroTargetDeg, float* beforeDeg, float* afterDeg,
+                                float limitDeg = HeadingControl::TURN_ALIGN_MAX_CORRECTION_DEG) {
   *beforeDeg = *afterDeg = 0.0f;
   bool corrected = false;
   for (uint8_t pass = 0;; ++pass) {
@@ -2668,7 +3116,7 @@ static AlignResult alignToWalls(float gyroTargetDeg, float* beforeDeg, float* af
       if (corrected) return AlignResult::CORRECTED;
       return measured == 0 ? AlignResult::NO_WALLS : AlignResult::INCONSISTENT;
     }
-    if (fabsf(axis - gyroTargetDeg) > HeadingControl::TURN_ALIGN_MAX_CORRECTION_DEG) {
+    if (fabsf(axis - gyroTargetDeg) > limitDeg) {
       return corrected ? AlignResult::CORRECTED : AlignResult::INCONSISTENT;
     }
     const float residual = heading.heading() - axis;
@@ -2707,6 +3155,7 @@ static bool rotateToHeading(float targetDeg, float commandedDeg, bool alignAfter
   walls.kind = developerExecuting ? TurnLead::NONE
              : rearLed ? TurnLead::REAR : alignAfter ? TurnLead::HALLWAY : TurnLead::NONE;
   walls.commandedDeg = walls.targetDeg = targetDeg;
+  walls.limitDeg = HeadingControl::turnAlignLimitDeg(commandedDeg);
   bool flipped = false, clean = true;
   uint8_t passes = 0, spins = 0;
   while (passes < HeadingControl::TURN_MAX_PASSES) {
@@ -2805,7 +3254,7 @@ static bool rotateToHeading(float targetDeg, float commandedDeg, bool alignAfter
     return !resetQueued && !routeFaultLatched;
   }
   responsiveDelay(HeadingControl::TURN_SETTLE_MS);
-  const AlignResult align = alignToWalls(targetDeg, &wallBefore, &wallAfter);
+  const AlignResult align = alignToWalls(targetDeg, &wallBefore, &wallAfter, walls.limitDeg);
   // Commanded vs achieved. "gyro" is what the MPU measured; "lidar" how many wall scans led
   // the end of the spin; "wall_before" is how far two still scans say the robot was from the
   // hallway direction when the spin stopped, and "wall_after" what remained after any
@@ -2861,7 +3310,7 @@ bool beginRouteHeading() {
   while (!heading.headingReady((uint32_t)millis()) &&
          millis() - started < HeadingControl::START_MPU_WAIT_MS) {
     pollESP();
-    serviceUltrasonic();
+    serviceFrontRange();
     serviceBridgeRecovery();
     enforcePathWatchdog();
     if (resetQueued) break;
@@ -2972,15 +3421,11 @@ static void reportTripPosition(unsigned long now) {
 }
 
 void routeLegBegin(uint8_t route, bool reverse, uint8_t index, uint8_t count, RouteOp op,
-                   uint8_t flags, int32_t wallAheadStepsBeyond, int32_t leavingStepsBeyond) {
+                   uint8_t flags, int32_t wallAheadStepsBeyond) {
   static const char OPS[] = {'B', 'S', 'H', 'L', 'R', 'K'};  // K = backing (reverse parking)
   stationStep = (flags & STEP_STATION) != 0;
   stationWallAhead = (flags & (reverse ? STEP_WALL_AHEAD_REV : STEP_WALL_AHEAD_FWD)) != 0;
   stationStepsBeyondLeg = wallAheadStepsBeyond > 0 ? wallAheadStepsBeyond : 0;
-  // Only a forward straight of a forward run can be a leaving step.
-  const bool straight = op == RouteOp::BUMPS || op == RouteOp::STRAIGHT || op == RouteOp::LONG_HALLWAY;
-  leavingStepsBeyondLeg = (!reverse && straight && stationStep && !stationWallAhead &&
-                           leavingStepsBeyond >= 0) ? leavingStepsBeyond : -1;
   snprintf(legNotice, sizeof(legNotice), "[LEG:%c%c:%u/%u:%c:%u]",
            route == RouteResume::RETURN ? 'R' : 'O', reverse ? 'B' : 'F', (unsigned)index,
            (unsigned)count, OPS[(uint8_t)op < sizeof(OPS) ? (uint8_t)op : 1], (unsigned)flags);
@@ -2994,7 +3439,6 @@ void routeLegBegin(uint8_t route, bool reverse, uint8_t index, uint8_t count, Ro
 void routeLegEnd() {
   stationStep = stationWallAhead = false;
   stationStepsBeyondLeg = 0;
-  leavingStepsBeyondLeg = -1;
   if (legNotice[0] == '\0') return;
   legNotice[0] = '\0';
   ESP_Serial.println("[LEG:0]");
@@ -3015,31 +3459,12 @@ static void serviceLegReport() {
 // Negative when the wall cannot be told from an obstacle: the parked gap is not
 // measured (STATION_PARK_GAP_CM < 0), or no straight is in progress.
 static float stationWallFloorCm() {
-  if (SonarSweep::STATION_PARK_GAP_CM < 0.0f || spinSonarCheck || !stepper1 || !stepper2) return -1.0f;
+  if (FrontRangeSweep::STATION_PARK_GAP_CM < 0.0f || spinSonarCheck || !stepper1 || !stepper2) return -1.0f;
   const int32_t left = routeResume.legLeft(stepper1->getCurrentPosition(),
                                            stepper2->getCurrentPosition());
   if (left < 0) return -1.0f;
   return (float)(left + stationStepsBeyondLeg) / HeadingControl::STEPS_PER_CM +
-         SonarSweep::STATION_PARK_GAP_CM - SonarSweep::STATION_SONAR_MARGIN_CM;
-}
-
-// Leaving a parking spot (2026-11-18, owner: "you will not go forward and crash to
-// that wall since it will take a turn after going at the center"). How far ahead
-// of the sonar an echo can still be driven into before the route turns: the travel
-// left on this leg and the straights after it, LEAVING_SONAR_MARGIN_CM, and the
-// travel since an echo `ageMs` old at no more than MAX_SPEED. Negative on every
-// other step, or with no straight in progress: the ordinary rule holds.
-static float leavingSonarCmPerMs() {
-  return (float)MAX_SPEED / HeadingControl::STEPS_PER_CM * 0.001f;
-}
-
-static float leavingHorizonCm(uint32_t ageMs) {
-  if (leavingStepsBeyondLeg < 0 || spinSonarCheck || !stepper1 || !stepper2) return -1.0f;
-  const int32_t left = routeResume.legLeft(stepper1->getCurrentPosition(),
-                                           stepper2->getCurrentPosition());
-  if (left < 0) return -1.0f;
-  return (float)(left + leavingStepsBeyondLeg) / HeadingControl::STEPS_PER_CM +
-         LEAVING_SONAR_MARGIN_CM + leavingSonarCmPerMs() * (float)ageMs;
+         FrontRangeSweep::STATION_PARK_GAP_CM - FrontRangeSweep::STATION_RANGE_MARGIN_CM;
 }
 
 // Reverse run: a spin to an absolute heading of the route frame, with the turn
@@ -3054,8 +3479,10 @@ void finishReverseRun(uint8_t route) {
   smoothDecelStopMotors();
   ESP_Serial.println("[REVERSE COMPLETE]");
   Serial.println("[REVERSE] Back at the start of the route");
-  // The next run is a new deliberate start, as after Release.
+  // Sent back on purpose: the same full bin must not set off again at once. Emptying it, a
+  // start, or setting the place to Base re-arms the thresholds.
   operatorManualStartRequired = true;
+  automaticHeldUntilClear = true;
   if (route == RouteResume::RETURN) {
     // Where the return route began: parked at the destination again.
     shouldStop = true;
@@ -3221,74 +3648,119 @@ static uint32_t trimmedMotorSpeed(uint32_t baseSpeed, float trimPct) {
 }
 
 // ── servo tracking ────────────────────────────────────────────
-static int servoCommandAngle = DEFAULT_VIEW;
-static unsigned long servoReadyAtMs = 0;
+// Positions are 10-bit and written as map(position, 0, 1023, 0, 180) degrees
+// (owner, 2026-12-03). A sweep never stops: the VL53L1X ranges back to back
+// and each result takes the bearing the sweep had in the middle of its shot.
+static constexpr float SWEEP_POSITIONS_PER_MS = FrontRangeSweep::SWEEP_DEG_PER_S * 1023.0f / 180000.0f;
+static constexpr uint32_t SWEEP_STALL_MS = TOF_BUDGET_MS;  // a longer loop pause restarts the sweep
+static constexpr uint32_t SWEEP_REBASE_MS = 60000;         // keeps the phase arithmetic small
+static int servoPosition = -1;  // last written
+static int servoDirection = 1;
+static int sweepFirst = -1, sweepLast = -1, sweepFrom = 0, sweepDirection = 1;
+static uint32_t sweepAtMs = 0, sweepServicedAtMs = 0;
+static float sweepPositionsPerMs = SWEEP_POSITIONS_PER_MS;  // slower for the look
+static SweepLag sweepLag;
+
+// The lowest position map() writes as these degrees.
+static int servoPositionFor(int degrees) {
+  return constrain((degrees * 1023 + 179) / 180, 0, 1023);
+}
+
+static void writeServo(int position) {
+  if (!operatorSonarEnabled || (operatorEmergencyLatched && !frontRangeMapActive()))
+    position = servoPositionFor(DEFAULT_VIEW);
+  position = constrain(position, servoPositionFor(SCAN_RIGHT), servoPositionFor(SCAN_LEFT));
+  if (position == servoPosition) return;
+  const long degrees = map(position, 0, 1023, 0, 180);
+  if (servoPosition < 0 || degrees != map(servoPosition, 0, 1023, 0, 180)) servo.write(degrees);
+  if (servoPosition >= 0) servoDirection = position > servoPosition ? 1 : -1;
+  servoPosition = position;
+}
+
+static bool frontRangeSweeping() {
+  return tofRanging && sweepLast > sweepFirst;
+}
+
+// One PWM frame plus travel between two written positions; zero for none.
+static uint32_t servoTravelMs(int from, int to) {
+  const long degrees = labs(map(to, 0, 1023, 0, 180) - map(from, 0, 1023, 0, 180));
+  return degrees ? 1000UL / SERVO_PWM_HZ + (uint32_t)degrees * SERVO_MS_PER_DEG : 0;
+}
+
+// Results wait until the servo can be where the sweep says: the later of the waits,
+// retired by the first shot that begins after it.
+static void settleTof(uint32_t validFrom) {
+  if (!tofSettling || (int32_t)(validFrom - tofValidFromMs) > 0) tofValidFromMs = validFrom;
+  tofSettling = true;
+}
 
 static void commandServoTracked(int angle) {
-  if (!operatorSonarEnabled || operatorEmergencyLatched) angle = DEFAULT_VIEW;
-  if (angle < SCAN_RIGHT) angle = SCAN_RIGHT;
-  if (angle > SCAN_LEFT) angle = SCAN_LEFT;
-  const int delta = abs(angle - servoCommandAngle);
-  servo.write(angle);
-  servoCommandAngle = angle;
-  unsigned long settle = (unsigned long)delta * SERVO_MS_PER_DEG;
-  if (settle < SERVO_SETTLE_MIN_MS) settle = SERVO_SETTLE_MIN_MS;
-  servoReadyAtMs = millis() + settle;
+  const int before = servoPosition;
+  writeServo(servoPositionFor(angle));
+  if (before >= 0 && servoPosition != before) settleTof(millis() + servoTravelMs(before, servoPosition));
+  sweepFirst = sweepLast = -1;  // the next sweep starts from here
 }
 
-static bool servoSettled() {
-  return (long)(millis() - servoReadyAtMs) >= 0;
+// Where the sweep commands the servo at time t, folded back and forth across its
+// span, and which way it is moving then.
+static int sweepPositionAt(uint32_t t, int* direction = nullptr) {
+  const long length = sweepLast - sweepFirst;
+  if (length <= 0) return sweepFirst;
+  long u = sweepFrom - sweepFirst +
+           sweepDirection * lroundf((float)(int32_t)(t - sweepAtMs) * sweepPositionsPerMs);
+  u %= 2 * length;
+  if (u < 0) u += 2 * length;
+  if (direction) *direction = u < length ? sweepDirection : -sweepDirection;
+  return (int)(sweepFirst + (u <= length ? u : 2 * length - u));
 }
 
-static void IRAM_ATTR ultrasonicEchoISR() {
-  if (!ultrasonicAwaitingEcho) return;
-  const uint32_t nowUs = micros();
-  const bool levelHigh = digitalRead(ECHO_PIN) == HIGH;
-
-  portENTER_CRITICAL_ISR(&ultrasonicMux);
-  if (levelHigh) {
-    ultrasonicEchoRiseUs = nowUs;
-    ultrasonicEchoRiseSeen = true;
-  } else if (ultrasonicEchoRiseSeen) {
-    ultrasonicEchoWidthUs = nowUs - ultrasonicEchoRiseUs;
-    ultrasonicEchoReady = true;
-    ultrasonicEchoRiseSeen = false;
-    ultrasonicAwaitingEcho = false;
+// Restart the sweep where the servo stands after a new span, a direct command or
+// a stalled loop. Results count again once the servo follows the new sweep.
+static void aimSweep(int firstBearing, int lastBearing, uint32_t now,
+                     float positionsPerMs = SWEEP_POSITIONS_PER_MS) {
+  const int first = servoPositionFor(DEFAULT_VIEW + firstBearing);
+  const int last = servoPositionFor(DEFAULT_VIEW + lastBearing);
+  const bool stalled = last > first && now - sweepServicedAtMs > SWEEP_STALL_MS;
+  sweepServicedAtMs = now;
+  if (first == sweepFirst && last == sweepLast && positionsPerMs == sweepPositionsPerMs && !stalled) {
+    if (now - sweepAtMs >= SWEEP_REBASE_MS) {  // the same sweep, restated from now
+      int direction = sweepDirection;
+      sweepFrom = sweepPositionAt(now, &direction);
+      sweepDirection = direction;
+      sweepAtMs = now;
+    }
+    return;
   }
-  portEXIT_CRITICAL_ISR(&ultrasonicMux);
+  const int from = servoPosition < 0 ? first : constrain(servoPosition, first, last);
+  const uint32_t travel = servoPosition < 0 ? 0 : servoTravelMs(servoPosition, from);
+  sweepFirst = first;
+  sweepLast = last;
+  sweepFrom = from;
+  sweepDirection = servoDirection;
+  sweepAtMs = now;
+  sweepPositionsPerMs = positionsPerMs;
+  sweepLag.restart();
+  // A jump waits for the servo to arrive; a continued sweep for its lag.
+  settleTof(now + (travel ? travel : (uint32_t)lroundf(sweepLag.ms())));
 }
 
-static float medianOfThree(float a, float b, float c) {
-  if (a > b) { const float t = a; a = b; b = t; }
-  if (b > c) { const float t = b; b = c; c = t; }
-  if (a > b) { const float t = a; a = b; b = t; }
-  return b;
-}
-
-// One forward-bearing sample. validEcho=false is a ping with no echo inside the
-// timeout (ULTRASONIC_MAX_RANGE_CM, 1.1 m since 2026-11-14; about 3 m before):
-// nothing in range, so it is a far, clear reading. Until
-// 2026-11-12 it was "unknown" and reset the clear streak, so an obstacle that
-// walked away into an open hallway could never release the latch and the robot
-// stayed held for good (also after the operator re-enabled the sonar). Release
-// still takes ULTRASONIC_CLEAR_CONFIRM_SAMPLES consecutive clear samples, and a
-// hold still needs fresh LiDAR clearance as well. An echo under 1.5 cm is a
-// glitch and is ignored.
-static void recordFrontSample(float distanceCm, bool validEcho = true) {
-  if (!operatorSonarEnabled) return;
-  if (validEcho && !(isfinite(distanceCm) && distanceCm >= 1.5f && distanceCm <= 999.0f)) return;
-  if (!validEcho) distanceCm = 999.0f;
+// Each forward reading is status-checked. A finished shot with no target
+// uses the existing far sentinel. An invalid shot breaks the clear streak.
+static void recordFrontSample(int16_t mm, uint32_t acquiredAt = millis()) {
+  if (mm < 0) {
+    frontClearCount = frontBlockedCount = 0;
+    frontFilterCount = frontFilterIndex = 0;
+    return;
+  }
+  const float distanceCm = mm == 0 ? 999.0f : mm * 0.1f;
   // Confirmation and filtering must never combine samples across an outage.
   if (!frontDistanceFresh()) {
-    ultrasonicClearCount = ultrasonicBlockedCount = 0;
+    frontClearCount = frontBlockedCount = 0;
     frontFilterCount = frontFilterIndex = 0;
   }
-  lastFrontSampleMs = millis();
-  frontSampleSequence++;
-  sonarEvidenceSequence++;
+  lastFrontSampleMs = acquiredAt;
   latestFrontSampleValid = true;
 
-  latestFrontRawCm = distanceCm;
   frontFilterWindow[frontFilterIndex] = distanceCm;
   frontFilterIndex = (frontFilterIndex + 1U) % 3U;
   if (frontFilterCount < 3U) frontFilterCount++;
@@ -3306,8 +3778,8 @@ static void recordFrontSample(float distanceCm, bool validEcho = true) {
   if (distanceCm <= VERY_CLOSE_DISTANCE_CM) {
     frontEmergencyActive = true;
     frontObstacleLatched = true;
-    ultrasonicBlockedCount = ULTRASONIC_BLOCK_CONFIRM_SAMPLES;
-    ultrasonicClearCount = 0;
+    frontBlockedCount = FRONT_RANGE_BLOCK_CONFIRM_SAMPLES;
+    frontClearCount = 0;
     return;
   }
 
@@ -3315,191 +3787,592 @@ static void recordFrontSample(float distanceCm, bool validEcho = true) {
     frontEmergencyActive = false;
   }
 
-  if (distanceCm <= ULTRASONIC_STOP_DISTANCE_CM) {
-    if (ultrasonicBlockedCount < 255U) ultrasonicBlockedCount++;
-    ultrasonicClearCount = 0;
-    if (ultrasonicBlockedCount >= ULTRASONIC_BLOCK_CONFIRM_SAMPLES) {
+  if (distanceCm <= FRONT_RANGE_STOP_DISTANCE_CM) {
+    if (frontBlockedCount < 255U) frontBlockedCount++;
+    frontClearCount = 0;
+    if (frontBlockedCount >= FRONT_RANGE_BLOCK_CONFIRM_SAMPLES) {
       frontObstacleLatched = true;
     }
   } else {
-    ultrasonicBlockedCount = 0;
-    if (distanceCm >= ULTRASONIC_CLEAR_DISTANCE_CM) {
-      if (ultrasonicClearCount < 255U) ultrasonicClearCount++;
-      if (ultrasonicClearCount >= ULTRASONIC_CLEAR_CONFIRM_SAMPLES) {
+    frontBlockedCount = 0;
+    if (distanceCm >= FRONT_RANGE_CLEAR_DISTANCE_CM) {
+      if (frontClearCount < 255U) frontClearCount++;
+      if (frontClearCount >= FRONT_RANGE_CLEAR_CONFIRM_SAMPLES) {
         frontObstacleLatched = false;
         frontEmergencyActive = false;
       }
     } else {
-      ultrasonicClearCount = 0;
+      frontClearCount = 0;
     }
   }
 }
 
-static void startUltrasonicPing() {
-  portENTER_CRITICAL(&ultrasonicMux);
-  ultrasonicEchoRiseSeen = false;
-  ultrasonicEchoReady = false;
-  ultrasonicAwaitingEcho = true;
-  portEXIT_CRITICAL(&ultrasonicMux);
-
-  digitalWrite(TRIG_PIN, LOW);
-  delayMicroseconds(2);
-  digitalWrite(TRIG_PIN, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(TRIG_PIN, LOW);
-
-  ultrasonicPingStartedUs = micros();
-  ultrasonicPingInFlight = true;
-  lastUltrasonicPingMs = millis();
-  ultrasonicPingCommand = servoCommandAngle;
+static void resetFrontRangeEvidence(bool requireClear) {
+  stopTofMap();
+  sweepFirst = sweepLast = -1;  // discard any shot already in flight
+  frontRangeSweep.reset();
+  latestFrontSampleValid = false;
+  frontDistance = 999.0f;
+  frontFilterCount = frontFilterIndex = 0;
+  frontBlockedCount = frontClearCount = 0;
+  frontObstacleLatched = requireClear && operatorSonarEnabled;
+  frontEmergencyActive = false;
+  tofNudge = '-';
+  lookPhase = LookPhase::OFF;  // the map went with the evidence
+  lookVerdict = FrontRangeSweep::Look::NONE;
+  lookNextAtMs = millis();
+  lookHeld = false;
+  frontRangeMapChanged = true;
 }
 
-void initUltrasonicMonitor() {
-  digitalWrite(TRIG_PIN, LOW);
-  portENTER_CRITICAL(&ultrasonicMux);
-  ultrasonicAwaitingEcho = false;
-  ultrasonicEchoRiseSeen = false;
-  ultrasonicEchoReady = false;
-  portEXIT_CRITICAL(&ultrasonicMux);
-  attachInterrupt(digitalPinToInterrupt(ECHO_PIN), ultrasonicEchoISR, CHANGE);
-  sonarSweep.reset();
+// The Developer sweep runs only while the emergency stop holds GARBY: released, it is
+// ready to run (owner, 2026-12-03). Release ends the sweep.
+static bool tofMapAllowed() {
+  return bridgeLinkUp && garbyState == GarbyState::IDLE && !outboundComplete &&
+         operatorEmergencyLatched && operatorSonarEnabled && !routeFaultLatched &&
+         !resetQueued && !operatorRebootScheduled && !developerQueued && !developerExecuting && !motorsRunning();
+}
+
+static void stopTofMap(const char* event) {
+  if (!tofMapId[0]) return;
+  tofMapId[0] = '\0';
+  // Park even when a failed sensor cannot reach the normal ranging loop.
   commandServoTracked(DEFAULT_VIEW);
+  ESP_Serial.println(event);
 }
 
-// Which sweep the sonar runs now (SonarSweep.h). parked = forward only, slowly.
-static SonarSweep::Pattern sonarPatternNow(bool* parked) {
+static void renewTofMap(const String& packet) {
+  if (packet.length() != 13 || packet.charAt(12) != ']' || !tofInitialized || !tofMapAllowed()) return;
+  const char* id = packet.c_str() + 4;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) return;
+  }
+  const uint32_t now = millis();
+  if (!tofMapId[0] || strncmp(tofMapId, id, 8) != 0 || now - tofMapLeaseAtMs >= TOF_MAP_LEASE_MS) {
+    resetFrontRangeEvidence();  // collect fresh motion evidence after restoring the full field
+    memcpy(tofMapId, id, 8);
+    ESP_Serial.println("[TOF MAP:START]");
+  }
+  tofMapLeaseAtMs = now;
+}
+
+bool frontRangeMapActive() {
+  return tofMapId[0] != '\0';
+}
+
+// `window`: SPADs across and up, 4 to 16. The full 16 centres it; fewer see a narrower cone.
+static bool configureTof(uint8_t window) {
+  if (!tof.setDistanceMode(VL53L1X::Short) || tof.last_status != 0 ||
+      !tof.setMeasurementTimingBudget(TOF_BUDGET_MS * 1000U) || tof.last_status != 0) return false;
+  tof.setROISize(window, window);
+  if (tof.last_status != 0) return false;
+  tofWindow = window;
+  return true;
+}
+
+static void reportTofLoss(const char* why) {
+  if (tofFailureReported) return;
+  tofFailureReported = true;
+  ESP_Serial.printf("[TOF LOST:%s]\n", why);
+  Serial.printf("[TOF LOST:%s]\n", why);
+}
+
+static void initializeTof() {
+  tofRetryAtMs = millis() + TOF_RETRY_MS;
+  if (!tofBusStarted) {
+    tofBusStarted = Wire.begin(TOF_SDA_PIN, TOF_SCL_PIN, 400000);
+    Wire.setTimeOut(5);
+  }
+  tof.setTimeout(75);
+  tofInitialized = tofBusStarted && tof.init() && tof.last_status == 0;
+  if (!tofInitialized) {
+    reportTofLoss(tofBusStarted ? "INIT" : "BUS");
+    return;
+  }
+  // Abort any acquisition the sensor kept running across an executor restart.
+  tof.stopContinuous();
+  tofRanging = false;
+  tof.writeReg16Bit(VL53L1X::RANGE_CONFIG__MIN_COUNT_RATE_RTN_LIMIT_MCPS, (uint16_t)(TOF_FAINT_MCPS * 128.0f));  // 9.7 fixed point
+  tofInitialized = tof.last_status == 0 && configureTof(TOF_FULL_WINDOW);
+  if (tofInitialized) {
+    if (tofFailureReported) ESP_Serial.println("[TOF READY]");
+    tofFailureReported = false;
+    Serial.println("[TOF] VL53L1X ready");
+  } else {
+    reportTofLoss("CONFIG");
+  }
+}
+
+void initFrontRange() {
+  resetFrontRangeEvidence(false);
+  commandServoTracked(DEFAULT_VIEW);
+  initializeTof();
+}
+
+// While parked, take forward samples at the slower cadence.
+static FrontRangeSweep::Pattern frontRangePatternNow(bool* parked) {
   *parked = false;
   // The emergency stop parks the servo forward (commandServoTracked forces it).
   if (operatorEmergencyLatched) {
     *parked = true;
-    return SonarSweep::Pattern::FORWARD;
+    return FrontRangeSweep::Pattern::FORWARD;
   }
-  if (spinInProgress || backingActive) return SonarSweep::Pattern::FORWARD;
-  if (movingForward) return SonarSweep::Pattern::CRUISE;
-  const bool routeActive = !routeFaultLatched &&
-      ((garbyState == GarbyState::RUNNING && !outboundComplete) ||
-       garbyState == GarbyState::RETURNING || garbyState == GarbyState::REVERSING ||
-       garbyState == GarbyState::TESTING);
-  if (!routeActive) {
-    // Idle at base or parked at the destination: no reason to wear the servo.
-    *parked = true;
-    return SonarSweep::Pattern::FORWARD;
+  if (!sonarLeftOut()) {
+    if (spinSonarCheck && !spinInProgress) return FrontRangeSweep::Pattern::SURVEY;
+    if (!backingActive && !spinInProgress &&
+        (routeFrontRangeActive() || movingForward || developerExecuting))
+      return FrontRangeSweep::Pattern::CRUISE;
   }
-  if (lowPowerActive) {
-    // One survey pass every few seconds keeps a long hold aware of its sides.
-    const unsigned long now = millis();
-    if (!surveyPassActive && now - lastSurveyPassMs >= LOW_POWER_SURVEY_EVERY_MS) {
-      surveyPassActive = true;
-      surveyPassSteps = 0;
-      lastSurveyPassMs = now;
-      sonarSweep.restartSurvey();
-    }
-    if (surveyPassActive) return SonarSweep::Pattern::SURVEY;
-    *parked = true;
-    return SonarSweep::Pattern::FORWARD;
-  }
-  surveyPassActive = false;
-  return SonarSweep::Pattern::SURVEY;
+  *parked = !spinInProgress;
+  return FrontRangeSweep::Pattern::FORWARD;
 }
 
-static void sonarSampleDone(int command, bool echo, float cm, SonarSweep::Pattern pattern) {
+// ── the look (owner, 2026-12-04) ─────────────────────────────
+// "when stopped then read the area if there was a moving object or something that
+// ACTUALLY BLOCKING GARBY". Held by a low return on the long hallway with the wheels at
+// rest, the servo goes to the nearer end and the sensor, on its narrower window, sweeps
+// across and back at FrontRangeSweep::LOOK_DEG_PER_S. A clear verdict maps what it saw:
+// the route sweep's returns the map accounts for no longer hold. Moving looks again at
+// once; blocked keeps the hold and looks again after LOOK_REPEAT_MS.
+
+static bool lookAllowed() {
+  return sonarHallwayRun && !leavingStraight && tofInitialized && operatorSonarEnabled &&
+         heading.headingReady((uint32_t)millis()) && !operatorEmergencyLatched && !developerExecuting && !spinSonarCheck && !spinInProgress &&
+         !backingActive && !frontRangeMapActive() && !resetQueued && !routeFaultLatched && !motorsRunning();
+}
+
+static void endLook() {
+  lookPhase = LookPhase::OFF;
+  lookVerdict = FrontRangeSweep::Look::NONE;
+}
+
+// For the floor log (2026-12-05: five looks in 35 s left no trace of what they saw): the
+// verdict, the mapped points and the one nearest the path, left (+) of and ahead of the sensor.
+static void reportLook(const FrontRangeSweep::Path& path) {
+  static const char* const VERDICTS[] = {"NONE", "CLEAR", "BLOCKED", "THIN", "MOVING", "UNSEEN"};
+  float nearestLeft = 0.0f, nearestAhead = 0.0f;
+  for (unsigned i = 0; i < frontRangeSweep.mapCount(); ++i) {
+    float forward = 0.0f, left = 0.0f;
+    bool post = false;
+    frontRangeSweep.mapped(i, path, &forward, &left, &post);
+    if (i == 0 || fabsf(left) < fabsf(nearestLeft)) {
+      nearestLeft = left;
+      nearestAhead = forward;
+    }
+  }
+  ESP_Serial.printf("[TOF LOOK verdict=%s points=%u nearest_left=%+.0f ahead=%.0f]\n",
+                    VERDICTS[(int)lookVerdict], frontRangeSweep.mapCount(), nearestLeft, nearestAhead);
+}
+
+static void startLook(uint32_t now, bool full) {
+  frontRangeSweep.beginLook();
+  lookFull = full;
+  lookPhase = LookPhase::AIM;
+  lookPass = 0;
+  lookStartedMs = now;
+  lookDirection = servoPosition <= servoPositionFor(DEFAULT_VIEW) ? 1 : -1;
+}
+
+static void serviceLook(uint32_t now) {
+  // The map stands in the heading's frame; a heading lost may come back on a new one.
+  if (!heading.headingReady(now) && frontRangeSweep.mapCount()) {
+    frontRangeSweep.forgetMap();
+    frontRangeMapChanged = true;
+  }
+  if (lookPhase != LookPhase::OFF) {
+    if (!lookAllowed() || now - lookStartedMs > LOOK_TIMEOUT_MS) {
+      endLook();
+      lookNextAtMs = now + LOOK_REPEAT_MS;
+    } else if (lookPhase == LookPhase::AIM && !tofSettling) {
+      lookPhase = LookPhase::SWEEP;  // at the end: the sweep turns away from it
+    } else if (lookPass >= 2) {
+      const FrontRangeSweep::Path path = frontRangePath();
+      lookVerdict = frontRangeSweep.finishLook(path, lookFull);
+      lookPhase = LookPhase::OFF;
+      lookNextAtMs = now + (lookVerdict == FrontRangeSweep::Look::MOVING ? 0 : LOOK_REPEAT_MS);
+      frontRangeMapChanged = true;
+      reportLook(path);
+      if (lookVerdict == FrontRangeSweep::Look::UNSEEN) startLook(now, true);
+    }
+    return;
+  }
+  // Held at rest by the ToF gate for LOOK_AFTER_MS, the sweep still blocking. The hold
+  // times it, not the latch: at the stop distance a bearing's latch drops each sweep.
+  if (!lookAllowed() || !(haltWaitingForClearance && haltRequiresLocal)) {
+    lookHeld = false;
+    return;
+  }
+  if (!lookHeld) {
+    lookHeld = true;
+    lookHeldSinceMs = now;
+  }
+  if (now - lookHeldSinceMs < LOOK_AFTER_MS || (int32_t)(now - lookNextAtMs) < 0 ||
+      !frontRangeSweep.blocking(now, frontRangePath(), true)) return;
+  startLook(now, false);
+}
+
+// Short mode ranges about 1.3 m. Facing an open hallway the shots came back out of
+// bounds or wrapped, all read as unknown, so no sweep was ever complete and every route
+// held at "Checking low front clearance" (owner, 2026-12-03).
+static int16_t readTofMillimetres(uint16_t mm, VL53L1X::RangeStatus status) {
+  switch (status) {
+    case VL53L1X::RangeValid:
+    case VL53L1X::RangeValidNoWrapCheckFail:
+      return mm == 0 ? -1 : mm <= TOF_MAX_MM ? (int16_t)mm : 0;
+    case VL53L1X::RangeValidMinRangeClipped:
+      return (int16_t)min(mm > 0 ? mm : (uint16_t)1, (uint16_t)40);
+    case VL53L1X::SignalFail:       // a completed shot with no target
+    case VL53L1X::OutOfBoundsFail:  // nothing within this distance mode's range
+    case VL53L1X::WrapTargetFail:   // a target beyond the range; its distance is aliased
+      return 0;
+    case VL53L1X::SigmaFail:
+      // A weak, noisy return. Near, perhaps a dark object: it holds and, being under the
+      // clear distance, never clears. Beyond reach: nothing near. Between: unknown.
+      return mm == 0 ? -1 : mm < TOF_WEAK_HOLD_MM ? (int16_t)mm : mm > TOF_WEAK_FAR_MM ? 0 : -1;
+    default:  // a bus failure or a missing/invalid result
+      return -1;
+  }
+}
+
+// One reading for the Developer map, the look or the route's evidence.
+static void recordShot(int degrees, int16_t mm, uint32_t shotAt, int32_t position) {
+  if (frontRangeMapActive()) {
+    const long bin = lroundf((float)(degrees - DEFAULT_VIEW) / TOF_MAP_STEP_DEG) + TOF_MAP_CENTRE_BIN;
+    if (bin < 0 || bin >= (long)sizeof(TOF_MAP_BINS) - 1 || ESP_Serial.availableForWrite() < 22) return;
+    char line[23];
+    snprintf(line, sizeof(line), "[TR:%.8s:%c:%d]", tofMapId, TOF_MAP_BINS[bin], mm);
+    ESP_Serial.println(line);
+  } else if (lookPhase == LookPhase::SWEEP) {
+    if (lookPass < 2) frontRangeSweep.recordLook(lookPass, degrees - DEFAULT_VIEW, mm);
+  } else {
+    frontRangeSweep.record(degrees, mm, shotAt, position, frontRangePath());
+  }
+}
+
+// Neighbouring shots of one pass with a faint return at one distance. Two to five of them, with
+// farther or nothing on both sides, are a thin thing such as an armchair's foot and are recorded as
+// returns. The rest (the floor, a single odd shot) is no target, as before 2026-12-24, and while a
+// floor gives such returns no faint run counts.
+class FaintRun {
+ public:
+  // `faintMm`: the shot's faint range, or 0; `mm`: what the shot counts as otherwise.
+  void shot(int degrees, int16_t faintMm, int16_t mm, uint32_t at, int32_t position, int direction) {
+    if (count_ && at - shots_[count_ - 1].at > MAX_GAP_MS) count_ = 0;  // the sweep was interrupted
+    if (direction != direction_) {  // the pass ended, nothing seen beyond the run
+      for (uint8_t i = 0; i < count_; ++i) recordShot(shots_[i].degrees, 0, shots_[i].at, shots_[i].position);
+      count_ = 0;
+      direction_ = direction;
+      straysBefore_ = strays_;
+      strays_ = 0;
+      lastCm_ = NAN;
+    }
+    const int16_t seenMm = faintMm > 0 ? faintMm : mm;
+    const float cm = seenMm > 0 ? seenMm * 0.1f : seenMm == 0 ? INFINITY : NAN;  // NAN: not seen past
+    const bool same = fabsf(cm - lastCm_) <= FrontRangeSweep::SURFACE_STEP_CM;
+    if (faintMm <= 0) edge_ |= same;
+    if (faintMm <= 0 || !same) {
+      close(cm - lastCm_ > FrontRangeSweep::SURFACE_STEP_CM);
+      open_ = lastCm_ - cm > FrontRangeSweep::SURFACE_STEP_CM;
+      edge_ = faintMm <= 0;
+    }
+    lastCm_ = cm;
+    if (faintMm <= 0) {
+      recordShot(degrees, mm, at, position);
+      return;
+    }
+    if (count_ == MAX_SHOTS) {  // too wide
+      close(false);
+      open_ = edge_ = false;
+    }
+    const Shot shot = {degrees, faintMm, at, position};
+    shots_[count_++] = shot;
+  }
+
+ private:
+  static constexpr uint8_t MIN_SHOTS = 2, MAX_SHOTS = 5;  // 5 degrees apart: a thin thing fills the window's 20
+  static constexpr uint8_t MAX_STRAYS = 2;                // over this pass and the last (estimate)
+  static constexpr uint32_t MAX_GAP_MS = 100;
+  struct Shot {
+    int degrees;
+    int16_t mm;
+    uint32_t at;
+    int32_t position;
+  };
+
+  // The run is over; `past`: the shot after it sees farther.
+  void close(bool past) {
+    const bool thin = open_ && past && !edge_ && count_ >= MIN_SHOTS;
+    if (!thin && !edge_) strays_ = (uint8_t)min(100, strays_ + count_);
+    const bool counts = thin && strays_ + straysBefore_ <= MAX_STRAYS;
+    for (uint8_t i = 0; i < count_; ++i)
+      recordShot(shots_[i].degrees, counts ? shots_[i].mm : 0, shots_[i].at, shots_[i].position);
+    count_ = 0;
+  }
+
+  Shot shots_[MAX_SHOTS];
+  uint8_t count_ = 0, strays_ = 0, straysBefore_ = 0;
+  int direction_ = 0;
+  float lastCm_ = NAN;
+  bool open_ = false;  // the shot before the run sees farther
+  bool edge_ = false;  // the run joins a solid return: that thing's own edge
+};
+static FaintRun faintRun;
+
+// For the bench check: the nearest return of the last two seconds of the Developer sweep and its light.
+static void reportNearestReturn(int bearing, uint16_t mm, VL53L1X::RangeStatus status) {
+  static uint32_t sinceMs = 0;
+  static int nearestDeg = 0;
+  static uint16_t nearestMm = 0;
+  static float signal = 0.0f, ambient = 0.0f;
+  if ((status == VL53L1X::RangeValid || status == VL53L1X::SigmaFail) && mm > 0 && (nearestMm == 0 || mm < nearestMm)) {
+    nearestDeg = bearing;
+    nearestMm = mm;
+    signal = tof.ranging_data.peak_signal_count_rate_MCPS;
+    ambient = tof.ranging_data.ambient_count_rate_MCPS;
+  }
+  if (millis() - sinceMs < 2000UL || ESP_Serial.availableForWrite() < 60) return;
+  sinceMs = millis();
+  if (nearestMm)
+    ESP_Serial.printf("[TOF SEES b=%+d mm=%u signal=%.2f ambient=%.2f]\n", nearestDeg, (unsigned)nearestMm, signal, ambient);
+  nearestMm = 0;
+}
+
+// A result whose shot ended at doneAt. The servo trails its command, and the shot
+// integrates over the whole budget.
+static void finishTofShot(uint16_t mm, VL53L1X::RangeStatus status, uint32_t doneAt,
+                          bool mapping, bool parked) {
+  int direction = 0;
+  const int degrees = (int)map(sweepPositionAt(doneAt - TOF_BUDGET_MS / 2 - (uint32_t)lroundf(sweepLag.ms()), &direction),
+                               0, 1023, 0, 180);
+  const int bearing = degrees - DEFAULT_VIEW;
+  if (mapping) reportNearestReturn(bearing, mm, status);
+  int16_t faint = 0;
+  if (tof.ranging_data.peak_signal_count_rate_MCPS < TOF_SOLID_MCPS &&
+      (status == VL53L1X::RangeValid || status == VL53L1X::SigmaFail)) {
+    if (status == VL53L1X::RangeValid && direction && mm > 0 && mm <= TOF_FAINT_FAR_MM) faint = (int16_t)mm;
+    status = VL53L1X::SignalFail;  // what the driver's own limit called it
+  }
+  const int16_t distance = mapping && status == VL53L1X::RangeValidMinRangeClipped ? -1 : readTofMillimetres(mm, status);
+  static float reportedLagMs = (float)SERVO_LAG_MS;
+  if (direction && sweepLag.shot(direction, bearing, distance, tofShotPosition, heading.heading(),
+                                 sweepPositionsPerMs * 180.0f / 1023.0f) &&
+      fabsf(sweepLag.ms() - reportedLagMs) >= 2.0f) {
+    reportedLagMs = sweepLag.ms();
+    ESP_Serial.printf("[TOF LAG ms=%.0f]\n", reportedLagMs);
+  }
+  const uint32_t shotAt = doneAt - TOF_BUDGET_MS;
+  if (lookPhase != LookPhase::OFF && !mapping) {
+    if (lookPhase == LookPhase::AIM) return;
+    if (direction != lookDirection) {  // turned at an end: the next pass
+      ++lookPass;
+      lookDirection = direction;
+    }
+  } else if (!mapping) {
+    // Parked, the sample is the first usable result after each interval.
+    if (parked && (distance < 0 || doneAt - tofRecordedAtMs < TOF_PARKED_INTERVAL_MS)) return;
+    tofRecordedAtMs = doneAt;
+    if (distance >= 0) ++frontRangeEvidenceSequence;
+  }
+  if (direction) faintRun.shot(degrees, faint, distance, shotAt, tofShotPosition, direction);
+  else recordShot(degrees, distance, shotAt, tofShotPosition);
+  if (!mapping && abs(bearing) <= FrontRangeSweep::STEP_DEG) recordFrontSample(distance, shotAt);
+}
+
+static void loseTof(const char* why) {
+  if (tofRanging) tof.stopContinuous();  // best effort; a new init resets the chip anyway
+  tofInitialized = false;
+  tofRanging = false;
+  tofRetryAtMs = millis() + TOF_RETRY_MS;
+  resetFrontRangeEvidence();
+  reportTofLoss(why);
+}
+
+void serviceFrontRange() {
   const uint32_t now = (uint32_t)millis();
-  if (command == DEFAULT_VIEW) recordFrontSample(cm, echo);
-  else sonarEvidenceSequence++;
-  sonarSweep.record(command, echo, cm, now);
-  if (command == sonarSweep.target(pattern)) {
-    sonarSweep.advance(pattern);
-    if (surveyPassActive && pattern == SonarSweep::Pattern::SURVEY &&
-        ++surveyPassSteps >= sonarSweep.surveySteps()) {
-      surveyPassActive = false;
+  if (frontRangeMapActive()) {
+    if (!tofMapAllowed()) stopTofMap();
+    else if (now - tofMapLeaseAtMs >= TOF_MAP_LEASE_MS) stopTofMap("[TOF MAP:EXPIRED]");
+  }
+  const bool enabled = operatorSonarEnabled && !testBypassesSonar();
+  // Left out (a test without the ToF + servo): parked forward, not sweeping.
+  if (!enabled && servoPosition != servoPositionFor(DEFAULT_VIEW)) commandServoTracked(DEFAULT_VIEW);
+  if (!tofInitialized) {
+    // Sensor setup may wait for boot. Retry while the wheels are stopped.
+    if (enabled && (int32_t)(now - tofRetryAtMs) >= 0 && !motorsRunning()) initializeTof();
+    return;
+  }
+
+  const bool mapping = frontRangeMapActive();
+  if (!mapping) serviceLook(now);
+  const uint8_t window = mapping || (lookPhase != LookPhase::OFF && !lookFull) ? FrontRangeSweep::LOOK_WINDOW : TOF_FULL_WINDOW;
+  if (tofRanging && (tofWindow != window || !enabled)) {
+    tof.stopContinuous();
+    tofRanging = false;
+    if (tof.last_status != 0) {
+      loseTof("I2C");
+      return;
     }
   }
-  // A survey pass completed: one USB line for bench checks (never over BLE).
-  static unsigned long lastSummaryMs = 0;
-  if (pattern == SonarSweep::Pattern::SURVEY && command == SonarSweep::RIGHT_LIMIT_CMD &&
-      now - lastSummaryMs >= 5000UL) {
-    lastSummaryMs = now;
-    char line[120];
-    sonarSweep.summary(line, sizeof(line));
-    Serial.printf("[SONAR SWEEP %s]\n", line);
+  if (!enabled) return;
+  // Stopping reset the driver's ranging calibration for the new mode or window.
+  if (tofWindow != window && !configureTof(window)) {
+    loseTof("CONFIG");
+    return;
   }
-  if (sonarSweep.silentNow(echo, pattern == SonarSweep::Pattern::SURVEY)) {
-    // Three full surveys without an echo at any bearing: unplugged, broken or a
-    // truly empty space. It cannot hold the robot (no echo is not an obstacle).
-    Serial.println("[SONAR] No echo at any bearing in three full surveys: check the sensor");
-    ESP_Serial.println("[SONAR:SILENT]");
-  }
-}
-
-void serviceUltrasonic() {
-  if (testBypassesSonar()) return;
-  if (!operatorSonarEnabled) return;
-  bool echoReady = false;
-  uint32_t echoWidthUs = 0;
-  portENTER_CRITICAL(&ultrasonicMux);
-  if (ultrasonicEchoReady) {
-    echoReady = true;
-    echoWidthUs = ultrasonicEchoWidthUs;
-    ultrasonicEchoReady = false;
-  }
-  portEXIT_CRITICAL(&ultrasonicMux);
 
   bool parked = false;
-  const SonarSweep::Pattern pattern = sonarPatternNow(&parked);
-  if (echoReady) {
-    ultrasonicPingInFlight = false;
-    const float cm = (float)echoWidthUs * 0.0343f * 0.5f;
-    // Beyond the sonar's working range (2026-11-14) an echo is a clear reading.
-    if (cm > ULTRASONIC_MAX_RANGE_CM) sonarSampleDone(ultrasonicPingCommand, false, 999.0f, pattern);
-    else sonarSampleDone(ultrasonicPingCommand, true, cm, pattern);
-  } else if (ultrasonicPingInFlight &&
-             (uint32_t)(micros() - ultrasonicPingStartedUs) >= ULTRASONIC_TIMEOUT_US) {
-    portENTER_CRITICAL(&ultrasonicMux);
-    ultrasonicAwaitingEcho = false;
-    ultrasonicEchoRiseSeen = false;
-    ultrasonicEchoReady = false;
-    portEXIT_CRITICAL(&ultrasonicMux);
-    ultrasonicPingInFlight = false;
-    sonarSampleDone(ultrasonicPingCommand, false, 999.0f, pattern);
+  const FrontRangeSweep::Pattern pattern = mapping ? FrontRangeSweep::Pattern::FORWARD
+                                                   : frontRangePatternNow(&parked);
+  int first = -TOF_MAP_CENTRE_BIN * TOF_MAP_STEP_DEG, last = -first;
+  float speed = SWEEP_POSITIONS_PER_MS;
+  if (!mapping && lookPhase != LookPhase::OFF) {
+    parked = false;
+    first = -FrontRangeSweep::LOOK_HALF_DEG;
+    last = FrontRangeSweep::LOOK_HALF_DEG;
+    if (lookPhase == LookPhase::AIM) first = last = lookDirection > 0 ? first : last;
+    else speed = LOOK_POSITIONS_PER_MS;
+  } else if (!mapping) {
+    FrontRangeSweep::span(pattern, &first, &last);
   }
-  if (ultrasonicPingInFlight) return;
+  aimSweep(first, last, now, speed);
 
-  // Aim first; ping once the servo has settled there.
-  const int aim = sonarSweep.target(pattern);
-  if (servoCommandAngle != aim) {
-    commandServoTracked(aim);
-    return;
-  }
-  const unsigned long now = millis();
-  const unsigned long interval = parked ? ULTRASONIC_PARKED_PING_INTERVAL_MS
-                                        : ULTRASONIC_PING_INTERVAL_MS;
-  if (!servoSettled() || now - lastUltrasonicPingMs < interval) return;
-  // The module ignores a trigger while ECHO is still high from its last ping
-  // (some hold it ~38 ms or longer when nothing echoes). Wait for it; if it never
-  // drops, count the ping as no echo so a hold cannot wait on a stuck line.
-  if (digitalRead(ECHO_PIN) == HIGH) {
-    if (ultrasonicEchoHighSinceMs == 0) {
-      ultrasonicEchoHighSinceMs = now;
-    } else if (now - ultrasonicEchoHighSinceMs >= ULTRASONIC_ECHO_STUCK_MS) {
-      ultrasonicEchoHighSinceMs = 0;
-      lastUltrasonicPingMs = now;
-      static unsigned long lastStuckLogMs = 0;
-      if (lastStuckLogMs == 0 || now - lastStuckLogMs >= 30000UL) {
-        lastStuckLogMs = now;
-        Serial.println("[SONAR] ECHO line stuck high: check the sensor wiring");
-        ESP_Serial.println("[SONAR:FAULT]");
-      }
-      sonarSampleDone(aim, false, 999.0f, pattern);
+  if (!tofRanging) {
+    tof.startContinuous(TOF_BUDGET_MS);
+    if (tof.last_status != 0) {
+      loseTof("I2C");
+      return;
     }
+    tofRanging = true;
+    tofReadyAtMs = tofPolledAtMs = tofDoneAfterMs = now;
+    tofShotPosition = meanWheelPosition();
+  } else if (now - tofReadyAtMs >= TOF_BUDGET_MS / 2 && now - tofPolledAtMs >= TOF_POLL_MS) {
+    // Poll only in the second half of a shot so the motor/UART loop can keep checking
+    // STOP; at a 5 or 10 ms loop one poll still finds the shot running, which times it.
+    tofPolledAtMs = now;
+    const bool ready = tof.dataReady();
+    if (tof.last_status != 0) {
+      loseTof("I2C");
+      return;
+    }
+    if (ready) {
+      const uint16_t mm = tof.read(false);
+      if (tof.last_status != 0 || tof.timeoutOccurred() ||
+          tof.ranging_data.range_status == VL53L1X::HardwareFail) {
+        loseTof(tof.last_status != 0 ? "I2C" : "RANGE");
+        return;
+      }
+      // The shot ended after the last poll that found it running and began a budget
+      // before that. A moving sweep needs that pinned for the bearing, and no shot
+      // may begin before the servo can be where the sweep says.
+      if ((int32_t)(now - tofDoneAfterMs) < 0) tofDoneAfterMs = now;  // a bound past the clock is no bound
+      if (tofSettling && (int32_t)(tofDoneAfterMs - TOF_BUDGET_MS - tofValidFromMs) >= 0) tofSettling = false;
+      if (!tofSettling && (sweepLast <= sweepFirst || now - tofDoneAfterMs <= TOF_TIMING_SLACK_MS))
+        finishTofShot(mm, tof.ranging_data.range_status, tofDoneAfterMs + (now - tofDoneAfterMs) / 2,
+                      mapping, parked);
+      // The next shot ends a budget after this one and after this read (whether the
+      // sensor ranges on its own clock or waits for the read).
+      tofDoneAfterMs += TOF_BUDGET_MS;
+      if ((int32_t)(now - tofDoneAfterMs) > 0) tofDoneAfterMs = now;
+      if ((int32_t)(tofDoneAfterMs - now) > (int32_t)TOF_BUDGET_MS) tofDoneAfterMs = now + TOF_BUDGET_MS;
+      tofReadyAtMs = now;
+      tofShotPosition = meanWheelPosition();
+    } else {
+      tofDoneAfterMs = now;
+      if (now - tofReadyAtMs >= TOF_RESULT_TIMEOUT_MS) {
+        loseTof("TIMEOUT");
+        return;
+      }
+    }
+  }
+  writeServo(sweepPositionAt(now));
+}
+
+static void serviceFrontRangeReport() {
+  static uint32_t lastReportMs = 0;
+  static char lastReportedNudge = '-';
+  const uint32_t now = millis();
+  const bool mapping = frontRangeMapActive();
+  const char health = !operatorSonarEnabled ? 'O' : (frontRangeCoverageFresh() || mapping) ? 'R' : 'F';
+  const char nudge = health == 'R' && movingForward && !shouldStop && !resetQueued &&
+                     pathCommandFresh() ? tofNudge : '-';
+  const uint32_t interval = nudge != lastReportedNudge ? 250U : 750U;
+  if (now - lastReportMs < interval) return;
+  char line[43];
+  const bool sendToBridge = bridgeLinkUp && ESP_Serial.availableForWrite() >= (int)sizeof(line) + 1;
+  const bool showOnUsb = GARBY_VERBOSE_DIAGNOSTICS && Serial.availableForWrite() >= (int)sizeof(line) + 1;
+  if (!sendToBridge && !showOnUsb) return;
+
+  snprintf(line, sizeof(line), "[TOF:2:%c:%c:", health, nudge);
+  static constexpr char DIGITS[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  int16_t ranges[FrontRangeSweep::SECTOR_COUNT];
+  if (health == 'R' && !mapping) {
+    frontRangeSweep.profile(now, frontRangePath(), routeFrontRangeActive() || movingForward, ranges);
+  } else {
+    for (int16_t& mm : ranges) mm = -1;
+  }
+  for (unsigned i = 0; i < FrontRangeSweep::SECTOR_COUNT; ++i) {
+    const int16_t mm = ranges[i];
+    const int cm = mm > 0 ? max(1, (mm + 5) / 10) : mm;
+    line[11 + 2 * i] = cm < 0 ? '-' : DIGITS[cm / 36];
+    line[12 + 2 * i] = cm < 0 ? '-' : DIGITS[cm % 36];
+  }
+  line[41] = ']';
+  line[42] = '\0';
+  if (sendToBridge) ESP_Serial.println(line);
+  if (showOnUsb) Serial.println(line);
+  lastReportMs = now;
+  lastReportedNudge = nudge;
+}
+
+// The look's map for the phone (owner, 2026-12-04: "map the object using the ToF"): up to
+// 8 mapped points nearest the path's middle, centimetres forward and left of the sensor,
+// 'p' for a post. Display only.
+static void serviceFrontRangeMapReport() {
+  static uint32_t lastMs = 0;
+  static bool sentPoints = false;
+  const uint32_t now = millis();
+  if (!bridgeLinkUp || (!frontRangeMapChanged && now - lastMs < 500UL)) return;
+  const FrontRangeSweep::Path path = frontRangePath();
+  const unsigned count = frontRangeSweep.mapCount();
+  bool taken[FrontRangeSweep::MAP_POINTS] = {};
+  char line[96] = "[TOFM:1:";
+  size_t length = strlen(line);
+  unsigned sent = 0;
+  for (; sent < 8; ++sent) {
+    int best = -1;
+    float bestForward = 0.0f, bestLeft = 0.0f;
+    bool bestPost = false;
+    for (unsigned i = 0; i < count; ++i) {
+      float forward, left;
+      bool post;
+      frontRangeSweep.mapped(i, path, &forward, &left, &post);
+      if (taken[i] || forward < -60.0f || forward > 130.0f || (best >= 0 && fabsf(left) >= fabsf(bestLeft))) continue;
+      best = (int)i;
+      bestForward = forward;
+      bestLeft = left;
+      bestPost = post;
+    }
+    if (best < 0) break;
+    taken[best] = true;
+    length += snprintf(line + length, sizeof(line) - length, "%s%ld,%ld%s", sent ? ";" : "",
+                       lroundf(bestForward), lroundf(bestLeft), bestPost ? "p" : "");
+  }
+  if (sent == 0 && !sentPoints) {
+    frontRangeMapChanged = false;
     return;
   }
-  ultrasonicEchoHighSinceMs = 0;
-  startUltrasonicPing();
+  line[length++] = ']';
+  line[length] = '\0';
+  if (ESP_Serial.availableForWrite() < (int)length + 1) return;
+  ESP_Serial.println(line);
+  lastMs = now;
+  sentPoints = sent > 0;
+  frontRangeMapChanged = false;
 }
 
 bool frontObstacleDetected() {
   if (testBypassesSonar()) return false;
-  if (sonarLeftOut()) return false;  // a route move other than the long hallway run
+  if (sonarLeftOut()) return false;
   // Backing (reverse parking): the sonar looks the other way from the travel, so
   // nothing it sees can be driven into. The Pi's rear clearance holds the move.
   if (backingActive) return false;
@@ -3515,32 +4388,18 @@ bool frontObstacleDetected() {
   }
   // Inside a turn nothing moves forward: only what lies inside the circle the
   // base sweeps can be hit (a wall 50 cm ahead of the sonar cannot).
+  if (!frontRangeCoverageFresh()) return true;
   if (spinSonarCheck) {
-    return sonarSweep.spinClearance(0, now) == SonarSweep::Spin::BLOCKED;
+    return frontRangeSweep.spinClearance(0, now) == FrontRangeSweep::Spin::BLOCKED;
   }
-  // Leaving a parking spot for the hallway centre: the robot turns before the far
-  // wall. A confirmed echo holds only inside the travel left before that turn
-  // (leavingHorizonCm); the emergency distance always holds. The turn itself
-  // surveys its own spin circle first. 2026-11-18: the far wall used to stop the
-  // robot short of the centre of a narrow hallway (the 60 cm stop distance).
-  const float horizonNow = leavingHorizonCm(0);
-  if (horizonNow >= 0.0f) {
-    if (frontEmergencyActive) return true;
-    // A horizon at least the stop distance keeps the ordinary latch exactly.
-    const float forwardCm = min(frontDistance, latestFrontRawCm);
-    const float forwardHorizon = leavingHorizonCm(now - (uint32_t)lastFrontSampleMs);
-    const bool forward = frontObstacleLatched &&
-        (forwardHorizon >= ULTRASONIC_STOP_DISTANCE_CM || forwardCm < forwardHorizon);
-    return forward || sonarSweep.sideBlockingWithin(now, horizonNow, leavingSonarCmPerMs());
-  }
-  // Once confirmed, remain fail-closed until confirmed clear samples arrive. An
-  // echo within VERY_CLOSE_DISTANCE_CM latches on its own (recordFrontSample);
-  // beyond it, ULTRASONIC_BLOCK_CONFIRM_SAMPLES consecutive forward echoes inside
-  // the stop distance, as at the side bearings. Until 2026-11-14 one stray echo
-  // anywhere inside 60 cm braked the robot, which then had to re-confirm GO: a
-  // short stop-and-go for a reading the next ping did not repeat. The +/-25
-  // (and, while fresh, wider) bearings add what is low beside the path.
-  return frontObstacleLatched || sonarSweep.sideBlocking(now);
+  const bool routeSweep = routeFrontRangeActive();
+  return (!routeSweep && frontObstacleLatched) ||
+         frontRangeSweep.blocking(now, frontRangePath(), routeSweep);
+}
+
+static bool frontRangeCoverageFresh() {
+  return frontDistanceFresh() &&
+         (!routeFrontRangeActive() || frontRangeSweep.cruiseKnown(millis()));
 }
 
 bool frontEmergencyObstacleDetected() {
@@ -3552,8 +4411,8 @@ bool frontEmergencyObstacleDetected() {
 }
 
 bool frontDistanceFresh() {
-  return operatorSonarEnabled && latestFrontSampleValid && lastFrontSampleMs != 0 &&
-         millis() - lastFrontSampleMs <= ULTRASONIC_SAMPLE_MAX_AGE_MS;
+  return operatorSonarEnabled && latestFrontSampleValid &&
+         (uint32_t)millis() - lastFrontSampleMs <= FRONT_RANGE_SAMPLE_MAX_AGE_MS;
 }
 
 float latestFrontDistance() {
@@ -3620,7 +4479,7 @@ static bool movePlain(long target1, long target2, const char* label,
   while (motorsRunning()) {
     if (!serviceMotionProgress()) return false;
     pollESP();
-    serviceUltrasonic();
+    serviceFrontRange();
     serviceBridgeRecovery();
     enforcePathWatchdog();
     if (resetQueued) {
@@ -3662,18 +4521,56 @@ static bool movePlain(long target1, long target2, const char* label,
 // the same remaining distance, so the mean step count ends exactly and the
 // steering difference already applied is kept. Halts resume from the remaining
 // mean distance, so a stop never replays or loses commanded travel.
-static bool driveStraight(int32_t steps, bool centering) {
+// A straight that starts, resumes or finds itself far off its route (owner, 2026-12-05: "tilt garby at
+// 45-degrees right ... it does not actually nudging") spins back in place under the full turn
+// gates, as before the long hallway: the cruise's MAX_SPEED_CUT would cross the hallway first.
+// "Off its route" is off the walls' direction while they steer the straight: the route's own
+// heading is the gyro's at the last turn, and a gyro 0.6 deg/s off spun GARBY 65.6 and 20
+// degrees toward a wall after holds (2026-12-05 15:15:22, 15:16:43).
+static bool straightenBeforeCruise() {
+  bool announced = false, flipped = false;
+  for (uint8_t spins = 0; spins < HeadingControl::HALLWAY_STRAIGHT_MAX_SPINS;) {
+    if (developerExecuting || !heading.headingReady((uint32_t)millis())) return true;
+    const float error = heading.tiltDeg((uint32_t)millis());
+    if (fabsf(error) <= HeadingControl::STRAIGHT_RESPIN_DEG) return true;
+    if (!announced) ESP_Serial.printf("[HEADING STRAIGHT respin hdg=%+.1f]\n", error);
+    announced = true;
+    TurnSegmentNotice turn;
+    waitForSpinSurvey();
+    if (!movementGate(false)) return false;
+    serviceTurnSafety();
+    SpinResult result = SpinResult::HALTED;
+    if (!turnMustHalt() && heading.sampleFresh((uint32_t)millis(), HeadingControl::TURN_DATA_TIMEOUT_MS)) {
+      exitLowPower();
+      result = spinToward(heading.parallelHeading((uint32_t)millis()), HeadingControl::TURN_MAX_SPEED_HZ);
+    }
+    if (result == SpinResult::WRONG_WAY && !flipped && !heading.turnSideConfirmed()) {
+      heading.swapTurnSides();  // as checkHallwayBeforeLongRun: the first spin checks the sides
+      flipped = true;
+    } else if (result == SpinResult::REACHED) {
+      heading.confirmTurnSides();
+      ++spins;
+      announced = false;
+    } else if (result != SpinResult::HALTED && result != SpinResult::DATA_LOST) {
+      return false;
+    }
+    responsiveDelay(HeadingControl::TURN_SETTLE_MS);  // also paces a gate that holds
+  }
+  return true;
+}
+
+static bool driveStraight(int32_t steps, bool centering, bool centreLed = false) {
   heading.attach(stepper1, stepper2);
   HeadingSegmentNotice headingNotice(centering);
-  commandServoTracked(DEFAULT_VIEW);
   const long start1 = stepper1->getCurrentPosition();
   const long start2 = stepper2->getCurrentPosition();
   heading.beginStraight((uint32_t)millis(), centering);
   heading.setProbeReserve(heading.probeReserveSteps(MAX_SPEED, FINISH_STEPS));
   motionBaseSpeed = MAX_SPEED;
   bool cruising = false;
-  bool sonarSlowHold = false;
+  bool sonarSlowHold = false, tiltSlow = false;
   bool realigned = false;
+  float nudgeOffsetCm = 0.0f;  // the ToF nudge's place, cm left of the centre line; kept through holds
   unsigned long lastFusionReportMs = millis();
   // The travel this straight ends at. A centre-led leaving straight (driveToHallwayCentre)
   // moves it to where the LiDAR puts the hallway centre, never beyond `steps`.
@@ -3685,10 +4582,14 @@ static bool driveStraight(int32_t steps, bool centering) {
   };
   auto remaining = [&]() -> int32_t { return goal - travelled(); };
   // ---- leaving straight to the hallway centre (owner, 2026-11-20) ----
-  const bool centreLed = centreLedStraight && !centering;
   const int32_t startMean = (int32_t)(((int64_t)start1 + (int64_t)start2) / 2);
-  HeadingControl::CentreGuide guide;
-  bool centreApproach = false, centreLimited = false;
+  LeavingStraight leaving(startMean, planned, goal);
+  struct LeavingScope {
+    explicit LeavingScope(LeavingStraight* straight) { leavingStraight = straight; }
+    ~LeavingScope() { leavingStraight = nullptr; }
+  } scope(centreLed ? &leaving : nullptr);
+  auto& guide = leaving.guide;
+  bool centreApproach = false;
   auto wheelSpeed = [&]() -> uint32_t {
     const int64_t s1 = stepper1->getCurrentSpeedInMilliHz(false), s2 = stepper2->getCurrentSpeedInMilliHz(false);
     return (uint32_t)(((s1 < 0 ? -s1 : s1) + (s2 < 0 ? -s2 : s2)) / 2000);
@@ -3709,22 +4610,6 @@ static bool driveStraight(int32_t steps, bool centering) {
   };
   // Fold in the latest fresh C line; the confirmed centre as this straight's travel, never
   // beyond `steps`.
-  auto centreTravel = [&](int32_t* out) -> bool {
-    if (!centreLed) return false;
-    const uint32_t now = (uint32_t)millis();
-    HeadingControl::CentreView view;
-    int32_t atScan = 0;
-    if (heading.centreViewSince(now - HeadingControl::WALL_MAX_AGE_MS, now, &view) &&
-        heading.meanPositionAt(view.scanMs, now, &atScan)) {
-      guide.addView(view.acquisition, atScan, view.offsetCm);
-    }
-    if (!guide.confirmed()) return false;
-    int64_t centre = (int64_t)guide.centrePosition() - startMean;
-    centreLimited = centre > planned;
-    if (centreLimited) centre = planned;
-    *out = (int32_t)(centre > INT32_MIN ? centre : INT32_MIN);
-    return true;
-  };
   // The nearest travel the wheels can stop at from the speed they have: a target closer than
   // this would make the stepper ramp drive them back.
   auto earliestStop = [&]() -> int32_t { return travelled() + brakeSteps(wheelSpeed(), 0); };
@@ -3732,7 +4617,7 @@ static bool driveStraight(int32_t steps, bool centering) {
   // nearer than that (it then hands over at once). Never beyond `steps`.
   auto serviceCentre = [&]() {
     int32_t centre = 0;
-    if (!centreTravel(&centre)) return;
+    if (!centreLed || !leaving.centreTravel(millis(), &centre)) return;
     const int32_t earliest = earliestStop();
     goal = centre >= earliest ? centre : (earliest < planned ? earliest : planned);
   };
@@ -3740,13 +4625,14 @@ static bool driveStraight(int32_t steps, bool centering) {
   auto base2 = [&]() { return trimmedMotorSpeed(motionBaseSpeed, MOTOR2_TRIM_PCT); };
   auto finish = [&](bool ok) {
     realigned = heading.endStraight((uint32_t)millis());
+    tofNudge = '-';
     movingForward = false;
     return ok;
   };
   auto startPhase = [&]() -> bool {
     enforcePathWatchdog();
-    if (!motionPermitted()) return false;
     serviceCentre();
+    if (!motionPermitted()) return false;
     const int32_t left = remaining();
     if (left <= 0) return true;
     stepper1->setSpeedInHz(base1());
@@ -3778,6 +4664,7 @@ static bool driveStraight(int32_t steps, bool centering) {
   auto resume = [&]() -> bool {
     while (true) {
       if (!waitUntilMotionPermitted("during straight")) return false;
+      if (!straightenBeforeCruise()) return false;
       if (startPhase()) return true;
       if (motionPermitted()) return false;  // permitted, yet the wheels refused
     }
@@ -3785,12 +4672,14 @@ static bool driveStraight(int32_t steps, bool centering) {
   // A centre-led straight first looks for the centre standing still (two agreeing scans, at
   // most LEAVING_CENTRE_WAIT_MS); without them it sets off on its full amount and keeps looking.
   if (centreLed) {
+    resetFrontRangeEvidence(false);
     const unsigned long lookStarted = millis();
     while (!guide.confirmed() && millis() - lookStarted < HeadingControl::LEAVING_CENTRE_WAIT_MS) {
       responsiveDelay(10);
       if (resetQueued || routeFaultLatched || operatorEmergencyLatched) return finish(false);
       serviceCentre();
     }
+    if (!movementGate(false)) return finish(false);
   }
   if (!resume()) return finish(false);
 #if GARBY_VERBOSE_DIAGNOSTICS
@@ -3815,7 +4704,7 @@ static bool driveStraight(int32_t steps, bool centering) {
       lastRequestTime = now;
     }
     pollESP();
-    serviceUltrasonic();
+    serviceFrontRange();
     serviceBridgeRecovery();
     enforcePathWatchdog();
 
@@ -3832,7 +4721,6 @@ static bool driveStraight(int32_t steps, bool centering) {
       heading.pauseCruise((uint32_t)millis());
       activeBrakeStopMotors();
       if (!resume()) return finish(false);
-      commandServoTracked(DEFAULT_VIEW);
       lastRequestTime = millis();
       continue;
     }
@@ -3850,6 +4738,77 @@ static bool driveStraight(int32_t steps, bool centering) {
       continue;
     }
 
+    // Pushed or slipped more than STRAIGHT_RESPIN_DEG round while driving: steering back would cross
+    // the hallway first, so stop and spin back in place (owner, 2026-12-24; resume() does it).
+    const float tilt = fabsf(heading.tiltDeg((uint32_t)millis()));
+    if (cruising && !developerExecuting && tilt > HeadingControl::STRAIGHT_RESPIN_DEG) {
+      heading.pauseCruise((uint32_t)millis());
+      activeBrakeStopMotors();
+      if (!resume()) return finish(false);
+      lastRequestTime = millis();
+      continue;
+    }
+
+    const uint32_t rangeNow = millis();
+    const auto rangePath = frontRangePath();
+    uint8_t localSteering = HeadingControl::ALLOW_LEFT | HeadingControl::ALLOW_RIGHT;
+    // The nudge, a place beside the centre line for the ordinary hallway centring (owner,
+    // 2026-12-05: "Nudge away just a little - tilt to run straight forward - Nudge away just a
+    // little again if needed. If the center or side was free then we can go make garby at center
+    // of hallway again"). An edge return vetoes steering toward it past parallel. Each step away,
+    // NUDGE_OFFSET_CM from where GARBY stands, needs agreement from the opposite low scan, wall fit
+    // and existing LiDAR permission, and room left to the far wall; the next waits until GARBY
+    // stands at the last one, running straight again, with the thing still seen beside the path. A
+    // side stays near until it is passed (below); with neither side GARBY goes back to the centre
+    // line, and with both it keeps its step while the vetoes hold it parallel. Until 2026-12-05
+    // evening every flicker of the Pi's edge bit (a door leaf on 1-6 s, off 0-3 s at 17:37-17:39)
+    // dropped the step and took a new one from where GARBY stood: it zigzagged up to 22 cm across.
+    if (cruising && centering && sonarHallwayRun && operatorSonarEnabled && !developerExecuting &&
+        remaining() > handOverSteps()) {
+      const uint8_t edges = heading.nearEdges(rangeNow);
+      // A Pi edge bit keeps its side near until GARBY has driven NUDGE_AHEAD_CM past its last one, as
+      // a low return keeps it until the rear has passed it.
+      if (edges & HeadingControl::ALLOW_LEFT) frontRangeSweep.keepNudge(true, rangePath);
+      if (edges & HeadingControl::ALLOW_RIGHT) frontRangeSweep.keepNudge(false, rangePath);
+      const bool nearLeft = frontRangeSweep.nearEdge(true, rangeNow, rangePath);
+      const bool nearRight = frontRangeSweep.nearEdge(false, rangeNow, rangePath);
+      if (nearLeft) localSteering &= ~HeadingControl::ALLOW_LEFT;
+      if (nearRight) localSteering &= ~HeadingControl::ALLOW_RIGHT;
+      if (!nearLeft && !nearRight) {
+        nudgeOffsetCm = 0.0f;
+      } else if (nearLeft != nearRight) {
+        const float direction = nearRight ? 1.0f : -1.0f;
+        const float lateral = heading.lateralCm();
+        const bool first = direction * nudgeOffsetCm <= 0.0f;
+        // A further step only for a low return beside the path now: the Pi's bit says no more than
+        // "on that side, up to 250 cm ahead", and keeps a door leaf about one step away.
+        const bool seen = frontRangeSweep.nearEdge(!nearRight, rangeNow, rangePath, false);
+        // From where GARBY stands or the step it keeps, whichever is farther away, and never from the
+        // near side of the centre line.
+        const float from = fmaxf(first ? 0.0f : direction * nudgeOffsetCm, direction * lateral);
+        float next = direction * (from + FrontRangeSweep::NUDGE_OFFSET_CM);
+        if (direction * next > FrontRangeSweep::NUDGE_MAX_OFFSET_CM) next = direction * FrontRangeSweep::NUDGE_MAX_OFFSET_CM;
+        HeadingControl::WallView walls;
+        const bool straight = tilt <= FrontRangeSweep::NUDGE_STRAIGHT_DEG;
+        if ((first || (seen && fabsf(lateral - nudgeOffsetCm) <= FrontRangeSweep::NUDGE_REACHED_CM && straight)) &&
+            direction * (next - nudgeOffsetCm) > 1.0f &&
+            (heading.allowMask() & localSteering) && heading.steeringOn() &&
+            heading.axisKnown() && heading.lateralKnown(rangeNow) && heading.lateralAgreed() >= 2 &&
+            frontRangeCoverageFresh() &&
+            frontRangeSweep.sideClearForNudge(nearRight, rangeNow, rangePath) &&
+            heading.wallViewSince(rangeNow - HeadingControl::EDGE_MAX_AGE_MS, rangeNow, &walls) &&
+            walls.both() && walls.hasHeading() &&
+            (nearRight ? walls.leftCm : walls.rightCm) - direction * (next - lateral) >=
+                FrontRangeSweep::CORRIDOR_HALF_WIDTH_CM + FrontRangeSweep::NUDGE_OFFSET_CM) {
+          nudgeOffsetCm = next;
+        }
+      }  // both sides near: the step stays and the vetoes hold GARBY parallel
+    } else {
+      nudgeOffsetCm = 0.0f;
+    }
+    const float clearanceOffsetCm = nudgeOffsetCm;
+    tofNudge = clearanceOffsetCm > 0.0f ? 'L' : clearanceOffsetCm < 0.0f ? 'R' : '-';
+
     // A centre-led straight: move the goal with each scan, and slow for its last
     // LEAVING_CENTRE_SLOW_CM so the scans keep moving the stop (latched once near). In the final
     // ramp a later scan still moves the ramp's target (walls that came into view only at speed),
@@ -3858,7 +4817,7 @@ static bool driveStraight(int32_t steps, bool centering) {
       int32_t centre = 0;
       if (cruising) {
         serviceCentre();
-      } else if (centreTravel(&centre) && centre >= earliestStop()) {
+      } else if (leaving.centreTravel(millis(), &centre) && centre >= earliestStop()) {
         // In the ramp only the measured centre moves the target: never the earliest stop (it
         // moves with the wheels), never beyond `steps`, never closer than they can brake.
         const int32_t moved = centre - goal;
@@ -3881,32 +4840,42 @@ static bool driveStraight(int32_t steps, bool centering) {
       // Caution speed for the sonar's slow band or the LiDAR's caution zone.
       if (!operatorSonarEnabled || sonarLeftOut()) {
         sonarSlowHold = false;
+      } else if (routeFrontRangeActive()) {
+        sonarSlowHold = frontRangeSweep.slow(rangeNow, frontRangePath(),
+            sonarSlowHold ? FRONT_RANGE_RESUME_SPEED_DISTANCE_CM : FRONT_RANGE_SLOW_DISTANCE_CM);
       } else {
-        // The +/-25 degree bearings watch the body's corners: something low
-        // there within the caution distance slows the robot as well.
-        const bool sideSlow = sonarSweep.sideSlow((uint32_t)now);
+        const bool sideSlow = frontRangeSweep.slow(rangeNow, rangePath, FRONT_RANGE_SLOW_DISTANCE_CM);
         if (frontDistanceFresh()) {
           const float filteredDistance = latestFrontDistance();
-          if (filteredDistance <= ULTRASONIC_SLOW_DISTANCE_CM || sideSlow) sonarSlowHold = true;
-          else if (filteredDistance >= ULTRASONIC_RESUME_SPEED_DISTANCE_CM) sonarSlowHold = false;
+          if (filteredDistance <= FRONT_RANGE_SLOW_DISTANCE_CM || sideSlow) sonarSlowHold = true;
+          else if (filteredDistance >= FRONT_RANGE_RESUME_SPEED_DISTANCE_CM) sonarSlowHold = false;
         } else if (sideSlow) {
           sonarSlowHold = true;
         }
       }
-      uint32_t wanted = (sonarSlowHold || lidarSlowActive) ? CAUTION_SPEED : MAX_SPEED;
+      const bool edgeNearby = localSteering != (HeadingControl::ALLOW_LEFT | HeadingControl::ALLOW_RIGHT);
+      tiltSlow = fabsf(heading.steeringErrorDeg((uint32_t)now)) > (tiltSlow ? 0.5f : 1.0f) * HeadingControl::TILT_SLOW_DEG;
+      uint32_t wanted = (sonarSlowHold || lidarSlowActive || edgeNearby || tiltSlow) ? CAUTION_SPEED : MAX_SPEED;
       if (centreApproach && wanted > HeadingControl::LEAVING_CENTRE_SPEED_HZ)
         wanted = HeadingControl::LEAVING_CENTRE_SPEED_HZ;
       if (wanted != motionBaseSpeed) {
-        // A speed-zone change is safety-critical: drop any probe and apply the
-        // same new base to both wheels before steering resumes from it.
         motionBaseSpeed = wanted;
-        heading.pauseCruise((uint32_t)millis());
-        stepper1->setSpeedInHz(base1());
-        stepper1->setAcceleration(ACCELERATION);
-        stepper1->applySpeedAcceleration();
-        stepper2->setSpeedInHz(base2());
-        stepper2->setAcceleration(ACCELERATION);
-        stepper2->applySpeedAcceleration();
+        if (cruising && heading.steeringOn() && !centreLed) {
+          // serviceCruise applies it within 20 ms with the steering in progress: until 2026-12-24
+          // every speed change let go of it, in the middle of steering back too. A centre-led
+          // straight slows at once: where it can stop follows from the speed the wheels have.
+          heading.rebaseCruise((uint32_t)millis());
+        } else {
+          // A speed-zone change is safety-critical: drop any probe and apply the
+          // same new base to both wheels before steering resumes from it.
+          heading.pauseCruise((uint32_t)millis());
+          stepper1->setSpeedInHz(base1());
+          stepper1->setAcceleration(ACCELERATION);
+          stepper1->applySpeedAcceleration();
+          stepper2->setSpeedInHz(base2());
+          stepper2->setAcceleration(ACCELERATION);
+          stepper2->applySpeedAcceleration();
+        }
       }
     }
 
@@ -3922,11 +4891,14 @@ static bool driveStraight(int32_t steps, bool centering) {
         heading.pauseCruise((uint32_t)millis());
         const int32_t rest = left > 0 ? left : 0;
         stepper1->setSpeedInHz(base1());
+        stepper1->setAcceleration(ACCELERATION);  // the steering gave each wheel its own
         stepper2->setSpeedInHz(base2());
+        stepper2->setAcceleration(ACCELERATION);
         if (!commandWheelTargets(stepper1->getCurrentPosition() + rest,
                                  stepper2->getCurrentPosition() + rest)) return finish(false);
         cruising = false;
-      } else if (!heading.serviceCruise((uint32_t)millis(), base1(), base2(), left, ACCELERATION)) {
+      } else if (!heading.serviceCruise((uint32_t)millis(), base1(), base2(), left, ACCELERATION,
+                                        clearanceOffsetCm, localSteering)) {
         emergencyStopMotors();
         Serial.println("[MOTOR] Steering speed rejected; both wheels stopped");
         return finish(false);
@@ -3950,7 +4922,6 @@ static bool driveStraight(int32_t steps, bool centering) {
     heading.pauseCruise((uint32_t)millis());
     cruising = false;
     if (!resume()) return finish(false);
-    commandServoTracked(DEFAULT_VIEW);
     lastRequestTime = millis();
   }
 
@@ -3972,7 +4943,7 @@ static bool driveStraight(int32_t steps, bool centering) {
     // spc: the wheel steps per cm the scans measured (147 until they span 8 cm).
     ESP_Serial.printf("[HEADING CENTRE end=%s steps=%ld of=%ld left_cm=%+.1f cx=%+.1f spc=%.1f "
                       "views=%u rejected=%u reseeds=%u]\n",
-                      !guide.confirmed() ? "NO_WALLS" : (centreLimited ? "LIMIT" : "LIDAR"),
+                      !guide.confirmed() ? "NO_WALLS" : (leaving.limited ? "LIMIT" : "LIDAR"),
                       (long)stoppedAt, (long)planned, leftCm, guide.lastOffsetCm(), guide.stepsPerCm(),
                       (unsigned)guide.views(), (unsigned)guide.rejected(), (unsigned)guide.reseeds());
   }
@@ -3993,6 +4964,11 @@ static bool driveStraight(int32_t steps, bool centering) {
   // Forward only: travel past the commanded end cannot be driven back. It is the
   // end of this straight, and the number above shows by how much.
   return left <= 0;
+}
+
+bool driveToHallwayCentre(int32_t maxSteps) {
+  if (!stepper1 || !stepper2 || maxSteps <= 0) return false;
+  return driveStraight(maxSteps, false, true);
 }
 
 // ============================================================
@@ -4109,8 +5085,9 @@ static bool measureRearPair(uint32_t since, HeadingControl::RearView* result,
 // leaves the heading the route turn gave: the robot never stands at its spot for good waiting
 // for a wall. False only when the route must stop.
 enum class SquareResult : uint8_t { SQUARED, NO_WALL, OFF_WALL };
-// *wallCm and *skewDeg (when SQUARED): the wall's distance from the LiDAR and the chassis' angle
-// off square to it in the pair that confirmed the squaring (backIntoPlace plans its travel on it).
+// *wallCm and *skewDeg: the wall's distance from the LiDAR and the chassis' angle off square to it
+// in the pair that confirmed the squaring, or for NO_WALL the last pair measured before the wall
+// went out of view (backIntoPlace plans its travel on it).
 static bool alignRearForParking(SquareResult* outcome, float* wallCm, float* skewDeg) {
   *outcome = SquareResult::NO_WALL;
   *wallCm = NAN;
@@ -4125,10 +5102,19 @@ static bool alignRearForParking(SquareResult* outcome, float* wallCm, float* ske
     const uint32_t spent = (uint32_t)millis() - started;
     return spent >= HeadingControl::PARK_SQUARE_WAIT_MS ? 1U : HeadingControl::PARK_SQUARE_WAIT_MS - spent;
   };
+  // A wall measured once still sets how far the backing goes when the check after a correction
+  // does not come in time (2026-12-05 17:39: a person behind GARBY held that check, the wall 1.5
+  // degrees off was dropped, and it backed the blind 8200 steps, about 17 cm short of the wall).
+  float measuredCm = NAN, measuredAxisDeg = 0.0f;
   auto noWall = [&]() {
     *outcome = SquareResult::NO_WALL;
+    if (isfinite(measuredCm)) {
+      *wallCm = measuredCm;
+      *skewDeg = HeadingControl::wrap180(heading.heading() - measuredAxisDeg);
+    }
     parkingHold(nullptr);
-    ESP_Serial.printf("[PARK rear=NO_WALL passes=%u]\n", (unsigned)corrections);
+    ESP_Serial.printf("[PARK rear=NO_WALL passes=%u wall=%.1f]\n", (unsigned)corrections,
+                      isfinite(measuredCm) ? measuredCm : -1.0f);
     return true;
   };
   while (!resetQueued && !routeFaultLatched && !operatorEmergencyLatched) {
@@ -4137,6 +5123,8 @@ static bool alignRearForParking(SquareResult* outcome, float* wallCm, float* ske
     if (!measureRearPair((uint32_t)millis(), &rear, budgetLeft(), &timedOut)) {
       return timedOut ? noWall() : false;
     }
+    measuredCm = rear.distanceCm;
+    measuredAxisDeg = rear.axisDeg;
     const float error = HeadingControl::wrap180(heading.heading() - rear.axisDeg);
     const bool passesUsed = corrections >= HeadingControl::PARK_MAX_PASSES;
     if (fabsf(error) <= HeadingControl::PARK_ALIGN_DEG ||
@@ -4172,6 +5160,8 @@ static bool alignRearForParking(SquareResult* outcome, float* wallCm, float* ske
       if (!measureRearPair((uint32_t)millis(), &rear, budgetLeft(), &timedOut)) {
         return timedOut ? noWall() : false;
       }
+      measuredCm = rear.distanceCm;
+      measuredAxisDeg = rear.axisDeg;
       const float freshError = HeadingControl::wrap180(heading.heading() - rear.axisDeg);
       if (fabsf(freshError) <= HeadingControl::PARK_ALIGN_DEG ||
           fabsf(freshError) > HeadingControl::PARK_MAX_CORRECTION_DEG) continue;
@@ -4246,9 +5236,13 @@ static bool backingMove(int32_t steps, float squareDeg, bool* held, bool* drifte
     if (HeadingControl::PARK_CONTACT_GUARD_CM >= 0.0f &&
         heading.rearViewSince(now - HeadingControl::WALL_MAX_AGE_MS, now, &rear)) {
       // Where the nearer rear corner will stand once braked: the scan's gap, less the travel
-      // since that scan and the braking distance, at the floor's travel per step.
+      // since that scan (the wheels' own; full speed when it is not known) and the braking
+      // distance, at the floor's travel per step.
       const float skew = HeadingControl::wrap180(heading.heading() - rear.axisDeg);
-      const float sinceScanSteps = (float)BACKING_SPEED * (float)(now - rear.scanMs) * 0.001f;
+      int32_t atScan = 0;
+      const float sinceScanSteps = heading.meanPositionAt(rear.scanMs, now, &atScan)
+          ? (float)atScan - 0.5f * ((float)stepper1->getCurrentPosition() + (float)stepper2->getCurrentPosition())
+          : (float)BACKING_SPEED * (float)(now - rear.scanMs) * 0.001f;
       const float gapAtStop = rearCornerGapCm(rear.distanceCm, skew) -
           (sinceScanSteps + (float)HeadingControl::PARK_BRAKE_STEPS) /
           HeadingControl::PARK_FLOOR_STEPS_PER_CM;
@@ -4327,14 +5321,14 @@ bool backIntoPlace(int32_t steps, bool continued) {
     }
     parkingHold(nullptr);
   }
-  const int32_t planned = backingPlan(steps, continued, wallCm, skewDeg);
+  int32_t planned = backingPlan(steps, continued, wallCm, skewDeg);
   // The leg's progress is measured from here (a squaring spin moves the wheels opposite ways).
   const long start1 = stepper1->getCurrentPosition(), start2 = stepper2->getCurrentPosition();
-  auto remaining = [&]() -> int32_t {
-    const int64_t travelled = ((int64_t)start1 - stepper1->getCurrentPosition() +
-                               (int64_t)start2 - stepper2->getCurrentPosition()) / 2;
-    return (int32_t)((int64_t)planned - travelled);
+  auto travelled = [&]() -> int32_t {
+    return (int32_t)(((int64_t)start1 - stepper1->getCurrentPosition() +
+                      (int64_t)start2 - stepper2->getCurrentPosition()) / 2);
   };
+  auto remaining = [&]() -> int32_t { return planned - travelled(); };
   // Square to the wall when it was measured; otherwise the heading the robot stands at, which
   // the wall-led turn (or the parking before a stop) gave it. The route target can be up to
   // TURN_ALIGN_MAX_CORRECTION_DEG away from that after a wall-led turn: the drift check must
@@ -4345,10 +5339,30 @@ bool backIntoPlace(int32_t steps, bool continued) {
                     (long)steps, isfinite(wallCm) ? wallCm : -1.0f,
                     continued ? "CONTINUED" : squared == SquareResult::SQUARED ? "WALL"
                     : squared == SquareResult::OFF_WALL ? "TURN_OFF_WALL" : "TURN_NO_WALL");
-  uint8_t stalls = 0;
+  uint8_t stalls = 0, looks = 0;
   bool walled = false;
   float wallGapCm = 0.0f;
-  while (remaining() > 0 && !drifted && !walled) {
+  while (!drifted && !walled) {
+    if (remaining() <= 0) {
+      // Short of the wall: it was hidden while squaring up (a person behind) or lost on the way, or
+      // the wheels covered less than planned. Standing here GARBY looks again and backs the rest,
+      // within the route's step (owner, 2026-12-24: "The parking was far again from the wall").
+      const int32_t left = steps - travelled();
+      HeadingControl::RearView rear;
+      bool timedOut = false;
+      if (left <= 0 || looks++ >= HeadingControl::PARK_FINISH_LOOKS) break;
+      if (!measureRearPair((uint32_t)millis(), &rear, HeadingControl::ALIGN_WAIT_MS, &timedOut)) {
+        if (!timedOut) return false;
+        break;
+      }
+      const float skew = HeadingControl::wrap180(heading.heading() - rear.axisDeg);
+      const float toGuardCm = rearCornerGapCm(rear.distanceCm, skew) - HeadingControl::PARK_CONTACT_GUARD_CM;
+      // A wall further than the rest of the step is not the spot's wall (as in backingPlan).
+      if (toGuardCm < HeadingControl::PARK_FINISH_CM ||
+          toGuardCm * HeadingControl::PARK_FLOOR_STEPS_PER_CM > (float)left) break;
+      planned = travelled() + backingPlan(left, true, rear.distanceCm, skew);
+      ESP_Serial.printf("[PARK back=FINISH steps=%ld wall=%.1f]\n", (long)remaining(), rear.distanceCm);
+    }
     const int32_t before = remaining();
     BackingSegmentNotice notice;
     if (!movementGate(false)) return false;
@@ -4378,10 +5392,7 @@ bool moveToTarget(long target1, long target2, bool isADJ, bool isNudgeEnabled) {
   if (!waitUntilMotionPermitted("before motion")) return false;
   const int64_t delta1 = (int64_t)target1 - stepper1->getCurrentPosition();
   const int64_t delta2 = (int64_t)target2 - stepper2->getCurrentPosition();
-  // A centre-led leaving straight is driven by driveStraight at any length: the LiDAR, not the
-  // step count, ends it (a Continue part-way in can leave less than FINISH_STEPS).
-  if (!isADJ && delta1 == delta2 && delta1 > (centreLedStraight ? 0 : FINISH_STEPS) &&
-      delta1 <= INT32_MAX) {
+  if (!isADJ && delta1 == delta2 && delta1 > FINISH_STEPS && delta1 <= INT32_MAX) {
     return driveStraight((int32_t)delta1, isNudgeEnabled);
   }
   return movePlain(target1, target2, isADJ ? "adjustment" : "short move");
@@ -4539,7 +5550,6 @@ void runDeveloperTest() {
   const bool measuredAtStart = heading.headingReady(millis());
   const uint32_t anchorsAtStart = heading.reanchors();
   const bool sonarBypassed = testBypassesSonar();
-  if (sonarBypassed) cancelUltrasonicPing();
   reportMotionStatus(true);
   const bool ok = [&]() {
     if (resetQueued || developerFailure.length() || operatorEmergencyLatched) return false;
@@ -4582,79 +5592,10 @@ void runDeveloperTest() {
     developerFailure = operatorEmergencyLatched ? "EMERGENCY_STOP" : "MOTION_REJECTED";
   sendDeveloperOutcome();
   fullReset();
-  operatorManualStartRequired = true;
-  if (sonarBypassed) {
-    cancelUltrasonicPing();
-    digitalWrite(TRIG_PIN, LOW);
-    latestFrontSampleValid = false;
-    lastFrontSampleMs = 0;
-    frontFilterCount = frontFilterIndex = 0;
-    ultrasonicClearCount = ultrasonicBlockedCount = 0;
-    frontObstacleLatched = operatorSonarEnabled;
-    frontEmergencyActive = false;
-    sonarSweep.reset();
-  }
+  holdAutomaticRuns(developerAction != 'I');
+  if (sonarBypassed) resetFrontRangeEvidence();
   if (fault) { routeFaultLatched = true; reportRouteFault(); }
   reportRobotStatus();
-}
-
-// ============================================================
-// SERVO + ULTRASONIC
-// ============================================================
-static void cancelUltrasonicPing() {
-  portENTER_CRITICAL(&ultrasonicMux);
-  ultrasonicAwaitingEcho = false;
-  ultrasonicEchoRiseSeen = false;
-  ultrasonicEchoReady = false;
-  portEXIT_CRITICAL(&ultrasonicMux);
-  ultrasonicPingInFlight = false;
-}
-
-float readDistanceRaw() {
-  if (!operatorSonarEnabled) return 999.0f;
-  // Synchronous compatibility helper for stopped/manual scans only. Motion
-  // safety uses serviceUltrasonic() and never blocks on pulseIn().
-  cancelUltrasonicPing();
-  digitalWrite(TRIG_PIN, LOW);
-  delayMicroseconds(2);
-  digitalWrite(TRIG_PIN, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(TRIG_PIN, LOW);
-  const unsigned long duration = pulseIn(ECHO_PIN, HIGH, ULTRASONIC_TIMEOUT_US);
-  if (duration == 0) return 999.0f;
-  return (float)duration * 0.0343f / 2.0f;
-}
-
-float getDistance() {
-  if (!operatorSonarEnabled) return 999.0f;
-  commandServoTracked(DEFAULT_VIEW);
-  const uint32_t startingSequence = frontSampleSequence;
-  const unsigned long started = millis();
-  while ((frontSampleSequence == startingSequence || !frontDistanceFresh()) &&
-         millis() - started < 350UL) {
-    pollESP();
-    serviceUltrasonic();
-    serviceBridgeRecovery();
-    vTaskDelay(pdMS_TO_TICKS(1));
-  }
-  return latestFrontDistance();
-}
-
-float scanAngle(int angle) {
-  if (!operatorSonarEnabled || operatorEmergencyLatched) {
-    commandServoTracked(DEFAULT_VIEW);
-    return 999.0f;
-  }
-  cancelUltrasonicPing();
-  commandServoTracked(angle);
-  const unsigned long deadline = millis() + 350UL;
-  while (!servoSettled() && (long)(deadline - millis()) > 0) {
-    pollESP();
-    delay(1);
-  }
-  const float distance = readDistanceRaw();
-  commandServoTracked(DEFAULT_VIEW);
-  return distance;
 }
 
 // ============================================================
@@ -4902,19 +5843,6 @@ bool handlePath() {
   if (shouldStop) { Serial.println("[STOP] Path blocked"); return true; }
   return false;
 }
-bool handleSensor() {
-  if (sensorTripped) { Serial.println("[ALERT] Gas danger!"); return true; }
-  switch (data.getUSStatus()) {
-    case ReceivedDatas::UltrasonicStatus::FULL:
-      Serial.println("[BIN] Full — return to base");
-      return true;
-    case ReceivedDatas::UltrasonicStatus::HALFWAY:
-      Serial.println("[BIN] Halfway");
-      break;
-    default: break;
-  }
-  return false;
-}
 
 // ============================================================
 // UTILITY (unchanged)
@@ -4930,8 +5858,8 @@ void flushESPSerial() {
 // new task for every beep, and only while held.
 static volatile BuzzerPattern buzzerPattern = BuzzerPattern::OFF;
 static volatile uint32_t buzzerPatternStartMs = 0;
-static volatile BuzzerAlert buzzerPendingAlert = BuzzerAlert::NONE;
-#define BUZZER_READY_ON_MS 400UL
+static portMUX_TYPE buzzerMux = portMUX_INITIALIZER_UNLOCKED;
+static BuzzerAlert buzzerPendingAlert = BuzzerAlert::NONE;  // under buzzerMux
 
 bool buzzerPatternLevel(BuzzerPattern pattern, uint32_t msIntoPattern) {
   switch (pattern) {
@@ -4950,6 +5878,35 @@ bool buzzerPatternLevel(BuzzerPattern pattern, uint32_t msIntoPattern) {
   }
 }
 
+static bool buzzerBeeps(uint32_t ms, uint32_t onMs, uint32_t offMs, uint32_t beeps) {
+  return ms < (onMs + offMs) * beeps && ms % (onMs + offMs) < onMs;
+}
+
+bool buzzerAlertLevel(BuzzerAlert alert, uint32_t msIntoAlert) {
+  switch (alert) {
+    case BuzzerAlert::BOOT:
+      return buzzerBeeps(msIntoAlert, BUZZER_BOOT_ON_MS, BUZZER_BOOT_OFF_MS, BUZZER_BOOT_BEEPS);
+    case BuzzerAlert::READY:
+      return msIntoAlert < BUZZER_READY_ON_MS;
+    case BuzzerAlert::REMINDER:
+      return buzzerBeeps(msIntoAlert, BUZZER_REMIND_ON_MS, BUZZER_REMIND_OFF_MS, BUZZER_REMIND_BEEPS);
+    case BuzzerAlert::THRESHOLD:
+      return buzzerBeeps(msIntoAlert, BUZZER_ALARM_ON_MS, BUZZER_ALARM_OFF_MS, BUZZER_ALARM_BEEPS);
+    default:
+      return false;
+  }
+}
+
+uint32_t buzzerAlertLength(BuzzerAlert alert) {
+  switch (alert) {
+    case BuzzerAlert::BOOT:      return (BUZZER_BOOT_ON_MS + BUZZER_BOOT_OFF_MS) * BUZZER_BOOT_BEEPS;
+    case BuzzerAlert::READY:     return BUZZER_READY_ON_MS;
+    case BuzzerAlert::REMINDER:  return (BUZZER_REMIND_ON_MS + BUZZER_REMIND_OFF_MS) * BUZZER_REMIND_BEEPS;
+    case BuzzerAlert::THRESHOLD: return BUZZER_ALARM_MS;
+    default:                     return 0;
+  }
+}
+
 static void buzzerWrite(bool on) {
   digitalWrite(BUZZER_PIN, (on == (BUZZER_ACTIVE_HIGH != 0)) ? HIGH : LOW);
 }
@@ -4957,23 +5914,23 @@ static void buzzerWrite(bool on) {
 static void buzzerTaskLoop(void* parameters) {
   (void)parameters;
   bool level = false;
-  bool alertActive = false;
-  uint32_t alertUntilMs = 0;
+  BuzzerAlert alert = BuzzerAlert::NONE;
+  uint32_t alertStartMs = 0;
   buzzerWrite(false);
   for (;;) {
     const uint32_t now = (uint32_t)millis();
-    if (buzzerPendingAlert != BuzzerAlert::NONE) {
-      buzzerPendingAlert = BuzzerAlert::NONE;
-      alertActive = true;
-      alertUntilMs = now + BUZZER_READY_ON_MS;
+    portENTER_CRITICAL(&buzzerMux);
+    const BuzzerAlert requested = buzzerPendingAlert;
+    buzzerPendingAlert = BuzzerAlert::NONE;
+    portEXIT_CRITICAL(&buzzerMux);
+    if (now - alertStartMs >= buzzerAlertLength(alert)) alert = BuzzerAlert::NONE;
+    if (requested != BuzzerAlert::NONE && requested >= alert) {
+      alert = requested;
+      alertStartMs = now;
     }
-    bool want;
-    if (alertActive && (int32_t)(alertUntilMs - now) > 0) {
-      want = true;
-    } else {
-      alertActive = false;
-      want = buzzerPatternLevel(buzzerPattern, now - buzzerPatternStartMs);
-    }
+    const bool want = alert != BuzzerAlert::NONE
+        ? buzzerAlertLevel(alert, now - alertStartMs)
+        : buzzerPatternLevel(buzzerPattern, now - buzzerPatternStartMs);
     if (want != level) {
       level = want;
       buzzerWrite(level);
@@ -4988,15 +5945,21 @@ void startBuzzer() {
   buzzerWrite(false);
   started = xTaskCreate(buzzerTaskLoop, "garby-buzzer", 2048, nullptr, 1, nullptr) == pdPASS;
   if (!started) Serial.println("[BUZZER] Task could not start; buzzer silent");
+  buzzerAlert(BuzzerAlert::BOOT);  // two short beeps: the buzzer and its wire work
 }
 
-void buzzerAlert(BuzzerAlert alert) { buzzerPendingAlert = alert; }
+void buzzerAlert(BuzzerAlert alert) {
+  portENTER_CRITICAL(&buzzerMux);
+  if (alert > buzzerPendingAlert) buzzerPendingAlert = alert;
+  portEXIT_CRITICAL(&buzzerMux);
+}
 
 BuzzerPattern currentBuzzerPattern() { return buzzerPattern; }
 
 // Called from pollESP(), which every motion and hold loop runs. Driving a route:
 // RUNNING. Held by an obstacle or waiting for the heading: HOLDING. Low power:
-// LOW_POWER. Idle, parked, faulted or emergency-stopped: silent.
+// LOW_POWER. Idle, parked, faulted or emergency-stopped: silent, except for the alerts
+// above (the threshold alarm and its reminders).
 static void serviceBuzzerPattern() {
   BuzzerPattern want = BuzzerPattern::OFF;
   const bool routeActive = !operatorEmergencyLatched && !routeFaultLatched &&
@@ -5048,7 +6011,6 @@ static void exitLowPower() {
   setCpuFrequencyMhz(EXECUTOR_CPU_MHZ);
   motorDriversEnable(true);
   lowPowerActive = false;
-  surveyPassActive = false;
   Serial.println("[POWER] Normal power");
   ESP_Serial.println("[POWER:NORMAL]");
 }
@@ -5095,7 +6057,6 @@ static void serviceDriveReport() {
 }
 bool checkLoad(float threshold) {
   float kilograms;
-  uint32_t sequence;
   return isfinite(threshold) && threshold >= 0.0f &&
-      getLoadCellSample(kilograms, sequence) && kilograms >= threshold;
+      getLoadCellSample(kilograms) && kilograms >= threshold;
 }

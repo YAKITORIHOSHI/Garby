@@ -22,12 +22,34 @@
 #define LOADCELL_DOUT_PIN  33
 #define LOADCELL_SCK_PIN   32
 constexpr float LOAD_TRIGGER_KG = 4.0f;
+// The weight alarm clears below this. Qualification requires LOAD_TRIGGER_KG.
+constexpr float LOAD_RELEASE_KG = 3.85f;
 constexpr float LOAD_VALID_MAX_KG = 20.0f;
+// A reading this far below the power-on zero still reads 0 kg: the frame does not settle back
+// exactly after a load, and a small negative showed as "no data" on the phone (2026-11-25).
+// Lower than this (the bin lifted off, or zeroed with trash in it) stays unavailable.
+constexpr float LOAD_ZERO_BAND_KG = 0.30f;
+// A working HX711 never repeats one 24-bit value (its noise is about 20 counts). This many
+// identical conversions in a row (about 3 s) are a dead line, not a weight.
+constexpr uint8_t LOAD_STUCK_READS = 30;
 #define LOAD_SAMPLE_MAX_AGE_MS 1000UL
-const float  CALIBRATION_FACTOR  = 100000.0f;
+// After power-up the HX711's output needs 400 ms to settle at 10 samples/s (its datasheet:
+// four conversion periods; 50 ms at 80/s). The worker powers it up and then took its zero
+// from the first five conversions, so most of the zero was unsettled data (2026-11-27). No
+// conversion counts as a weight or toward the zero until this long after power-up.
+#define LOAD_POWER_UP_SETTLE_MS 500UL
+constexpr float LOAD_CELL_COUNTS_PER_KG = 100000.0f;
+constexpr long LOAD_CELL_TARE_ON_BOOT = 8388608L;
+// Use measured empty-bin counts here after commissioning to keep the zero on loaded boots.
+constexpr long LOAD_CELL_EMPTY_COUNTS = LOAD_CELL_TARE_ON_BOOT;
+#ifndef GARBY_LOAD_CELL_DIAGNOSTICS
+#define GARBY_LOAD_CELL_DIAGNOSTICS 0
+#endif
+
+constexpr float BIN_FULL_DISTANCE_CM = 90.0f;  // owner, 2026-12-03 (was 40)
 
 void startLoadCellMonitor();
-bool getLoadCellSample(float& kilograms, uint32_t& sequence);
+bool getLoadCellSample(float& kilograms);
 
 // ============================================================
 // ESP32 WROOM (LiDAR BLE bridge)
@@ -51,8 +73,11 @@ bool getLoadCellSample(float& kilograms, uint32_t& sequence);
 #define SCAN_LEFT    140
 #define SCAN_RIGHT    0
 #define DEFAULT_VIEW  70
-#define SERVO_SETTLE_MIN_MS  35UL
+#define SERVO_PWM_HZ  50
 #define SERVO_MS_PER_DEG      2UL
+// How far the servo trails a continuous sweep command. Estimate until the bench
+// check: a pole edge must read at the same bearing in both sweep directions.
+#define SERVO_LAG_MS         30UL
 #define SERVO_CENTER_CONE_DEG 18
 
 // ============================================================
@@ -72,25 +97,63 @@ bool getLoadCellSample(float& kilograms, uint32_t& sequence);
 #define BUZZER_LOW_POWER_ON_MS      50UL
 #define BUZZER_LOW_POWER_PERIOD_MS 5000UL
 
+// Threshold alarm (owner, 2026-11-25: "I don't hear a buzzer sound when a certain threshold
+// of load cell, gas, or bin level has reached"). It sounds over every pattern, in every state,
+// the emergency stop included, and is the warning before an automatic run moves the wheels.
+#define BUZZER_ALARM_ON_MS         250UL
+#define BUZZER_ALARM_OFF_MS        150UL
+#define BUZZER_ALARM_BEEPS          10UL
+#define BUZZER_ALARM_MS ((BUZZER_ALARM_ON_MS + BUZZER_ALARM_OFF_MS) * BUZZER_ALARM_BEEPS)
+// Still over the threshold and GARBY is not driving: a short reminder.
+#define BUZZER_REMIND_ON_MS        150UL
+#define BUZZER_REMIND_OFF_MS       150UL
+#define BUZZER_REMIND_BEEPS          3UL
+#define BUZZER_REMIND_EVERY_MS   20000UL
+// Two short beeps at power-on: hearing them proves the buzzer and its wire (GPIO25).
+#define BUZZER_BOOT_ON_MS          120UL
+#define BUZZER_BOOT_OFF_MS         120UL
+#define BUZZER_BOOT_BEEPS            2UL
+#define BUZZER_READY_ON_MS         400UL
+
 enum class BuzzerPattern : uint8_t { OFF, RUNNING, HOLDING, LOW_POWER };
-enum class BuzzerAlert : uint8_t { NONE, READY };
+// In rising priority: a request never replaces a more important one that waits or sounds.
+enum class BuzzerAlert : uint8_t { NONE, BOOT, READY, REMINDER, THRESHOLD };
 // True when the buzzer should sound `msIntoPattern` after the pattern began.
 bool buzzerPatternLevel(BuzzerPattern pattern, uint32_t msIntoPattern);
+// The same for an alert; after buzzerAlertLength() ms it is over.
+bool buzzerAlertLevel(BuzzerAlert alert, uint32_t msIntoAlert);
+uint32_t buzzerAlertLength(BuzzerAlert alert);
 void startBuzzer();
 void buzzerAlert(BuzzerAlert alert);
 BuzzerPattern currentBuzzerPattern();
 
 // ============================================================
+// BIN THRESHOLDS AND THE AUTOMATIC RUN (owner, 2026-11-25)
+// ============================================================
+// Weight is measured here; bin level and gas arrive confirmed in the Pi's SENSOR frames.
+// Any one of them sounds the alarm. Standing idle at the remembered Base, GARBY then starts
+// the outbound route by itself once the alarm has sounded: no Release, no Start.
+// The emergency stop is the one thing a threshold cannot undo.
+#define THRESHOLD_HOLD_MS          10000UL  // span of fresh at-threshold load conversions
+#define THRESHOLD_CLEAR_MS          3000UL  // evidence below the threshold this long ends the alarm
+#define THRESHOLD_UNKNOWN_CLEAR_MS 15000UL  // no evidence at all this long ends it too
+#define PI_SENSOR_MAX_AGE_MS        3500UL  // a frame every second; a late BLE write is normal
+#define AUTO_START_OFFER_MAX_AGE_MS 2000UL  // at the start itself the Pi's offer is from just now
+#define AUTO_START_WARNING_MS   BUZZER_ALARM_MS  // the alarm sounds before the wheels may move
+#define AUTO_START_GAP_MS           1500UL  // a gate that closes this briefly does not restart the warning
+#define AUTO_START_RETRY_MS        10000UL  // at most one warning this often
+static_assert(AUTO_START_WARNING_MS >= 3000UL, "people need time to step clear before an automatic run");
+
+// ============================================================
 // LOW-POWER HOLD (2026-11-12)
 // ============================================================
 // A hold that has seen no clearance for LOW_POWER_AFTER_MS slows everything that
-// does not decide when to resume: CPU clock, status polling, sonar pinging and the
-// buzzer. The wheels are already stopped and every resume gate is unchanged; the
+// does not decide when to resume: CPU clock, status polling and the buzzer.
+// A guarded straight keeps sampling the cruise bearings at rest. The
 // first clear evidence restores normal power before the confirmations finish.
 #define LOW_POWER_AFTER_MS              10000UL
 #define LOW_POWER_CPU_MHZ                  80   // APB stays 80 MHz: UART, steppers, servo unchanged
 #define LOW_POWER_STATUS_INTERVAL_MS      400UL
-#define LOW_POWER_SURVEY_EVERY_MS        4000UL
 // Stepper driver ENABLE is not wired (PINOUTS.txt). Wiring it to a free GPIO and
 // setting this cuts the drivers' holding current during a long hold, by far the
 // largest saving. -1 = not wired.
@@ -99,43 +162,22 @@ BuzzerPattern currentBuzzerPattern();
 #define MOTOR_ENABLE_SETTLE_MS             30UL
 
 // ============================================================
-// ULTRASONIC SENSOR
+// FRONT VL53L1X TIME-OF-FLIGHT SENSOR
 // ============================================================
-#define TRIG_PIN  5
-#define ECHO_PIN  4
-// The sonar reads only as far as ULTRASONIC_MAX_RANGE_CM (owner, 2026-11-14: the
-// route drives the hallway centre, so nothing far away matters to it). The ping
-// gives up after the echo time of that range plus a small margin (was 18 ms, about
-// 3 m), and an echo from further away counts as "nothing in range", a clear
-// reading. Every decision distance below (slow 90, resume speed 105, the spin
-// circle about 80) lies inside this range.
-#define ULTRASONIC_MAX_RANGE_CM          110.0f
-#define ULTRASONIC_TIMEOUT_US  ((uint32_t)(ULTRASONIC_MAX_RANGE_CM * 2.0f / 0.0343f) + 200UL)
-#define ULTRASONIC_PING_INTERVAL_MS       40UL
-#define ULTRASONIC_PARKED_PING_INTERVAL_MS 250UL   // forward-only while idle or parked
-#define ULTRASONIC_ECHO_STUCK_MS          500UL   // ECHO held high this long = no echo
-#define ULTRASONIC_BLOCK_CONFIRM_SAMPLES    2
-#define ULTRASONIC_CLEAR_CONFIRM_SAMPLES    3
-// The sweep revisits the forward bearing every ~0.1 s driving and ~0.2 s (worst
-// ~0.3 s) while surveying, so a forward sample stays usable this long (was 180 ms,
-// forward only).
-#define ULTRASONIC_SAMPLE_MAX_AGE_MS      600UL
-#define ULTRASONIC_SLOW_DISTANCE_CM       90.0f
-#define ULTRASONIC_STOP_DISTANCE_CM       60.0f
-#define ULTRASONIC_CLEAR_DISTANCE_CM      72.0f
-#define ULTRASONIC_RESUME_SPEED_DISTANCE_CM 105.0f
+// Dedicated 3.3 V I2C on the executor. The default 21/22 pins drive motor 1.
+#define TOF_SDA_PIN 27
+#define TOF_SCL_PIN 14
+#define FRONT_RANGE_BLOCK_CONFIRM_SAMPLES    2
+#define FRONT_RANGE_CLEAR_CONFIRM_SAMPLES    3
+#define FRONT_RANGE_RESUME_MIN_MS           160UL
+#define FRONT_RANGE_SAMPLE_MAX_AGE_MS      650UL
+#define FRONT_RANGE_SLOW_DISTANCE_CM       90.0f
+#define FRONT_RANGE_STOP_DISTANCE_CM       60.0f
+#define FRONT_RANGE_CLEAR_DISTANCE_CM      72.0f
+#define FRONT_RANGE_RESUME_SPEED_DISTANCE_CM 105.0f
 #define VERY_CLOSE_DISTANCE_CM            25.0f
-// Leaving a parking spot for the hallway centre (2026-11-18): an echo beyond the
-// travel left before the turn by more than this is the far wall, not a hold.
-#define LEAVING_SONAR_MARGIN_CM           VERY_CLOSE_DISTANCE_CM
-static_assert(ULTRASONIC_MAX_RANGE_CM > ULTRASONIC_RESUME_SPEED_DISTANCE_CM,
-              "the sonar must still see the distance that restores full speed");
-// LiDAR is the single steering authority. Side-sonar steering can be enabled
-// only after hardware testing proves it will not fight the center controller.
-#define ENABLE_ULTRASONIC_SIDE_NUDGE         0
-
-// Where the servo points the sonar and what each echo means (2026-11-12).
-#include "SonarSweep.h"
+// Keep this much front range beyond the travel left before the leaving turn.
+#define LEAVING_FRONT_RANGE_MARGIN_CM     VERY_CLOSE_DISTANCE_CM
 
 // ============================================================
 // STEPPER MOTORS (FastAccelStepper)
@@ -153,14 +195,16 @@ static_assert(ULTRASONIC_MAX_RANGE_CM > ULTRASONIC_RESUME_SPEED_DISTANCE_CM,
 // the MPU confirms or swaps it on the first turn and the steering probe.
 const bool MOTOR1_DIR_HIGH_COUNTS_UP = false;
 const bool MOTOR2_DIR_HIGH_COUNTS_UP = true;
-const char EXECUTOR_BUILD_ID[] = "RUNSTART-20261123";
+const char EXECUTOR_BUILD_ID[] = "SIDETILT-20261224";
 
-// Route cruising speed. 6160 = 5600 + 10% (owner, 2026-11-18: "increase the
-// maximum speed by 10%"), about 78.6 cm/s with the calculated 78.4 steps/cm.
-// Steering corrections are a fraction of this speed (HeadingControl.h), so they
-// scale with it. Every other speed below is unchanged.
-const uint32_t MAX_SPEED       = 6160;
-const uint32_t CAUTION_SPEED   = 3900;
+// Route cruising speed. The floor takes 147 steps/cm (GARBY_FLOOR_STEPS_PER_CM), not the
+// calculated 78.4: 6160 (owner, 2026-11-18: +10%) drove 42 cm/s and caution 3900 27 cm/s
+// (owner, 2026-12-05: "The speed of garby was so slow"). Now 8000 (54 cm/s), the owner's own
+// RunStart speed on the floor (2026-11-21), and caution in proportion (34 cm/s). A hold's
+// brake (SAFETY_STOP_DECEL) then takes about 16 cm of the ToF's 60 and the LiDAR's 95.
+// Steering corrections are a fraction of this speed (HeadingControl.h), so they scale with it.
+const uint32_t MAX_SPEED       = 8000;
+const uint32_t CAUTION_SPEED   = 5000;
 const uint32_t TURN_SPEED      = 3000;
 // Reverse parking (2026-11-16): backing into the parking spot, ~25 cm/s with the
 // calculated 78.4 steps/cm. Only the LiDAR sees behind the robot; the Pi's rear
@@ -213,7 +257,6 @@ extern uint32_t lastPrintMs;
 #define PARKED_STATUS_INTERVAL_MS      500UL
 #define BRIDGE_RECOVERY_INTERVAL_MS    2000UL
 #define BRIDGE_RX_STALE_MS             3000UL
-#define SENSOR_DATA_TIMEOUT_MS         3000UL
 #define UART_RX_LINE_MAX                 255U
 #define UART_RX_BUDGET_BYTES             512U
 #define MODEM_PASSTHROUGH_BUDGET_BYTES    128U
@@ -228,44 +271,6 @@ const int32_t FINISH_STEPS = (int32_t)((uint64_t)MAX_SPEED * MAX_SPEED /
 // ACK PROTOCOL
 // ============================================================
 #define ACK_MSG  "[ESP RECEIVED]"
-
-class ReceivedDatas {
-  public:
-    enum class UltrasonicStatus { UNAVAILABLE, EMPTY, HALFWAY, FULL };
-    enum class MQ4Status        { UNAVAILABLE, NORMAL, WARNING, DANGER };
-    enum class MQ135Status      { UNAVAILABLE, CLEAN, MODERATE, POOR, VERY_POOR };
-    enum class MQ137Status      { UNAVAILABLE, NORMAL, WARNING, DANGER };
-
-  private:
-    struct Ultrasonic_Data { int value = 999; UltrasonicStatus status = UltrasonicStatus::UNAVAILABLE; };
-    struct MQ4_Data        { int value = -1; MQ4Status        status = MQ4Status::UNAVAILABLE;  };
-    struct MQ135_Data      { int value = -1; MQ135Status      status = MQ135Status::UNAVAILABLE; };
-    struct MQ137_Data      { int value = -1; MQ137Status      status = MQ137Status::UNAVAILABLE; };
-
-    Ultrasonic_Data us;
-    MQ4_Data        mq4;
-    MQ135_Data      mq135;
-    MQ137_Data      mq137;
-
-  public:
-    void setUS   (int val);
-    void setMQ4  (int val);
-    void setMQ135(int val);
-    void setMQ137(int val);
-
-    bool parse(const String& raw);
-
-    int              getUSValue();    UltrasonicStatus getUSStatus();
-    int              getMQ4Value();   MQ4Status        getMQ4Status();
-    int              getMQ135Value(); MQ135Status      getMQ135Status();
-    int              getMQ137Value(); MQ137Status      getMQ137Status();
-
-    void printAll();
-};
-
-bool sensorReadDecisionMaker(ReceivedDatas& d);
-
-extern ReceivedDatas data;
 
 // ============================================================
 // LIDAR ZONE STRUCT
@@ -301,7 +306,6 @@ void reportRouteFault();
 // ============================================================
 // GLOBAL OBJECT DECLARATIONS
 // ============================================================
-extern HX711             scale;
 extern HardwareSerial    ESP_Serial;
 extern HardwareSerial    Air780;
 extern Servo             servo;
@@ -328,17 +332,13 @@ extern bool          idleMode;
 extern bool          lastConnected;
 extern bool          movingForward;
 extern bool          blockedSMSSent;
-extern bool          loadcellSMSSent;
 extern float frontDistance;
 extern float leftDistance;
 extern float rightDistance;
-extern bool isTrashbinFull;
 extern bool shouldStop;
-extern bool sensorTripped;
 extern bool pathCommandSeen;
 extern bool linkFaultActive;
 extern unsigned long lastPathCommandMs;
-extern unsigned long lastSensorPacketMs;
 extern uint8_t clearPathCommandCount;
 
 extern unsigned long lastIdlePrintMs;
@@ -369,14 +369,12 @@ bool runStart();
 bool returnToPointB();
 
 // Sensor
-float readDistanceRaw();
-float getDistance();
-float scanAngle(int angle);
-void initUltrasonicMonitor();
-void serviceUltrasonic();
+void initFrontRange();
+void serviceFrontRange();
+bool frontRangeMapActive();
 void initOperatorControls();
 bool serviceOperatorStop();
-bool operatorAutomaticStartAllowed();
+void serviceAutomaticDisposal();
 // Deliberate, finite bench tests. Overrides exist only inside this test stack.
 void runDeveloperTest();
 // RunStart (2026-11-16): any route forgets the Developer window's saved step list.
@@ -410,7 +408,6 @@ void   startModemInitialization();
 
 // Path / sensor handlers
 bool handlePath();
-bool handleSensor();
 
 // State machine helpers
 void pollESP();
@@ -436,11 +433,8 @@ bool resumeRouteTurn(bool alignAfter = true, bool rearLed = false);
 // part-way in) skips the squaring: no spin beside the wall. Tunables in HeadingControl.h.
 bool backIntoPlace(int32_t steps, bool continued = false);
 // Route leg notice and station flags for the step in progress (RouteResume.h STEP_*).
-// leavingStepsBeyond >= 0 marks a forward step leaving a parking spot for the
-// hallway centre (2026-11-18): the straight travel after this leg before the
-// route turns. The forward sonar then holds only what lies within that travel.
 void routeLegBegin(uint8_t route, bool reverse, uint8_t index, uint8_t count, RouteOp op,
-                   uint8_t flags, int32_t wallAheadStepsBeyond, int32_t leavingStepsBeyond = -1);
+                   uint8_t flags, int32_t wallAheadStepsBeyond);
 void routeLegEnd();
 // "Reverse to start" (2026-11-14): pointsRun.ino drives the saved route backwards.
 bool spinToRouteHeading(float targetDeg, bool alignAfter);

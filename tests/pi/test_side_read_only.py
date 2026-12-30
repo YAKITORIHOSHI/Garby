@@ -9,8 +9,8 @@ from test_reverse_parking import BACKING_AT_DESTINATION, at
 
 # 1 cm beside the body, ahead of the spin centre: a side band. It is also inside the circle
 # the body sweeps when it spins, which belongs to the front group's turn check.
-BESIDE_RIGHT = (2.0, -31.0)
-BESIDE_LEFT = (2.0, 31.0)
+BESIDE_RIGHT = (2.0, -23.0)
+BESIDE_LEFT = (2.0, 23.0)
 # Inside the 22 cm side-sector limit, measured from the LiDAR (the bench's RIGHT hold).
 CLOSE_LEFT = (0.0, 21.0)
 
@@ -75,10 +75,10 @@ class SideReadOnlyTests(unittest.TestCase):
         try:
             runtime.ble_notify_handler("[RUNNING]")
             runtime.ble_notify_handler(BACKING_AT_DESTINATION)
-            _, path = self.path((-20.0, 30.5))
+            _, path = self.path((-20.0, 22.8))
             self.assertTrue(path.endswith("|R=O"))
             runtime.side_disabled.set()
-            _, path = self.path((-20.0, 30.5))
+            _, path = self.path((-20.0, 22.8))
             self.assertTrue(path.endswith("|R=C"))
         finally:
             runtime.ble_connected.clear()

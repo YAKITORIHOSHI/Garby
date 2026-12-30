@@ -5,6 +5,7 @@
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.cpp"
 #include "../../MAIN_EXECUTOR_CODE/pointsRun.ino"
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.ino"
+#include "tof_fixture.h"
 
 static FastAccelStepper wheel1, wheel2;
 static unsigned failures = 0;
@@ -26,12 +27,11 @@ static void fixture() {
   operatorLastId = operatorLastAction = operatorLastFailure = "";
   uartRxBuffer = ""; ESP_Serial.rx.clear();
   uartDiscardUntilNewline = uartCarriageReturnSeen = false;
-  cancelUltrasonicPing();
   latestFrontSampleValid = false;
   lastFrontSampleMs = 0;
   frontObstacleLatched = frontEmergencyActive = false;
-  frontFilterCount = frontFilterIndex = ultrasonicBlockedCount = ultrasonicClearCount = 0;
-  sonarSweep.reset();
+  frontFilterCount = frontFilterIndex = frontBlockedCount = frontClearCount = 0;
+  resetTofFixture();
   spinSonarCheck = spinInProgress = false;
   discardRunCheckpoint();
   developerLastNumber = 0;

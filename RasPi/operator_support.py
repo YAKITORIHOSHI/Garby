@@ -86,8 +86,13 @@ class OperatorControl:
     # REVERSE (2026-11-14) releases it into the way back to that route's start.
     ACTIONS = {"ESTOP", "RELEASE", "CONTINUE", "REVERSE", "SONAR_OFF", "SONAR_ON", "REBOOT"}
     RELEASING = ("RELEASE", "CONTINUE", "REVERSE")
-    # The Pi alone, from the phone's Danger tab (owner, 2026-11-18): never sent to a controller.
+    # The Pi alone, from the phone (owner, 2026-11-18): never sent to a controller.
     PI_POWER = {"PI_SHUTDOWN": "shutdown", "PI_REBOOT": "reboot"}
+    # Where GARBY stands still and only a new start from the Pi could move it. Until 2026-11-25
+    # the phone's shutdown needed the emergency stop even here, and the stop then stayed latched
+    # through the next power-on: nothing ran by itself until someone released it (owner, "it
+    # should bypass release stop and all and run all by itself").
+    PARKED_STATES = ("IDLE", "AT_DESTINATION")
 
     def __init__(self, store=None):
         self._lock = threading.RLock()
@@ -163,6 +168,7 @@ class OperatorControl:
                 self._message = "Action unconfirmed; waiting for controller status"
             supported = connected and self._fresh(self._status_at, now)
             idle = self._state == "IDLE" and self._fresh(self._state_at, now)
+            parked = self._state in self.PARKED_STATES and self._fresh(self._state_at, now)
             free = supported and not self._pending and not self._rebooting and not self._pi_power
             stopped = self._estop if supported else None
             message = self._message
@@ -196,12 +202,13 @@ class OperatorControl:
                 "route_to_reverse": self._reverse if supported else None,
                 "can_reset": bool(free and stopped and self.local_stop and self._persistence_ok),
                 # Shut down / reboot the Pi alone (2026-11-18). With the controllers connected
-                # their confirmed stop is required, as for the restart. Without a controller
-                # link nothing can move the wheels (no path packets reach them) and the request
-                # latches the stop here, so it is applied once the link is back.
+                # GARBY must stand parked by their own fresh report (2026-11-25), or their
+                # confirmed stop is required, as for the restart. Without a controller link
+                # nothing can move the wheels (no path packets reach them).
                 "can_power_pi": bool(not self._pending and not self._rebooting and not self._pi_power
                                      and self._persistence_ok
-                                     and (not connected or (stopped is True and self.local_stop))),
+                                     and (not connected or (stopped is True and self.local_stop)
+                                          or (parked and stopped is False and not self.local_stop))),
                 "message": message or "Controller settings confirmed",
             }
 
@@ -371,7 +378,10 @@ class OperatorControl:
         """Commit to shutting down or rebooting the Pi alone: (True, "") or (False, reason).
 
         Nothing is sent to the controllers. Once committed, no other operator action is taken
-        until ``pi_power_result`` reports a failure; the stop stays latched either way."""
+        and no path is released until ``pi_power_result`` reports a failure. A latched stop
+        stays latched; a parked GARBY needs none, so it is ready to run after the next
+        power-on. With the link down the stop is latched only when GARBY was last known on its
+        way: its interrupted route must then wait for the operator."""
         if action not in self.PI_POWER:
             raise ValueError("Unknown Pi power action")
         word = self.PI_POWER[action]
@@ -386,13 +396,16 @@ class OperatorControl:
                 if status["emergency_stopped"] is None:
                     return False, "waiting for the controllers to confirm the emergency stop"
                 return False, "apply the emergency stop first; the controllers must confirm it"
-            if not connected and not self.local_stop:
-                # No controller link: latch here, so the stop reaches them when it returns.
+            if (not connected and not self.local_stop
+                    and self._state not in self.PARKED_STATES + ("UNKNOWN",)):
+                # No controller link, and GARBY was last seen on its way: latch here, so the
+                # stop reaches the controllers when the link returns.
                 self.local_stop = True
                 if not self._persist(True):
                     return False, "stop state storage failed; the stop could not be kept latched"
             self._pi_power = action
-            self._message = f"Pi {word} requested; STOP remains latched"
+            self._message = (f"Pi {word} requested; STOP remains latched" if self.local_stop
+                             else f"Pi {word} requested; GARBY stays parked")
             return True, ""
 
     def pi_power_result(self, error):
@@ -403,14 +416,15 @@ class OperatorControl:
             text = str(error)
             if any(marker in text for marker in REBOOT_NEEDS_PERMISSION):
                 text = pi_power.SETUP_HINT
-            self._message = f"Pi {word} failed: {text[:150]}; STOP remains latched"
+            self._message = (f"Pi {word} failed: {text[:150]}"
+                             + ("; STOP remains latched" if self.local_stop else ""))
 
 
 # Ubuntu lets only the user at the Pi's own screen reboot without a password. From an
 # ssh session (the owner's ssh -Y, 2026-11-16) or the boot service systemd answers this.
 # Either one-time permission file lets the robot account reboot: the sudo rule
 # (RasPi/garby-power.sudoers, 2026-11-18, installed by install_startup.py, also used by
-# the phone's Danger tab) or the older polkit rule (RasPi/49-garby-reboot.rules).
+# the phone's power buttons) or the older polkit rule (RasPi/49-garby-reboot.rules).
 REBOOT_NEEDS_PERMISSION = ("Interactive authentication required", "Access denied",
                            "a password is required")
 REBOOT_PERMISSION_HINT = (

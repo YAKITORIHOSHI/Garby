@@ -2,6 +2,7 @@
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.cpp"
 #include "../../MAIN_EXECUTOR_CODE/pointsRun.ino"
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.ino"
+#include "tof_fixture.h"
 #include "hallway_sim.h"
 
 static FastAccelStepper wheel1, wheel2;
@@ -23,12 +24,11 @@ static void fixture() {
   operatorLastId = operatorLastAction = operatorLastFailure = "";
   uartRxBuffer = ""; ESP_Serial.rx.clear();
   uartDiscardUntilNewline = uartCarriageReturnSeen = false;
-  cancelUltrasonicPing();
   latestFrontSampleValid = false;
   lastFrontSampleMs = 0;
   frontObstacleLatched = frontEmergencyActive = false;
-  frontFilterCount = frontFilterIndex = ultrasonicBlockedCount = ultrasonicClearCount = 0;
-  sonarSweep.reset();
+  frontFilterCount = frontFilterIndex = frontBlockedCount = frontClearCount = 0;
+  resetTofFixture();
   spinSonarCheck = spinInProgress = false;
   fullReset();
   processESPMessage("[BLE CONNECTION ESTABLISHED]");
@@ -229,8 +229,8 @@ int main() {
 
   fixture(); processESPMessage("[TEST:210:F:400:4]");
   const uint32_t sonarAt = fakeNow;
-  recordFrontSample(10);
-  tickHook = [&]() { processESPMessage("[TEST KEEP:210]"); recordFrontSample(10);
+  frontCm(10);
+  tickHook = [&]() { processESPMessage("[TEST KEEP:210]"); frontCm(10);
     if (fakeNow-sonarAt > 10000) std::exit(8); };
   loop(); tickHook = nullptr;
   check(!motorsRunning() && wheel1.getCurrentPosition() == 0 &&
@@ -259,13 +259,13 @@ int main() {
 
 
   fixture(); processESPMessage("[TEST:230:2:100:0]");
-  ultrasonicAwaitingEcho = ultrasonicPingInFlight = true;
-  ultrasonicEchoReady = true;
+  serviceFrontRange();
+  const bool rangingBefore = tofRanging;
   tickHook = [&]() { processESPMessage("[TEST KEEP:230]"); };
   loop(); tickHook = nullptr;
   check(wheel1.getCurrentPosition() == 0 && wheel2.getCurrentPosition() == 100 &&
-        !ultrasonicAwaitingEcho && !ultrasonicPingInFlight && !ultrasonicEchoReady &&
-        frontObstacleLatched && !latestFrontSampleValid && ultrasonicClearCount == 0,
+        rangingBefore && !tofRanging &&
+        frontObstacleLatched && !latestFrontSampleValid && frontClearCount == 0,
         "motor two is isolated and bypassed sonar is rearmed without any old echo evidence");
   // Owner, 2026-11-15: a lifted turn with every sensor selected stop-started loudly.
   // Lifted wheels: the gyro sees no rotation (gyroScale 0).
@@ -393,8 +393,8 @@ int main() {
 
   fixture(); processESPMessage("[TEST:313:B:400:4]");
   const uint32_t sonarBackAt = fakeNow;
-  recordFrontSample(10);
-  tickHook = [&]() { processESPMessage("[TEST KEEP:313]"); recordFrontSample(10);
+  frontCm(10);
+  tickHook = [&]() { processESPMessage("[TEST KEEP:313]"); frontCm(10);
     if (fakeNow - sonarBackAt > 10000) std::exit(16); };
   loop(); tickHook = nullptr;
   check(wheel1.getCurrentPosition() == -400 && ESP_Serial.tx.find("[TEST DONE:313]") != std::string::npos,

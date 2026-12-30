@@ -66,7 +66,7 @@ FAILURE_TEXT = {
     "HELD_LIDAR": "held by the LiDAR: it sees something too close. Untick LiDAR to test without it.",
     "HELD_REAR": ("held by the LiDAR rear check: something is behind GARBY, or the rear is not "
                   "confirmed clear. Untick LiDAR to test without it."),
-    "HELD_SONAR": "held by the sonar: it sees something in front. Untick Sonar to test without it.",
+    "HELD_SONAR": "held by the ToF: it sees something low in front. Untick ToF + servo to test without it.",
     "HELD_MPU": ("held: the MPU cannot measure rotation without a heading reading. Put GARBY "
                  "on the floor with its wheels down for turns. If the MPU is still not detected, "
                  "check its connection."),
@@ -82,7 +82,7 @@ FAILURE_TEXT = {
     "SPEED_REJECTED": "the motor controller refused the test speed.",
     "NOT_IDLE": "the robot was busy. Wait until it is idle and try again.",
     "NOT_READY": "the robot was not ready yet. Wait a few seconds and try again.",
-    "ROUTE_FAULT": "the robot has a route fault. Press Reset on the Controls tab first.",
+    "ROUTE_FAULT": "the robot has a route fault. Press the emergency stop, then Release stop.",
     "MOTORS_UNAVAILABLE": "the motor drivers are not available.",
     "REBOOT_PENDING": "a restart is pending.",
     "RESET_REQUESTED": "stopped: a reset was requested.",

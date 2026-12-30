@@ -1,0 +1,4 @@
+External work directory: /tmp/garby-automatic-disposal-vfs0kk_o
+Executor source copy: /tmp/garby-automatic-disposal-vfs0kk_o/arduino/MAIN_EXECUTOR_CODE
+Firmware outputs: /tmp/garby-automatic-disposal-vfs0kk_o/arduino/binaries
+Diagnostics outputs: /tmp/garby-automatic-disposal-vfs0kk_o/arduino/binaries-diagnostics

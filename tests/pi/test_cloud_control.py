@@ -246,7 +246,7 @@ class MirrorTests(unittest.TestCase):
                  "steps": [("F", 4000), ("L", 980)], "place": "partway"}
         developer = {"enabled": False, "pending": False, "result": "Motor 1 +400 steps",
                      "message": "“Forward” stopped by the emergency stop.",
-                     "blocked": "Emergency stop is on. Release it on the Controls tab first.",
+                     "blocked": "Emergency stop is on. Release it first.",
                      "run": {"known": True, "saved": saved, "place": "partway", "running": False,
                              "waiting_release": False, "mode": None, "progress": None,
                              "message": "Stopped."}}
@@ -277,6 +277,19 @@ class MirrorTests(unittest.TestCase):
         self.assertTrue(cc.mirror_changed(first, {**first, "people": 0}))
 
 
+    def test_a_motion_hold_reaches_the_phone_once_it_has_lasted(self):
+        hold = cc.SettledText(cc.HOLD_SETTLE_S)
+        # A straight's start: checks that come and go within a second never show.
+        for at, text in ((0.0, "Checking low front clearance"), (0.4, "Confirming clearance"), (0.8, "")):
+            self.assertEqual(hold.show(text, at), "")
+        self.assertEqual(hold.show("Front distance obstacle", 2.0), "")
+        self.assertEqual(hold.show("Front distance obstacle", 3.0), "Front distance obstacle")
+        # Clearing waits too; a hold that comes back meanwhile leaves the card as it is.
+        self.assertEqual(hold.show("", 3.5), "Front distance obstacle")
+        self.assertEqual(hold.show("Front distance obstacle", 4.0), "Front distance obstacle")
+        self.assertEqual(hold.show("", 4.2), "Front distance obstacle")
+        self.assertEqual(hold.show("", 5.2), "")
+
 class MapTests(unittest.TestCase):
     def frame(self, **pose):
         scan = world_scan(HALLWAY, **pose)
@@ -296,13 +309,13 @@ class MapTests(unittest.TestCase):
             frame, seq=7, scan_age_s=0.2, hallway=hallway, zones=("OBJECT_AHEAD",),
             path="F=W|B=C|T=C", hold="", now_ms=NOW,
             markers=((2.9, 0.1, "person", -1.2, 0.0), (1.0, -0.5, "object", 0.0, 0.0),
-                     (1.0, 1.0, "ghost", 0.0, 0.0)))
+                     (1.0, 1.0, "ghost", 0.0, 0.0), (2.0, 0.7, "door", 0.0, 0.0)))
         distances = struct.unpack("<360H", base64.b64decode(document["d"]))
         self.assertAlmostEqual(distances[90], 95, delta=3)     # the wall on the left
         self.assertAlmostEqual(distances[270], 95, delta=3)    # and on the right
         self.assertEqual(distances[0], 0)                      # down the hallway: no return
         self.assertAlmostEqual(distances[10], 535, delta=20)   # the wall, about 10 degrees to the left
-        self.assertEqual(document["m"], [[290, 10, 1, -120, 0], [100, -50, 3, 0, 0]])
+        self.assertEqual(document["m"], [[290, 10, 1, -120, 0], [100, -50, 3, 0, 0], [200, 70, 4, 0, 0]])
         self.assertAlmostEqual(document["wl"], 95.0, delta=1.5)
         self.assertAlmostEqual(document["h"], 0.0, delta=0.3)
         self.assertEqual((document["seq"], document["ageMs"], document["z"], document["p"]),
@@ -367,6 +380,17 @@ class MapTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FrontRangeMapTests(unittest.TestCase):
+    def test_the_look_map_decodes_points_and_refuses_damaged_lines(self):
+        self.assertEqual(cc.decode_front_range_map("[TOFM:1:49,44p;60,-48]"), [[49, 44, 1], [60, -48, 0]])
+        self.assertEqual(cc.decode_front_range_map("[TOFM:1:-60,-150;130,150p]"), [[-60, -150, 0], [130, 150, 1]])
+        self.assertEqual(cc.decode_front_range_map("[TOFM:1:]"), [])
+        for line in ("[TOFM:1:49,44p;]", "[TOFM:1:49;44]", "[TOFM:2:49,44]", "[TOFM:1:131,0]",
+                     "[TOFM:1:0,-151]", "[TOFM:1:" + ";".join(["1,1"] * 9) + "]", "[TOFM:1:49,44q]",
+                     "[TOFM:1:49,44p] "):
+            self.assertIsNone(cc.decode_front_range_map(line), line)
 
 
 class LogPublisherTests(unittest.TestCase):

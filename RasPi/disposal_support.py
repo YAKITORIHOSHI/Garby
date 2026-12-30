@@ -35,13 +35,17 @@ class DisposalRelay:
         # Base ("at_collection_area", ...); "not_ready" when it returns "" or is not given.
         self.unavailable_reason = unavailable_reason
 
-    def poll(self, manager, device_id, connected, blocked, now_ms=None):
+    def poll(self, manager, device_id, connected, blocked, now_ms=None, hold=""):
+        """hold: why a pending start waits unjudged (the Pi's clock is not set yet,
+        clock_state, 2026-11-27). It is judged by its real age once hold is ""."""
         now_ms = int(time.time() * 1000) if now_ms is None else now_ms
         command = manager.get_disposal_command(device_id)
         if not isinstance(command, dict):
             return
         status = command.get("status")
         if status == "pending":
+            if hold:
+                return
             if not valid_request(command, now_ms):
                 manager.finish_disposal(device_id, command, "failed", "invalid_or_expired_request")
                 return

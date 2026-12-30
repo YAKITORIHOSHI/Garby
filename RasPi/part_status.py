@@ -41,31 +41,52 @@ def part(state, detail):
     return {"state": state, "detail": str(detail)[:120]}
 
 
-def lidar_part(healthy, driver):
-    """From the LiDAR supervisor's phase (searching/starting/running/failed) and fresh scans."""
+def lidar_part(scanning, driver, blind=(), scanned_before=False):
+    """From the LiDAR supervisor's phase (searching/starting/running/failed) and fresh scans.
+
+    ``blind``: the directions whose scans keep coming back empty. Until 2026-12-24 one of them made
+    a scanning LiDAR read "Starting; waiting for its first scan" (owner: "when I check the MAP it was
+    reading just fine"). It keeps its warning, because motion waits for those directions."""
     driver = driver if isinstance(driver, dict) else {}
     phase, message = driver.get("phase"), str(driver.get("message") or "")
-    if healthy:
+    if scanning and blind:
+        where = ", ".join(str(side).lower().replace("_", " ") for side in blind)
+        return part(CAUTION, f"Scanning, but blind at the {where}: something right against it, "
+                             "or nothing within 8 m. GARBY waits")
+    if scanning:
         return part(OK, "Scanning")
     if phase == "searching":
         return part(FAULT, "Not connected: plug in its USB cable and power; "
                            "it starts by itself, no restart needed")
     if phase == "failed":
         return part(FAULT, message or "Driver failed; retrying")
+    if phase == "running" and scanned_before:
+        return part(CAUTION, "Scans stopped arriving; GARBY waits for them and restarts the LiDAR itself")
     if phase in ("starting", "running"):
         return part(CAUTION, "Starting; waiting for its first scan")
     return part(UNKNOWN, "Not started yet")
 
 
-def sensor_board_part(connected, readings, specs):
-    """The level (ultrasonic) and gas sensor board on the Pi's serial link."""
+def sensor_board_part(connected, readings, specs, problems=None):
+    """The level (ultrasonic) and gas sensor board on the Pi's serial link.
+
+    ``problems`` names, per sensor, what the board's own lines say: "missing" (it sends the
+    others but not this one) or "unusable" (it sends a value that is no reading)."""
     if not connected:
         return part(FAULT, "Not connected or silent: check its cable and power; "
                            "GARBY keeps looking for it")
     missing = [str(SENSOR_NAMES.get(key) or key) for key, spec in specs.items()
                if spec.normalize((readings or {}).get(key)) is None]
     if missing:
-        return part(CAUTION, "Reporting; no valid reading from " + ", ".join(missing))
+        problems = problems or {}
+        silent = [str(SENSOR_NAMES.get(key) or key) for key in specs if problems.get(key) == "missing"]
+        unusable = [str(SENSOR_NAMES.get(key) or key) for key in specs if problems.get(key) == "unusable"]
+        why = ""
+        if silent:
+            why = f": the board sends no {', '.join(silent)} line, check its wires there"
+        elif unusable:
+            why = f": the board's {', '.join(unusable)} value is not usable (see Logs)"
+        return part(CAUTION, "Reporting; no valid reading from " + ", ".join(missing) + why)
     return part(OK, "Level and gas readings arriving")
 
 

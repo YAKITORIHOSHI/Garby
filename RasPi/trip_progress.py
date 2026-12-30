@@ -17,6 +17,10 @@ def _leg_fields(leg, robot_state):
 
 
 class TripProgress:
+    # Both routes' steps on the floor (pointsRun.ino at 147 steps/cm): leave, turn, hallway, turn,
+    # park. The phone draws GARBY along them (owner, 2026-12-24).
+    STEPS_CM = [56, 0, 4184, 0, 82]
+
     def __init__(self, clock=time.time):
         self._clock = clock
         self._sample = None
@@ -45,5 +49,5 @@ class TripProgress:
             same_trip = fields is not None and fields["direction"] == sampled_leg["direction"]
             if same_trip or (fields is None and in_transit):
                 return {**sampled_leg, "position": position, "reportedAt": reported_at,
-                        "current": fields == sampled_leg}
-        return {**fields, "current": True} if fields is not None else None
+                        "current": fields == sampled_leg, "stepsCm": self.STEPS_CM}
+        return {**fields, "current": True, "stepsCm": self.STEPS_CM} if fields is not None else None

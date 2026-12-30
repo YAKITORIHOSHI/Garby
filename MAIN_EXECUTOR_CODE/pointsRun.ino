@@ -68,7 +68,7 @@
 // backs into it from there. Those steps carry STEP_STATION (RouteResume.h): the
 // Pi leaves the station's walls out of its LiDAR holds while they run. The
 // return's first steps leave B the same way and carry the same flags. On these
-// leaving steps the forward sonar holds only what lies within the travel left
+// leaving steps the front ToF holds only what lies within the travel left
 // before the turn (2026-11-18, owner: "you will not go forward and crash to that
 // wall since it will take a turn after going at the center"): the far wall does
 // not stop the robot short of the centre. STEP_WALL_AHEAD_REV marks where the
@@ -228,20 +228,6 @@ static int32_t wallAheadBeyond(const RouteStep* steps, uint8_t count, uint8_t in
   return total;
 }
 
-// Leaving a parking spot (2026-11-18): for a forward station step, the straight
-// travel after it before the route's next turn, which the forward sonar adds to
-// the travel left on the step itself; -1 for every other step.
-static int32_t leavingBeyond(const RouteStep* steps, uint8_t count, uint8_t index) {
-  const RouteStep& step = steps[index];
-  if (!(step.flags & STEP_STATION) || !isStraightStep(step) || step.op == RouteOp::BACKING) return -1;
-  int32_t total = 0;
-  for (uint8_t i = index + 1U; i < count; ++i) {
-    if (!isStraightStep(steps[i]) || steps[i].op == RouteOp::BACKING) break;
-    total += steps[i].amount;
-  }
-  return total;
-}
-
 // One route, from its first step or from the point "Continue run" armed.
 static bool runRoute(uint8_t route, const RouteStep* steps, uint8_t count, const char* name) {
   const RouteResume::Point resume = routeResume.take(route);
@@ -281,7 +267,7 @@ static bool runRoute(uint8_t route, const RouteStep* steps, uint8_t count, const
     routeResume.beginStep(i, amount, -headingBeforeStep(steps, i), stepTurnDeg(steps[i]));
     routeLegBegin(route, false, i, count, steps[i].op,
                   (uint8_t)(steps[i].flags | centreTurnFlag(steps, i)),
-                  wallAheadBeyond(steps, count, i, false), leavingBeyond(steps, count, i));
+                  wallAheadBeyond(steps, count, i, false));
     // Rear-wall alignment owns the parking direction, including continued turns.
     const bool parkingNext = i + 1U < count && steps[i + 1U].op == RouteOp::BACKING;
     // A backing step continued part-way in skips the squaring spin beside the wall.

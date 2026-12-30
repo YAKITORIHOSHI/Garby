@@ -151,22 +151,69 @@ class PowerGateTests(unittest.TestCase):
     def setUp(self):
         self.control = OperatorControl()
 
-    def report(self, *, stopped, now=100):
-        self.control.note_state("IDLE", now)
+    def report(self, *, stopped, now=100, state="IDLE"):
+        self.control.note_state(state, now)
         self.control.notification(f"[OP STATUS:1:ESTOP={int(stopped)}:SONAR=1]", now)
 
-    def test_connected_controllers_must_confirm_the_stop_first(self):
+    def test_on_its_way_connected_controllers_must_confirm_the_stop_first(self):
         self.assertFalse(self.control.status(True, 100)["can_power_pi"])   # nothing reported yet
         self.assertEqual(self.control.pi_power_request("PI_SHUTDOWN", True, 100),
                          (False, "waiting for the controllers to confirm the emergency stop"))
-        self.report(stopped=False)
-        self.assertFalse(self.control.status(True, 100)["can_power_pi"])
-        self.assertEqual(self.control.pi_power_request("PI_REBOOT", True, 100),
-                         (False, "apply the emergency stop first; the controllers must confirm it"))
-        self.assertFalse(self.control.blocks_motion())
+        for moving in ("OUTBOUND", "RETURNING", "REVERSING", "TESTING", "FAULT"):
+            with self.subTest(state=moving):
+                self.report(stopped=False, state=moving)
+                self.assertFalse(self.control.status(True, 100)["can_power_pi"])
+                self.assertEqual(self.control.pi_power_request("PI_REBOOT", True, 100),
+                                 (False, "apply the emergency stop first; the controllers must confirm it"))
+                self.assertFalse(self.control.blocks_motion())
         self.report(stopped=True)
         self.assertTrue(self.control.status(True, 100)["can_power_pi"])
         self.assertEqual(self.control.pi_power_request("PI_SHUTDOWN", True, 100), (True, ""))
+
+    def test_parked_it_needs_no_emergency_stop_and_is_ready_after_the_restart(self):
+        # Owner, 2026-11-25: the stop the shutdown needed stayed latched through every
+        # power-on, so nothing ran by itself until someone released it.
+        for parked in ("IDLE", "AT_DESTINATION"):
+            with self.subTest(state=parked), tempfile.TemporaryDirectory() as directory:
+                store = StopLatchStore(Path(directory) / "operator-stop")
+                self.control = OperatorControl(store)
+                self.report(stopped=False, state=parked)
+                self.assertTrue(self.control.status(True, 100)["can_power_pi"])
+                self.assertEqual(self.control.pi_power_request("PI_SHUTDOWN", True, 100), (True, ""))
+                self.assertTrue(self.control.blocks_motion())      # nothing moves meanwhile
+                self.assertFalse(self.control.local_stop)
+                self.assertIn("GARBY stays parked", self.control.status(True, 100)["message"])
+                self.assertFalse(store.load())
+                self.assertFalse(OperatorControl(store).local_stop)  # armed after the power-on
+                self.control.pi_power_result("sudo: a password is required")
+                self.assertFalse(self.control.blocks_motion())
+                self.assertNotIn("STOP", self.control.status(True, 101)["message"])
+
+    def test_an_old_idle_report_is_not_a_parked_robot(self):
+        self.report(stopped=False)
+        self.control.notification("[OP STATUS:1:ESTOP=0:SONAR=1]", 110)
+        self.assertFalse(self.control.status(True, 110)["can_power_pi"])
+
+    def test_a_pressed_stop_the_controllers_have_not_confirmed_is_no_parked_robot(self):
+        self.report(stopped=False)
+        self.control.request("ESTOP", True, 100)
+        self.control.status(True, 106)                      # its answer never came
+        self.report(stopped=False, now=106)
+        self.assertFalse(self.control.status(True, 106)["can_power_pi"])
+        self.assertTrue(self.control.local_stop)
+
+    def test_a_stop_someone_pressed_stays_latched_through_the_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = StopLatchStore(Path(directory) / "operator-stop")
+            self.control = OperatorControl(store)
+            self.report(stopped=False)
+            stop = self.control.request("ESTOP", True, 100)
+            self.assertFalse(self.control.status(True, 100)["can_power_pi"])  # not confirmed yet
+            self.control.mark_sent(stop, 100)
+            self.control.notification(f"[OP ACK:{stop[1:-1].split(':')[1]}:ESTOP]", 100)
+            self.report(stopped=True)
+            self.assertEqual(self.control.pi_power_request("PI_REBOOT", True, 100), (True, ""))
+            self.assertTrue(OperatorControl(store).local_stop)
 
     def test_a_committed_power_action_holds_everything_else_until_it_fails(self):
         self.report(stopped=True)
@@ -193,16 +240,32 @@ class PowerGateTests(unittest.TestCase):
         self.assertIn("STOP remains latched", status["message"])
         self.assertTrue(self.control.local_stop)
 
-    def test_without_a_controller_link_the_pi_latches_the_stop_itself_and_keeps_it(self):
-        with tempfile.TemporaryDirectory() as directory:
-            store = StopLatchStore(Path(directory) / "operator-stop")
-            self.control = OperatorControl(store)
-            self.assertFalse(self.control.local_stop)
-            self.assertTrue(self.control.status(False, 100)["can_power_pi"])
-            self.assertEqual(self.control.pi_power_request("PI_SHUTDOWN", False, 100), (True, ""))
-            self.assertTrue(self.control.local_stop)
-            self.assertTrue(store.load())                   # still latched after the reboot
-            self.assertTrue(OperatorControl(store).local_stop)
+    def test_a_link_lost_on_the_way_latches_the_stop_itself_and_keeps_it(self):
+        for moving in ("OUTBOUND", "RETURNING", "REVERSING", "TESTING", "FAULT"):
+            with self.subTest(state=moving), tempfile.TemporaryDirectory() as directory:
+                store = StopLatchStore(Path(directory) / "operator-stop")
+                self.control = OperatorControl(store)
+                self.report(stopped=False, state=moving)
+                self.control.disconnect()
+                self.assertFalse(self.control.local_stop)
+                self.assertTrue(self.control.status(False, 100)["can_power_pi"])
+                self.assertEqual(self.control.pi_power_request("PI_SHUTDOWN", False, 100), (True, ""))
+                self.assertTrue(self.control.local_stop)
+                self.assertTrue(store.load())                   # still latched after the reboot
+                self.assertTrue(OperatorControl(store).local_stop)
+
+    def test_a_link_lost_while_parked_latches_nothing(self):
+        # The robot switched off first, then the Pi from the phone: an ordinary evening.
+        for state in (None, "IDLE", "AT_DESTINATION"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                store = StopLatchStore(Path(directory) / "operator-stop")
+                self.control = OperatorControl(store)
+                if state:
+                    self.report(stopped=False, state=state)
+                    self.control.disconnect()
+                self.assertEqual(self.control.pi_power_request("PI_SHUTDOWN", False, 100), (True, ""))
+                self.assertTrue(self.control.blocks_motion())
+                self.assertFalse(OperatorControl(store).local_stop)
 
     def test_a_stop_that_cannot_be_stored_refuses(self):
         class BrokenStore:
@@ -212,6 +275,7 @@ class PowerGateTests(unittest.TestCase):
             def save(self, stopped):
                 raise OSError("read-only file system")
         self.control = OperatorControl(BrokenStore())
+        self.control.note_state("OUTBOUND", 90)
         self.assertEqual(self.control.pi_power_request("PI_REBOOT", False, 100),
                          (False, "stop state storage failed; the stop could not be kept latched"))
         self.assertFalse(self.control.status(False, 100)["can_power_pi"])
@@ -306,7 +370,7 @@ class RuntimePowerTests(unittest.TestCase):
         with patch.object(pi_power, "permitted", return_value=True):
             accepted, reason, then = runtime.cloud_pi_power("PI_REBOOT")
         self.assertEqual((accepted, reason), (True, ""))
-        self.assertTrue(runtime.operator_control.local_stop)
+        self.assertFalse(runtime.operator_control.local_stop)   # never seen on its way
         self.assertTrue(runtime.operator_control.blocks_motion())
         with patch.object(pi_power, "START_DELAY_S", 0.0), \
                 patch.object(pi_power, "power", side_effect=lambda verb: ran.append(verb)):

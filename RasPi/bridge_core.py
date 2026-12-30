@@ -54,15 +54,43 @@ SENSOR_SPECS: dict[str, SensorSpec] = {
     "mq137": SensorSpec(sentinel=-1.0, minimum=0.0, maximum=100000.0, integer=True),
     "mq135": SensorSpec(sentinel=-1.0, minimum=0.0, maximum=100000.0, integer=True),
 }
+_DISPOSAL_SENSOR_CONFIRMATIONS = 3
+# Historical disposal thresholds in the sensor board's reported units.
+_GAS_DISPOSAL_HIGH = 700
+_GAS_DISPOSAL_ELEVATED = {"mq4": 400, "mq135": 500, "mq137": 400}
+# The gas alarm ends only once every reading is this much below its threshold.
+_GAS_RELEASE_FACTOR = 0.9
+# The bin counts as full from three echoes at BIN_FULL_CM or nearer (the executor's
+# BIN_FULL_DISTANCE_CM) until three beyond BIN_CLEAR_CM. Owner, 2026-11-23: the bin floor is
+# about 100 cm away, "if reads no data it just means that it was too close": trash against the
+# sensor gives no echo at all. So no echo after a full level still means full, for a while.
+# Owner, 2026-12-03: full at 90 cm (was 40). The empty bin's floor read 91-98 cm in the log.
+BIN_FULL_CM = 90.0
+BIN_CLEAR_CM = 95.0
+BIN_NO_ECHO_HOLD_S = 600.0
+BIN_CONFIRM_PERIOD_S = 3.0
+DISPOSAL_HOLD_S = 10.0
+# MQ gas sensors read high while their heaters warm up after power-on (their datasheets ask for
+# a preheat before readings are used). The sensor board takes its power from the Pi's USB, so
+# every Pi start and every USB power trip cold-starts the heaters, and a cold reading could
+# sound the gas alarm and start an automatic run (2026-11-27). Gas counts toward the threshold
+# only this long after the Pi opens the sensor board's port. 0 disables the warm-up.
+GAS_WARMUP_S = 180.0
+
+
+@dataclass(frozen=True)
+class DisposalEvidence:
+    bin_distance: float | None
+    gas_alert: bool
+    bin_qualified: bool
+    gas_qualified: bool
 
 
 class SensorTransitionTracker:
-    """Coalesce live sensor values and emit one unavailable transition.
+    """Coalesce sensor reports and emit one unavailable transition.
 
-    The tracker prevents an unavailable sensor from repeatedly overwriting a
-    still-useful database value with sentinels. It emits exactly one sentinel
-    when a sensor becomes unavailable and re-arms that transition after the
-    sensor recovers.
+    A bin no-echo report has a last-seen time and no distance. Sensor silence
+    clears the last-seen time and emits the unavailable sentinel once.
     """
 
     def __init__(
@@ -78,16 +106,34 @@ class SensorTransitionTracker:
         self._lock = threading.RLock()
         self._latest: dict[str, float | int | None] = {name: None for name in self.specs}
         self._last_seen: dict[str, float | None] = {name: None for name in self.specs}
+        self._disposal_samples: dict[str, deque[tuple[float, float]]] = {
+            name: deque(maxlen=_DISPOSAL_SENSOR_CONFIRMATIONS) for name in self.specs
+        }
         self._last_live_publish: dict[str, float | None] = {name: None for name in self.specs}
+        # Thresholds with their hysteresis, for the SENSOR frame's alarm evidence.
+        self._bin_full_cm: float | None = None   # the confirmed near distance while full
+        self._bin_near_at = 0.0                  # the last echo that still said full
+        self._gas_high = False
+        self._gas_counts_from: float | None = None   # warm-up end; None: never opened here
+        # Automatic qualification uses measured spans, independently of alarm hysteresis.
+        self._bin_hold_since: float | None = None
+        self._bin_checked_at = 0.0
+        self._bin_checks = 0
+        self._gas_high_since: dict[str, float] = {}
+        self._gas_elevated_since: dict[str, float] = {}
         # Initial state is explicitly unavailable and should be published once.
         self._transition_pending: set[str] = set(self.specs)
         self._offline_announced: set[str] = set()
 
     def _set_unavailable_locked(self, name: str) -> None:
-        was_live = self._latest[name] is not None
+        was_reporting = self._last_seen[name] is not None
         self._latest[name] = None
         self._last_seen[name] = None
-        if was_live or name not in self._offline_announced:
+        self._disposal_samples[name].clear()
+        self._interrupt_disposal_locked(name)
+        if name == "ultrasonic":
+            self._bin_full_cm = None
+        if was_reporting or name not in self._offline_announced:
             self._transition_pending.add(name)
 
     def ingest(self, name: str, raw_value: object, now: float | None = None) -> bool:
@@ -96,19 +142,74 @@ class SensorTransitionTracker:
             return False
         if now is None:
             now = time.monotonic()
-        normalized = self.specs[name].normalize(raw_value)
+        spec = self.specs[name]
+        normalized = spec.normalize(raw_value)
+        no_echo = (
+            name == "ultrasonic"
+            and isinstance(raw_value, (int, float))
+            and raw_value == spec.sentinel
+        )
         with self._lock:
-            if normalized is None:
+            if normalized is None and not no_echo:
                 self._set_unavailable_locked(name)
                 return False
 
-            was_unavailable = self._latest[name] is None
-            self._latest[name] = normalized
-            self._last_seen[name] = float(now)
-            if was_unavailable:
+            now = float(now)
+            previous_at = self._last_seen[name]
+            if previous_at is None or not 0 <= now - previous_at <= self.stale_after_s:
+                self._interrupt_disposal_locked(name)
+            previous_value = self._latest[name]
+            if self._last_seen[name] is None or (previous_value is None) != no_echo:
                 self._transition_pending.add(name)
+            self._latest[name] = normalized
+            self._last_seen[name] = now
+            self._record_disposal_sample_locked(name, normalized, now)
+            samples = self._disposal_samples[name]
+            if normalized is not None and not (name == "ultrasonic" and normalized <= 0):
+                samples.append((float(now), float(normalized)))
+            elif not no_echo:
+                # Zero is not a distance. A missed echo is neither near nor far: soft trash
+                # returns none now and then, and it used to restart the confirmation each time.
+                samples.clear()
             self._offline_announced.discard(name)
-            return True
+            return normalized is not None
+
+    def _interrupt_disposal_locked(self, name: str) -> None:
+        if name == "ultrasonic":
+            self._bin_hold_since = None
+        self._gas_high_since.pop(name, None)
+        self._gas_elevated_since.pop(name, None)
+
+    def interrupt_disposal(self, name: str) -> None:
+        """Break qualification after a bad serial line while keeping display telemetry."""
+        with self._lock:
+            self._interrupt_disposal_locked(name)
+
+    def _record_disposal_sample_locked(self, name: str, value: float | None, now: float) -> None:
+        if name == "ultrasonic":
+            if value is None or not 0 < value <= BIN_FULL_CM:
+                self._interrupt_disposal_locked(name)
+            elif self._bin_hold_since is None:
+                self._bin_hold_since = self._bin_checked_at = now
+                self._bin_checks = 1
+            elif now - self._bin_checked_at >= BIN_CONFIRM_PERIOD_S:
+                self._bin_checked_at = now
+                self._bin_checks = min(self._bin_checks + 1, _DISPOSAL_SENSOR_CONFIRMATIONS)
+            return
+
+        if name not in _GAS_DISPOSAL_ELEVATED:
+            return
+        if value is None or (self._gas_counts_from is not None and now < self._gas_counts_from):
+            self._interrupt_disposal_locked(name)
+            return
+        if value >= _GAS_DISPOSAL_HIGH:
+            self._gas_high_since.setdefault(name, now)
+        else:
+            self._gas_high_since.pop(name, None)
+        if value >= _GAS_DISPOSAL_ELEVATED[name]:
+            self._gas_elevated_since.setdefault(name, now)
+        else:
+            self._gas_elevated_since.pop(name, None)
 
     def mark_unavailable(self, names: Iterable[str] | None = None) -> None:
         with self._lock:
@@ -119,27 +220,25 @@ class SensorTransitionTracker:
 
     def _expire_stale_locked(self, now: float) -> None:
         for name, last_seen in list(self._last_seen.items()):
-            if last_seen is None or self._latest[name] is None:
-                continue
-            if now - last_seen > self.stale_after_s:
+            if last_seen is not None and now - last_seen > self.stale_after_s:
                 self._set_unavailable_locked(name)
 
-    def collect_due(self, now: float | None = None) -> dict[str, float | int]:
-        """Return values that should be published now.
+    def collect_due(self, now: float | None = None) -> dict[str, float | int | None]:
+        """Return telemetry updates. A present ultrasonic key with None means no echo.
 
-        A transition (offline->live or live->offline) is immediate. Stable live
-        values are refreshed at a bounded rate; stable offline values stay quiet.
+        State transitions publish immediately. A measured distance or a recent
+        no-echo report refreshes at a bounded rate. Silence publishes once.
         """
         if now is None:
             now = time.monotonic()
         now = float(now)
-        due: dict[str, float | int] = {}
+        due: dict[str, float | int | None] = {}
         with self._lock:
             self._expire_stale_locked(now)
             for name, spec in self.specs.items():
                 value = self._latest[name]
                 transition = name in self._transition_pending
-                if value is None:
+                if self._last_seen[name] is None:
                     if transition:
                         due[name] = int(spec.sentinel) if spec.integer else spec.sentinel
                         self._transition_pending.discard(name)
@@ -171,6 +270,229 @@ class SensorTransitionTracker:
         with self._lock:
             self._expire_stale_locked(now)
             return any(value is not None for value in self._latest.values())
+
+    def _fresh_disposal_samples_locked(self, name: str, now: float) -> Iterable[tuple[float, float]]:
+        samples = self._disposal_samples.get(name)
+        if samples is None or len(samples) < _DISPOSAL_SENSOR_CONFIRMATIONS:
+            return ()
+        if not now - self.stale_after_s <= samples[0][0] <= samples[-1][0] <= now:
+            return ()
+        return samples
+
+    def confirmed_bin_distance(self, now: float) -> float | None:
+        """Return the farthest of the last three fresh, usable bin echoes."""
+        with self._lock:
+            echoes = self._fresh_disposal_samples_locked("ultrasonic", now)
+            return max((distance for _, distance in echoes), default=None)
+
+    def bin_level(self, now: float) -> float | None:
+        """The bin distance for the SENSOR frame: at most BIN_FULL_CM while the bin is full.
+
+        Full starts with three fresh echoes at BIN_FULL_CM or nearer. It ends with three
+        beyond it that lie clearly deeper than the full level was (BIN_CLEAR_CM - BIN_FULL_CM),
+        when the sensor goes silent or invalid, or after BIN_NO_ECHO_HOLD_S without any echo.
+        Otherwise the confirmed distance, or None. Until 2026-12-24 it took three beyond
+        BIN_CLEAR_CM, and an emptied bin whose floor reads 91-95 cm stayed full.
+        """
+        now = float(now)
+        with self._lock:
+            self._expire_stale_locked(now)
+            echoes = self._fresh_disposal_samples_locked("ultrasonic", now)
+            distances = [distance for _, distance in echoes]
+            confirmed = max(distances, default=None)
+            samples = self._disposal_samples.get("ultrasonic")
+            if samples and samples[-1][1] <= BIN_CLEAR_CM:
+                self._bin_near_at = max(self._bin_near_at, samples[-1][0])
+            if confirmed is not None and confirmed <= BIN_FULL_CM:
+                self._bin_full_cm = confirmed
+            elif self._bin_full_cm is not None and (
+                    (distances and min(distances) > max(
+                        BIN_FULL_CM, self._bin_full_cm + BIN_CLEAR_CM - BIN_FULL_CM))
+                    or now - self._bin_near_at > BIN_NO_ECHO_HOLD_S):
+                self._bin_full_cm = None
+            return confirmed if self._bin_full_cm is None else self._bin_full_cm
+
+    def link_opened(self, now: float, warmup_s: float = GAS_WARMUP_S) -> None:
+        """The sensor board's port was just opened: its gas heaters may be cold."""
+        with self._lock:
+            self._gas_counts_from = float(now) + max(0.0, float(warmup_s))
+            self._gas_high = False
+            self._bin_hold_since = None
+            self._gas_high_since.clear()
+            self._gas_elevated_since.clear()
+
+    def gas_warmup_left(self, now: float) -> float:
+        """Seconds until gas readings count toward the threshold; 0 when they do."""
+        with self._lock:
+            if self._gas_counts_from is None:
+                return 0.0
+            return max(0.0, self._gas_counts_from - float(now))
+
+    def gas_alert(self, now: float) -> bool:
+        """confirmed_gas_threshold with hysteresis, so a reading resting on it does not flicker.
+
+        Never during the heater warm-up after the sensor board's port opened."""
+        now = float(now)
+        with self._lock:
+            if self._gas_counts_from is not None and now < self._gas_counts_from:
+                self._gas_high = False
+                return False
+            if self.confirmed_gas_threshold(now):
+                self._gas_high = True
+            elif self._gas_high:
+                highest = {
+                    name: max((value for _, value in self._fresh_disposal_samples_locked(name, now)),
+                              default=-1.0)
+                    for name in _GAS_DISPOSAL_ELEVATED
+                }
+                self._gas_high = (
+                    any(value >= _GAS_DISPOSAL_HIGH * _GAS_RELEASE_FACTOR for value in highest.values())
+                    or all(highest[name] >= threshold * _GAS_RELEASE_FACTOR
+                           for name, threshold in _GAS_DISPOSAL_ELEVATED.items()))
+            return self._gas_high
+
+    def confirmed_gas_threshold(self, now: float) -> bool:
+        """Require three fresh reports per qualifying channel before offering disposal."""
+        with self._lock:
+            minimums = {
+                name: min((value for _, value in self._fresh_disposal_samples_locked(name, now)), default=-1.0)
+                for name in _GAS_DISPOSAL_ELEVATED
+            }
+        return (any(value >= _GAS_DISPOSAL_HIGH for value in minimums.values())
+                or all(minimums[name] >= threshold for name, threshold in _GAS_DISPOSAL_ELEVATED.items()))
+
+    def _gas_disposal_qualified_locked(self, now: float) -> bool:
+        # A high channel must supply its own ten seconds. For the three-channel rule,
+        # measure the span where all three have new, overlapping elevated reports.
+        observed_at = {
+            name: at for name in _GAS_DISPOSAL_ELEVATED
+            if (at := self._last_seen.get(name)) is not None and at <= now
+        }
+        if any(name in observed_at and observed_at[name] - since >= DISPOSAL_HOLD_S
+               for name, since in self._gas_high_since.items()):
+            return True
+        return (
+            len(observed_at) == len(self._gas_elevated_since) == len(_GAS_DISPOSAL_ELEVATED)
+            and min(observed_at.values()) - max(self._gas_elevated_since.values()) >= DISPOSAL_HOLD_S
+        )
+
+    def disposal_evidence(self, now: float) -> DisposalEvidence:
+        """Snapshot alarm state and separately qualified automatic triggers."""
+        with self._lock:
+            distance = self.bin_level(now)
+            gas = self.gas_alert(now)
+            bin_at = self._last_seen.get("ultrasonic")
+            bin_qualified = (
+                self._bin_hold_since is not None and bin_at is not None and bin_at <= now
+                and self._bin_checks >= _DISPOSAL_SENSOR_CONFIRMATIONS
+                and self._bin_checked_at - self._bin_hold_since >= DISPOSAL_HOLD_S
+            )
+            gas_qualified = self._gas_disposal_qualified_locked(now)
+            if bin_qualified and (distance is None or distance > BIN_FULL_CM):
+                distance = self._latest["ultrasonic"]
+            return DisposalEvidence(distance, gas or gas_qualified, bin_qualified, gas_qualified)
+
+
+class SensorLineMonitor:
+    """What the sensor board sends that GARBY cannot use, for the log and the phone.
+
+    The board's own firmware is not part of this project, so when a reading is missing its
+    raw line is the only evidence (2026-11-25: gas arrived, the bin level never did, and
+    nothing said whether the board sent no ULTRASONIC line or one that could not be used).
+    Every message is rate limited; nothing here changes a reading.
+    """
+
+    UNKNOWN_LABELS = 8   # different unrecognised lines named per repeat period
+
+    def __init__(self, labels: Mapping[str, str], *, missing_after_s: float = 30.0,
+                 repeat_s: float = 600.0) -> None:
+        self.labels = dict(labels)               # wire label -> sensor key
+        self.missing_after_s = float(missing_after_s)
+        self.repeat_s = float(repeat_s)
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        """A new serial link: nothing is known about what it sends."""
+        with self._lock:
+            self._started: float | None = None
+            self._seen: dict[str, float] = {}
+            self._usable: dict[str, float] = {}
+            self._unusable: dict[str, float] = {}
+            self._logged: dict[str, float] = {}
+            self._missing: dict[str, float] = {}
+
+    def line(self, text: str, key: str | None, usable: bool, now: float) -> str | None:
+        """Note one complete line. Returns a message for the log, at most once per repeat."""
+        shown = "".join(c if 32 <= ord(c) < 127 else "?" for c in text)[:60]
+        with self._lock:
+            if self._started is None:
+                self._started = now
+            if key is not None:
+                self._seen[key] = now
+                if usable:
+                    self._usable[key] = now
+                    self._unusable.pop(key, None)
+                    return None
+                self._unusable[key] = now
+            if not shown.strip():
+                return None
+            # One message per sensor, or per unknown label: a changing number is not news.
+            topic = key if key is not None else "?" + shown.partition(":")[0].strip()[:16]
+            last = self._logged.get(topic)
+            if last is not None and now - last < self.repeat_s:
+                return None
+            if key is None:
+                recent = sum(1 for name, at in self._logged.items()
+                             if name.startswith("?") and now - at < self.repeat_s)
+                if recent >= self.UNKNOWN_LABELS:  # line noise
+                    return None
+                for name in [n for n, at in self._logged.items()
+                             if n.startswith("?") and now - at >= self.repeat_s]:
+                    del self._logged[name]
+            self._logged[topic] = now
+        if key is None:
+            return f'Sensor board line not recognised: "{shown}"'
+        return f'Sensor board sent "{shown}": not a usable reading'
+
+    def missing(self, now: float) -> list[str]:
+        """Messages for sensors whose line stopped (or never came) while others arrive."""
+        messages = []
+        with self._lock:
+            if self._started is None or now - self._started < self.missing_after_s:
+                return messages
+            alive = [label for label, key in self.labels.items()
+                     if key in self._seen and now - self._seen[key] < self.missing_after_s]
+            if not alive:
+                return messages                  # the whole board is silent: reported elsewhere
+            for label, key in self.labels.items():
+                gone = key not in self._seen or now - self._seen[key] >= self.missing_after_s
+                if not gone:
+                    if self._missing.pop(key, None) is not None:
+                        messages.append(f"Sensor board sends {label} again")
+                    continue
+                last = self._missing.get(key)
+                if last is None or now - last >= self.repeat_s:
+                    self._missing[key] = now
+                    messages.append(
+                        f"Sensor board sends {', '.join(alive)} but no {label} line for "
+                        f"{self.missing_after_s:.0f} s: check that sensor's wires on the sensor board")
+        return messages
+
+    def problem(self, key: str, now: float) -> str:
+        """"missing", "unusable" or "": why this sensor has no reading while others arrive."""
+        with self._lock:
+            if self._started is None or now - self._started < self.missing_after_s:
+                return ""
+            seen = self._seen.get(key)
+            if seen is None or now - seen >= self.missing_after_s:
+                others = any(now - at < self.missing_after_s
+                             for other, at in self._seen.items() if other != key)
+                return "missing" if others else ""
+            usable = self._usable.get(key)
+            if key in self._unusable and (usable is None or now - usable >= self.missing_after_s):
+                return "unusable"
+        return ""
 
 
 class ExponentialBackoff:
@@ -852,6 +1174,8 @@ class CoalescingBleQueue:
             return "SENSOR"
         if msg.startswith("[HEALTH:"):
             return "HEALTH"
+        if msg.startswith("[TM:"):
+            return "TOF_MAP"
         if msg == "[RESET]" or msg.startswith("[RESET:"):
             return "RESET"
         if msg == "[RASPI READY]":
@@ -904,6 +1228,8 @@ class CoalescingBleQueue:
                         retained.append(item)
                 self._items = retained
             while len(self._items) >= self._maxlen:
+                if kind == "TOF_MAP":
+                    return  # a diagnostic renewal can yield to every queued item
                 # Never discard the next urgent PATH/RESET just to retain stale
                 # steering or telemetry. Search from the tail (newest/lowest
                 # priority) for an expendable item first.
@@ -911,7 +1237,7 @@ class CoalescingBleQueue:
                 for index in range(len(self._items) - 1, -1, -1):
                     item = self._items[index][0]
                     if (not self._operator_estop(item) and self._kind(item) in
-                            ("SIDES", "SENSOR", "HEALTH", "READY", "CONTROL")):
+                            ("SIDES", "SENSOR", "HEALTH", "TOF_MAP", "READY", "CONTROL")):
                         remove_index = index
                         break
                 if remove_index is None:

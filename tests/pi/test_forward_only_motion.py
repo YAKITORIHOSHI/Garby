@@ -46,15 +46,15 @@ class SideBandGeometryTests(unittest.TestCase):
                                range_min=0.01, range_max=8.0, geometry=ChassisGeometry())
 
     def test_a_return_beside_the_rear_half_does_not_hold_a_forward_move(self):
-        self.assertFalse(self.points((-20.0, 30.5)).side_left)
-        self.assertFalse(self.points((-25.0, -31.0)).side_right)
+        self.assertFalse(self.points((-20.0, 22.5)).side_left)
+        self.assertFalse(self.points((-21.0, -23.0)).side_right)
 
     def test_a_person_beside_the_front_half_still_holds(self):
-        self.assertTrue(self.points((15.0, 31.0)).side_left)
-        self.assertTrue(self.points((2.0, -31.5)).side_right)
+        self.assertTrue(self.points((15.0, 23.0)).side_left)
+        self.assertTrue(self.points((2.0, -23.5)).side_right)
 
     def test_the_spin_sweep_still_sees_the_rear_corner(self):
-        self.assertTrue(self.points((-20.0, 30.5)).turn_back)
+        self.assertTrue(self.points((-20.0, 22.5)).turn_back)
 
 
 class RuntimeForwardOnlyTests(unittest.TestCase):

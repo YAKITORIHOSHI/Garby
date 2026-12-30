@@ -18,3 +18,5 @@ compiled_builds/
 .vscode/
 .clangd/
 .cache/
+.venv/
+.venv-previous-*/

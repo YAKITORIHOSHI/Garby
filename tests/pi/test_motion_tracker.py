@@ -354,7 +354,7 @@ class PeopleTest(unittest.TestCase):
 
     def test_stop_releases_once_the_person_has_passed(self):
         world = Hallway()
-        world.add_person(500.0, 55.0, -130.0, 0.0)   # passes close beside the robot
+        world.add_person(500.0, 47.0, -130.0, 0.0)   # passes close beside the robot
         history = run(world, seconds=9.0, robot_speed=71.0, stop_on_stop=True)
         stops = [r.stop for _, _, r in history]
         self.assertTrue(any(stops))

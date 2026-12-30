@@ -1,0 +1,4 @@
+Executor source snapshot: /tmp/garby-automatic-disposal.nO09ql/arduino/MAIN_EXECUTOR_CODE
+Build directory: /tmp/garby-automatic-disposal.nO09ql/arduino/build
+Output directory: /tmp/garby-automatic-disposal.nO09ql/arduino/binaries
+Arduino CLI configuration: /tmp/garby-automatic-disposal.nO09ql/arduino/config.yaml

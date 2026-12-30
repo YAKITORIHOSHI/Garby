@@ -87,8 +87,36 @@ inline HardwareSerial Serial;
 #define RTC_NOINIT_ATTR
 struct ESPClass { unsigned restartCount=0; void restart() { ++restartCount; } };
 inline ESPClass ESP;
-class Servo { public: int angle=0; void setPeriodHertz(int) {} void attach(int,int,int) {} void write(int value) { angle=value; } };
-class HX711 { public: bool ready=false; float units=0; long offset=0; void begin(int,int) {} bool wait_ready_timeout(int) {return ready;} void set_scale(float) {} void tare(int) {} long read(){return (long)(units*100000);} void set_offset(long value){offset=value;} long get_offset(){return offset;} bool is_ready(){return ready;} float get_units(int){return units;} };
+// Arduino core map(): integer arithmetic, truncating like the ESP32 core.
+inline long map(long x, long inMin, long inMax, long outMin, long outMax) { return (x - inMin) * (outMax - outMin) / (inMax - inMin) + outMin; }
+// Keeps the last second of writes so a test can tell where the servo pointed earlier.
+class Servo { public: int angle=0; unsigned writes=0; std::deque<std::pair<uint32_t,int>> history;
+  void setPeriodHertz(int) {} void attach(int,int,int) {}
+  void write(int value) { angle=value; ++writes; history.emplace_back(fakeNow,value); while(!history.empty() && fakeNow-history.front().first>1000U) history.pop_front(); }
+  // The command in force at time t (the oldest kept one before the history starts).
+  int angleAt(uint32_t t) const { int a=history.empty()?angle:history.front().second; for(const auto& w:history){ if((int32_t)(w.first-t)>0) break; a=w.second; } return a; } };
+class HX711 {
+public:
+  bool began = false;
+  bool fastProcessor = false;
+  bool resetOnBegin = true;
+  bool poweredDown = false;
+  unsigned powerCycles = 0;
+  bool ready = false;
+  long rawCounts = 0;
+  void begin(uint8_t, uint8_t, bool fast = false, bool reset = true) {
+    began = true;
+    fastProcessor = fast;
+    resetOnBegin = reset;
+  }
+  void power_down() { poweredDown = true; }
+  void power_up() {
+    if (poweredDown) ++powerCycles;
+    poweredDown = false;
+  }
+  bool is_ready() { return ready; }
+  float read() { return static_cast<float>(rawCounts); }
+};
 enum MoveResultCode { MOVE_OK=0, MOVE_ERR_SPEED_IS_UNDEFINED=1 };
 class FastAccelStepper {
  public:
@@ -99,7 +127,11 @@ class FastAccelStepper {
   // Fractional steps carry over, so two wheels at slightly different speeds keep
   // their difference at a 1 ms tick (needed to model continuous steering).
   uint32_t carry=0;
-  void update() { if(running && !frozen) { const uint64_t scaled=(uint64_t)(fakeNow-lastUpdate)*speed+carry; auto distance=(long)(scaled/1000U); carry=(uint32_t)(scaled%1000U); if(target>=position) position=min(position+distance,target); else position=max(position-distance,target); running=position!=target; } lastUpdate=fakeNow; }
+  // With `ramp` the wheel follows its commanded speed at the set acceleration, as the real driver's
+  // ramp generator does; it still stops on its target at once.
+  bool ramp=false; double rampHz=0.0;
+  uint32_t travelHz(uint32_t ms) { if(!ramp) return speed; const double step=acceleration*0.001*ms, before=rampHz; rampHz=rampHz<speed?min((double)speed,rampHz+step):max((double)speed,rampHz-step); return (uint32_t)(0.5*(before+rampHz)); }
+  void update() { if(!running) rampHz=0.0; if(running && !frozen) { const uint64_t scaled=(uint64_t)(fakeNow-lastUpdate)*travelHz(fakeNow-lastUpdate)+carry; auto distance=(long)(scaled/1000U); carry=(uint32_t)(scaled%1000U); if(target>=position) position=min(position+distance,target); else position=max(position-distance,target); running=position!=target; } lastUpdate=fakeNow; }
   void setDirectionPin(int pin,bool highCountsUp=true) { dirPin=pin; dirHighCountsUp=highCountsUp; }
   int8_t setSpeedInHz(uint32_t n) { update(); if(rejectSpeed) return -1; speed=n; return 0; }
   bool rejectSpeed=false;
@@ -110,7 +142,7 @@ class FastAccelStepper {
   MoveResultCode runForward() {return moveTo(1000000000);}
   MoveResultCode runBackward() {return moveTo(-1000000000);}
   // Ramp-generator speed with sign; the stub has no ramp, so it is the set speed.
-  int32_t getCurrentSpeedInMilliHz(bool=true) {update(); if(!running) return 0; return (target>=position?1:-1)*(int32_t)speed*1000;}
+  int32_t getCurrentSpeedInMilliHz(bool=true) {update(); if(!running) return 0; return (target>=position?1:-1)*(int32_t)(ramp?rampHz:speed)*1000;}
   bool isRunning() {update();return running;}
   long getCurrentPosition() {update();return position;}
   // Optional pending pulses distinguish a decelerating stop request from a
@@ -138,7 +170,10 @@ class FastAccelStepperEngine { public: std::function<FastAccelStepper*(int)> con
 #define IRAM_ATTR
 inline void setCpuFrequencyMhz(int){}
 inline void pinMode(int,int){}
-inline void digitalWrite(int,int){}
+// Last level written to each pin, and a hook on every write (the buzzer test listens to its pin).
+inline int pinLevel[64] = {};
+inline std::function<void(int,int)> pinWriteHook;
+inline void digitalWrite(int pin,int level){ if(pin>=0 && pin<64) pinLevel[pin]=level; if(pinWriteHook) pinWriteHook(pin,level); }
 inline int digitalRead(int){return 0;}
 inline int digitalPinToInterrupt(int p){return p;}
 inline void attachInterrupt(int,void(*)(),int){}
@@ -166,7 +201,7 @@ inline size_t uxQueueMessagesWaiting(QueueHandle_t q){return q->items.size();}
 using StaticSemaphore_t=int;
 using SemaphoreHandle_t=int*;
 inline SemaphoreHandle_t xSemaphoreCreateMutexStatic(int* p){return p;}
-inline void xSemaphoreTake(int*,int){}
+inline int xSemaphoreTake(int*,int){return pdPASS;}
 inline void xSemaphoreGive(int*){}
 using esp_err_t=int;
 #define ESP_OK 0

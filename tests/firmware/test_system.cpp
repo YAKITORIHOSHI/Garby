@@ -11,6 +11,7 @@ namespace controller {
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.cpp"
 #include "../../MAIN_EXECUTOR_CODE/pointsRun.ino"
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.ino"
+#include "tof_fixture.h"
 }
 
 static FastAccelStepper wheel1, wheel2;
@@ -62,8 +63,38 @@ static std::string notifications(){
   for(const auto& frame:bridge::pNotifyChar->notifications) messages+=frame.substr(1);
   return messages;
 }
+static void offerFromPi(const std::string& packet) {
+  bridge::enqueueBleWrite(packet.c_str(), packet.size());
+  bridge::processBleIngress();
+  controller::ESP_Serial.rx += bridge::ESP_Serial.tx;
+  bridge::ESP_Serial.tx.clear();
+  controller::loop();
+  wireUart();
+}
+
+// The Pi's frame every second over the real bridge, with a clear path and (if given) a weight
+// on the cell, until the executor starts its route by itself.
+static bool automaticRunFromPi(const std::string& packet, float weight = NAN, uint32_t ms = THRESHOLD_HOLD_MS + AUTO_START_WARNING_MS + 2500UL) {
+  const uint32_t started = fakeNow;
+  uint32_t offered = fakeNow - 1000, pathAt = fakeNow, weighed = fakeNow - 100;
+  while (fakeNow - started < ms && controller::garbyState == controller::GarbyState::IDLE) {
+    if (fakeNow - offered >= 1000) {
+      offered = fakeNow;
+      bridge::enqueueBleWrite(packet.c_str(), packet.size());
+      bridge::processBleIngress();
+    }
+    if (!std::isnan(weight) && fakeNow - weighed >= 100) { weighed = fakeNow; controller::recordLoadCellSample(weight); }
+    if (fakeNow - pathAt >= 200) { pathAt = fakeNow; path(false); }
+    wireUart();
+    controller::loop();
+  }
+  wireUart();
+  return controller::garbyState == controller::GarbyState::RUNNING;
+}
+
 static void initialize(){
   tickHook=nullptr; fakeNow=10000;
+  controller::tofSettling=false;  // the clock rewinds; a power-on has no servo move pending
   controller::stepper1=&wheel1;controller::stepper2=&wheel2;
   controller::fullReset();controller::garbyState=controller::GarbyState::RUNNING;
   bridge::resetIngressQueues();bridge::resetNavigationState();
@@ -87,6 +118,32 @@ static void initialize(){
 int main(){
   bridge::setup();initialize();
   check(!controller::shouldStop,"Pi path stream releases both bridge and controller confirmation gates");
+  {
+    // The look's map (2026-12-04): a foot 50 cm ahead of the sensor and 45 cm left. The
+    // fixture's link skips [BLE CONNECTION ESTABLISHED], which would restart the session.
+    auto& sweep=controller::frontRangeSweep;
+    controller::bridgeLinkUp=true;
+    sweep.beginLook();
+    for(unsigned pass=0;pass<2;pass++) sweep.recordLook(pass,42,673);
+    const bool clear=sweep.finishLook(controller::frontRangePath())==decltype(sweep.finishLook(controller::frontRangePath()))::CLEAR;
+    controller::frontRangeMapChanged=true;
+    const size_t before=controller::ESP_Serial.tx.size();
+    controller::serviceFrontRangeMapReport();
+    std::string line=controller::ESP_Serial.tx.substr(before);
+    while(!line.empty() && (line.back()=='\n' || line.back()=='\r')) line.pop_back();
+    bridge::pNotifyChar->notifications.clear();
+    for(int i=0;i<3;i++){fakeNow+=10;wireUart();bridge::loop();}
+    int forward=0,left=0;char post=0;
+    // 2 cm short of the 67.3 cm return: the nearest range the reading allows.
+    check(clear && std::sscanf(line.c_str(),"[TOFM:1:%d,%d%c]",&forward,&left,&post)==3 &&
+          forward>=47 && forward<=51 && left>=42 && left<=46 && post=='p' &&
+          notifications().find(line)!=std::string::npos,
+          "the executor's ToF map crosses the UART and the bridge to the Pi unchanged");
+    sweep.reset();controller::frontRangeMapChanged=true;
+    for(int i=0;i<3;i++){fakeNow+=10;wireUart();bridge::loop();}
+    check(notifications().find("[TOFM:1:]")!=std::string::npos,"an emptied map tells the Pi once");
+    controller::bridgeLinkUp=false;
+  }
   const auto healthPathAt=controller::lastPathCommandMs;
   const auto healthBridgeAt=controller::lastBridgeRxMs;
   bridge::enqueueBleWrite("[HEALTH:1:DXUUU]",16);bridge::processBleIngress();wireUart();wireUart();
@@ -110,7 +167,7 @@ int main(){
       const std::string sides="S:"+std::to_string(sequence)+"|L=80|R=80|F=200|T=9|CF=200|CL=80|CR=80|WL=80.0|WR=80.0|G=150|A="+std::to_string(sequence);
       bridge::enqueueBleWrite(sides.c_str(),sides.size());bridge::processBleIngress();wireUart();
     }
-    if(controller::ultrasonicPingInFlight){controller::ultrasonicEchoReady=true;controller::ultrasonicEchoWidthUs=7000;}
+    controller::tofReads(0);
     rightCorrectionSeen=rightCorrectionSeen ||
       (controller::heading.appliedCut()>0.0f && wheel2.speed<wheel1.speed);
     if(age>10000){std::fprintf(stderr,"MPU heading run timed out\n");std::exit(1);}
@@ -131,7 +188,7 @@ int main(){
     auto age=fakeNow-started;
     if(fakeNow-lastPath>=100){lastPath=fakeNow;path(age>=100 && age<500);}
     wireUart();
-    if(controller::ultrasonicPingInFlight){controller::ultrasonicEchoReady=true;controller::ultrasonicEchoWidthUs=(age>=100 && age<500)?1166:7000;}
+    controller::tofReads(((age>=100 && age<500)?1166:7000)/58.31f);
     if(age>=100 && age<500 && !wheel1.isRunning() && !wheel2.isRunning()) stopped=true;
     if(age>5000){std::fprintf(stderr,"system recovery timed out\n");std::exit(1);}
   };
@@ -147,7 +204,7 @@ int main(){
     if(age>=500 && !reconnected){reconnected=true;static_cast<NimBLEServerCallbacks*>(&callbacks)->onConnect(bridge::pServer,info);bridge::loop();}
     if(bridge::deviceConnected && fakeNow-lastPath>=100){lastPath=fakeNow;path(false);}
     wireUart();
-    if(controller::ultrasonicPingInFlight){controller::ultrasonicEchoReady=true;controller::ultrasonicEchoWidthUs=7000;}
+    controller::tofReads(0);
     if(age>5000){std::fprintf(stderr,"reconnection recovery timed out\n");std::exit(1);}
   };
   check(controller::safeMoveDistance(2000,false,true) && disconnected && reconnected,"BLE reconnect resumes interrupted target after fresh confirmations");
@@ -167,29 +224,54 @@ int main(){
   check(bridge::straightRunActive && bridge::mpuHeading.valid() && bridge::headingEpoch==outageEpoch,
         "reconnecting after a long outage resumes the same heading reference");
   bridge::handleMcuLine("[HEADING:END]");
-  tickHook=nullptr;initialize();controller::fullReset();controller::recordLoadCellSample(5);
-  controller::loop();fakeNow+=100;controller::recordLoadCellSample(5);controller::loop();
-  check(controller::garbyState==controller::GarbyState::RUNNING,"confirmed load starts outbound state without bypassing path gate");
+  tickHook=nullptr;initialize();controller::fullReset();
+  bridge::piReady=false;bridge::bleBridgeSignalSent=false;
+  bridge::enqueueBleWrite("[RASPI READY]",13);bridge::loop();
+  for (int i = 0; i < 4; ++i) wireUart();
+  const uint32_t scaleWarnedAt = fakeNow;
+  check(automaticRunFromPi("SENSOR:US=999|AUTO=1|Q=00", 5.0f) &&
+        fakeNow - scaleWarnedAt >= THRESHOLD_HOLD_MS + AUTO_START_WARNING_MS &&
+        notifications().find("[AUTO ALARM:WEIGHT]") != std::string::npos &&
+        notifications().find("[AUTO START]") != std::string::npos,
+        "confirmed load sounds its alarm, tells the Pi and then starts outbound by itself");
+  path(true);
+  check(controller::garbyState==controller::GarbyState::RUNNING && controller::shouldStop,
+        "the automatic start does not bypass the path gate");
   const long scaleStartPosition1=wheel1.getCurrentPosition();
   const long scaleStartPosition2=wheel2.getCurrentPosition();
   const auto scaleRouteStarted=fakeNow;lastPath=fakeNow;
   bool blockedScaleRouteStayedStopped=true,scaleRouteDrove=false;
+  bool weightWhileHeld = false, weightWhileDriving = false;
+  size_t nextWeightFrame = bridge::pNotifyChar->notifications.size();
   tickHook=[&](){
     const auto age=fakeNow-scaleRouteStarted;
-    if(fakeNow-lastPath>=100){lastPath=fakeNow;path(age<1200);}
+    if(fakeNow-lastPath>=100){
+      lastPath=fakeNow;
+      controller::recordLoadCellSample(5.0f);
+      path(age<1500);
+    }
     wireUart();
-    if(controller::ultrasonicPingInFlight){controller::ultrasonicEchoReady=true;controller::ultrasonicEchoWidthUs=7000;}
-    if(age<1200) {
+    controller::tofReads(0);
+    if(age<1500) {
       blockedScaleRouteStayedStopped=blockedScaleRouteStayedStopped &&
           wheel1.getCurrentPosition()==scaleStartPosition1 && wheel2.getCurrentPosition()==scaleStartPosition2;
     } else if(wheel1.getCurrentPosition()!=scaleStartPosition1 && wheel2.getCurrentPosition()!=scaleStartPosition2) {
       scaleRouteDrove=true;
+    }
+    const auto& frames = bridge::pNotifyChar->notifications;
+    for (; nextWeightFrame < frames.size(); ++nextWeightFrame) {
+      if (frames[nextWeightFrame] == "~LOAD_CELL:5.00\n") {
+        weightWhileHeld |= age >= 100 && age < 1500 && controller::shouldStop && !controller::motorsRunning();
+        weightWhileDriving |= wheel1.isRunning() && wheel2.isRunning();
+      }
     }
     if(age>400000){std::fprintf(stderr,"scale-start route timed out\n");std::exit(1);}
   };
   controller::loop();tickHook=nullptr;wireUart();wireUart();
   check(blockedScaleRouteStayedStopped && scaleRouteDrove && controller::outboundComplete && !controller::routeFaultLatched,
         "scale threshold holds wheels on blocked LiDAR, then drives the full route after confirmed clearance");
+  check(weightWhileHeld && weightWhileDriving,
+        "valid weight crosses the existing bridge during obstacle holds and while driving");
   check(bridge::ESP_Serial.rx.empty() && !bridge::backingActive && !controller::backingActive,
         "the full route ends its backing scope on both boards");
 
@@ -203,7 +285,7 @@ int main(){
       const auto age=fakeNow-t0;
       if(fakeNow-lastP>=100){lastP=fakeNow;pathBody(age<holdMs?holdBody:body);}
       wireUart();
-      if(controller::ultrasonicPingInFlight){controller::ultrasonicEchoReady=true;controller::ultrasonicEchoWidthUs=700;}
+      controller::tofReads(12.0f);
       if(age<holdMs && age>300 && (wheel1.getCurrentPosition()!=start1 || wheel2.getCurrentPosition()!=start2))
         movedDuringHold=true;
       if(age>limitMs)controller::resetQueued=true;   // end a move that never gets permission
@@ -403,7 +485,7 @@ int main(){
   tickHook=[&](){
     if(fakeNow-lastPath>=100){lastPath=fakeNow;path(false);}
     wireUart();
-    if(controller::ultrasonicPingInFlight){controller::ultrasonicEchoReady=true;controller::ultrasonicEchoWidthUs=7000;}
+    controller::tofReads(0);
     if(fakeNow-cycleStarted>400000){std::fprintf(stderr,"full cycle timed out\n");std::exit(1);}
   };
   controller::loop();wireUart();wireUart();
@@ -417,8 +499,21 @@ int main(){
   check(notifications().find("[IDLE]\n[RETURN COMPLETE]")!=std::string::npos,
         "a reconnect status query replays the retained point-A completion through both boards");
   tickHook=nullptr;
-  for(int i=0;i<3;i++){fakeNow+=1100;controller::processESPMessage("SENSOR:US=999|MQ4=10000|MQ135=10000|MQ137=10000");controller::loop();}
-  check(controller::garbyState==controller::GarbyState::RUNNING,"fresh dangerous gas confirmations start the next cycle after full reset");
+  for (int i = 0; i < 3; ++i) {
+    offerFromPi("SENSOR:US=999|MQ4=10000|MQ135=10000|MQ137=10000");
+  }
+  check(controller::garbyState == controller::GarbyState::IDLE,
+        "legacy gas readings without a current Base offer cannot request a route");
+  check(automaticRunFromPi("SENSOR:US=999|AUTO=1|GAS=1|Q=01") &&
+        notifications().find("[AUTO DISPOSAL:GAS]") != std::string::npos,
+        "a fresh automatic gas offer and its acceptance travel through the existing BLE bridge");
+  controller::fullReset();
+  fakeNow += AUTO_START_RETRY_MS;
+  for (int i = 0; i < 20; ++i) { fakeNow += 20; wireUart(); }
+  path(false);
+  check(automaticRunFromPi("SENSOR:US=90.00|AUTO=1|Q=10") &&
+        notifications().find("[AUTO DISPOSAL:BIN_LEVEL]") != std::string::npos,
+        "the new bin offer and accepted route cause traverse the existing bridge");
   bridge::pNotifyChar->notifications.clear();
   bridge::enqueueBleWrite("[OP:1001:ESTOP]",15);bridge::processBleIngress();wireUart();wireUart();
   controller::loop();wireUart();wireUart();
@@ -426,14 +521,38 @@ int main(){
         bridge::operatorExecutorStopped && controller::garbyState==controller::GarbyState::IDLE &&
         notifications().find("[OP ACK:1001:ESTOP]")!=std::string::npos,
         "operator stop crosses actual BLE ingress/UART and confirms stopped IDLE through notifications");
+  check(!automaticRunFromPi("SENSOR:US=39|AUTO=1|GAS=1|Q=11", 6.0f, 15000) &&
+        controller::operatorEmergencyLatched && controller::garbyState == controller::GarbyState::IDLE &&
+        !wheel1.isRunning() && !wheel2.isRunning(),
+        "weight, bin and gas thresholds together cannot clear a latched emergency stop");
+  // With the stop on the Pi offers nothing (AUTO=0): its evidence still sounds the alarm.
+  check(notifications().find("[AUTO ALARM:WEIGHT+BIN+GAS]") != std::string::npos &&
+        notifications().find("[AUTO WAIT:EMERGENCY_STOP]") != std::string::npos,
+        "the alarm and its reason cross the real bridge while the stop is latched");
   bridge::processAndRelayMessage("[OP:1002:SONAR_OFF]");wireUart();wireUart();
   check(!controller::operatorSonarEnabled && controller::servo.angle==DEFAULT_VIEW &&
         notifications().find("[OP ACK:1002:SONAR_OFF]")!=std::string::npos,
         "sonar disable travels both boards and acknowledges the centered servo mode");
   bridge::processAndRelayMessage("[OP:1003:RELEASE]");wireUart();wireUart();
   check(!controller::operatorEmergencyLatched && !bridge::operatorStopLatched &&
-        controller::operatorManualStartRequired && controller::shouldStop,
-        "end-to-end release unlocks both latches without permitting automatic motion");
+        controller::garbyState == controller::GarbyState::IDLE && controller::shouldStop,
+        "end-to-end release unlocks both latches and leaves GARBY stopped at idle");
+  for (int i = 0; i < 4; ++i) {
+    for (int sample = 0; sample < 5; ++sample) {
+      fakeNow += 20;
+      wireUart();
+    }
+    path(false);
+  }
+  check(controller::manualStartConnectionReady() && controller::heading.headingReady(fakeNow) &&
+        controller::pathCommandFresh() && !controller::shouldStop,
+        "confirmed Release can regain normal path and heading clearance while still idle");
+  check(!automaticRunFromPi("SENSOR:US=39|AUTO=0|GAS=1|Q=11", 4.0f) && !wheel1.isRunning() && !wheel2.isRunning(),
+        "after a release nothing starts without the Pi's idle-at-Base offer");
+  const uint32_t releasedWarnAt = fakeNow;
+  check(automaticRunFromPi("SENSOR:US=39|AUTO=1|GAS=1|Q=11", 4.0f, AUTO_START_RETRY_MS + AUTO_START_WARNING_MS + 2500UL) &&
+        fakeNow - releasedWarnAt >= AUTO_START_WARNING_MS && !wheel1.isRunning() && !wheel2.isRunning(),
+        "with it a full bin goes by itself after its alarm: no Start (owner, 2026-11-25)");
   bridge::processAndRelayMessage("[OP:1004:ESTOP]");wireUart();wireUart();controller::loop();
   bridge::processAndRelayMessage("[OP:1005:REBOOT]");wireUart();wireUart();
   check(controller::operatorRebootScheduled && bridge::operatorRebootScheduled &&

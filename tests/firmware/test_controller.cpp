@@ -2,6 +2,7 @@
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.cpp"
 #include "../../MAIN_EXECUTOR_CODE/pointsRun.ino"
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.ino"
+#include "tof_fixture.h"
 
 static FastAccelStepper leftWheel, rightWheel;
 // The executor refuses to move without the bridge's heading stream (2026-11-11).
@@ -22,6 +23,12 @@ static void primeMpu(){for(int k=12;k>=0;--k)mpuLine(fakeNow-(uint32_t)k*20U);}
 static void resetFixture() {
   tickHook = nullptr; backgroundHook = feedMpu; mpuStreaming = true; heading = HeadingControl();
   fakeNow = 1000;
+  loadSampleValid = false;
+  weightAlert = binAlert = gasAlert = ThresholdAlert{false, false, 0, 0};
+  piSensors = {};
+  reportedThresholds = 0; reportedAutoWait = ""; autoWaitReportedMs = 0; lastBuzzerAlarmMs = 0;
+  autoStartPending = autoStartWarned = automaticHeldUntilClear = false;
+  buzzerPendingAlert = BuzzerAlert::NONE;
   operatorStopMarker = 0;
   operatorEmergencyLatched = operatorManualStartRequired = false;
   operatorSonarEnabled = true;
@@ -37,17 +44,37 @@ static void resetFixture() {
   startFailure = ""; manualStartLinkReady = false;
   lastConnected = false; lastBridgeRxMs = 0;
   garbyState = GarbyState::RUNNING;
-  // These local-sonar gate tests model the long hallway straight. Other route
-  // phases intentionally leave the sonar out (owner, 2026-11-19).
-  sonarHallwayRun = true;
+  sonarHallwayRun = false;
   uartRxBuffer = ""; ESP_Serial.rx.clear(); ESP_Serial.tx.clear();
   uartDiscardUntilNewline=uartCarriageReturnSeen=false;
-  frontObstacleLatched = frontEmergencyActive = false;
-  latestFrontSampleValid = false;
-  frontFilterCount = frontFilterIndex = ultrasonicBlockedCount = ultrasonicClearCount = 0;
-  frontSampleSequence = 0; ultrasonicPingInFlight = false;
+  resetTofFixture();
+  frontRangeEvidenceSequence = 0;
 }
 static void clearPath() {processESPMessage("GO");fakeNow+=100;processESPMessage("GO");primeMpu();}
+static void idleDisposalReady() {
+  garbyState = GarbyState::IDLE;
+  processESPMessage("[BLE CONNECTION ESTABLISHED]");
+  clearPath();
+}
+static void offerDisposal(const char* packet = "SENSOR:US=999|AUTO=1") {
+  ESP_Serial.rx += std::string(packet) + "\n";
+  loop();
+}
+// The Pi repeats its frame every second. Run the idle loop until GARBY starts by itself or
+// `ms` passes; `weight` (kg, NAN: none) is converted every 100 ms. True when the run started.
+static bool automaticRun(const char* packet, float weight = NAN, uint32_t ms = THRESHOLD_HOLD_MS + AUTO_START_WARNING_MS + 2500UL) {
+  const uint32_t started = fakeNow;
+  uint32_t offered = 0, converted = 0;
+  bool first = true;
+  while (fakeNow - started < ms && garbyState == GarbyState::IDLE) {
+    if (first || fakeNow - offered >= 1000) { offered = fakeNow; ESP_Serial.rx += std::string(packet) + "\n"; }
+    if (!std::isnan(weight) && (first || fakeNow - converted >= 100)) { converted = fakeNow; recordLoadCellSample(weight); }
+    first = false;
+    noteBridgeRx();
+    loop();
+  }
+  return garbyState == GarbyState::RUNNING;
+}
 static unsigned failures=0;
 static void check(bool ok,const char* label){if(!ok){std::fprintf(stderr,"FAIL %s\n",label);failures++;}else std::printf("PASS %s\n",label);}
 int main() {
@@ -114,11 +141,11 @@ int main() {
         "release cannot occur inside a still-active route stack");
   loop();processESPMessage("[OP:3:RELEASE]");
   check(!operatorEmergencyLatched && garbyState==GarbyState::IDLE && shouldStop &&
-        operatorManualStartRequired && !pathCommandSeen,
-        "release after route unwinds leaves IDLE requiring a fresh deliberate start");
+        !operatorManualStartRequired && !pathCommandSeen,
+        "release after route unwinds leaves GARBY stopped at IDLE, with its thresholds armed");
   recordLoadCellSample(5);loop();fakeNow+=100;recordLoadCellSample(5);loop();
-  check(garbyState==GarbyState::IDLE,
-        "high sensor readings cannot automatically restart a released emergency stop");
+  check(garbyState==GarbyState::IDLE && !autoStartPending,
+        "without the Pi's idle-at-Base offer a full bin after a release starts nothing");
   processESPMessage("[OP:3:SONAR_OFF]");
   check(operatorSonarEnabled && ESP_Serial.tx.find("[OP FAILED:3:ID_REUSED]")!=std::string::npos,
         "operator ID cannot be reused for a different action");
@@ -128,17 +155,17 @@ int main() {
   processESPMessage("[OP:4:SONAR_OFF]");
   check(!operatorSonarEnabled && servo.angle==DEFAULT_VIEW,
         "sonar disable is acknowledged at stationary IDLE and parks the servo");
-  ultrasonicPingInFlight=true;cancelUltrasonicPing();
-  serviceUltrasonic();recordFrontSample(1);commandServoTracked(SCAN_LEFT);scanAngle(SCAN_RIGHT);
-  check(!ultrasonicPingInFlight && !frontObstacleDetected() && !frontDistanceFresh() &&
-        servo.angle==DEFAULT_VIEW && readDistanceRaw()==999,
+  const unsigned resultsBeforeDisable = tof.results;
+  fakeNow += 500; serviceFrontRange(); commandServoTracked(SCAN_LEFT);
+  check(tof.results == resultsBeforeDisable && !tofRanging && !frontObstacleDetected() && !frontDistanceFresh() &&
+        servo.angle == DEFAULT_VIEW,
         "disabled sonar cannot ping, provide obstacle readings, or move the servo off center");
   processESPMessage("[OP:5:SONAR_ON]");
   check(operatorSonarEnabled && frontObstacleDetected() && !frontDistanceFresh(),
         "re-enabled sonar fails closed until new clearance confirmations arrive");
-  recordFrontSample(100);recordFrontSample(100);
+  frontCm(100);frontCm(100);
   check(frontObstacleDetected(),"two new sonar clear samples cannot bypass rearm confirmation");
-  recordFrontSample(100);
+  frontCm(100);
   check(!frontObstacleDetected(),"three new clear samples rearm local obstacle sonar");
   processESPMessage("[OP:6:REBOOT]");
   check(!operatorRebootScheduled && ESP_Serial.tx.find("ESTOP_REQUIRED")!=std::string::npos,
@@ -258,15 +285,15 @@ int main() {
   processESPMessage("STOP:MPU");ESP_Serial.tx.clear();processESPMessage("[ROBOT STATUS]");
   check(shouldStop && ESP_Serial.tx.find("[MOTION:STOP:MPU]")!=std::string::npos,
         "status exposes an MPU motion hold to the Pi without clearing STOP");
-  clearPath();recordFrontSample(20);ESP_Serial.tx.clear();processESPMessage("[ROBOT STATUS]");
+  clearPath();frontCm(20);ESP_Serial.tx.clear();processESPMessage("[ROBOT STATUS]");
   check(ESP_Serial.tx.find("[MOTION:LOCAL_OBSTACLE]")!=std::string::npos,
         "status exposes the executor's local sonar hold even with clear LiDAR");
-  resetFixture();clearPath();recordFrontSample(20);
-  recordFrontSample(120);recordFrontSample(120);
-  fakeNow+=ULTRASONIC_SAMPLE_MAX_AGE_MS+1;
-  recordFrontSample(120);
+  resetFixture();garbyState=GarbyState::IDLE;clearPath();frontCm(20);
+  frontCm(120);frontCm(120);
+  fakeNow+=FRONT_RANGE_SAMPLE_MAX_AGE_MS+1;
+  frontCm(120);
   check(frontObstacleDetected(),"clear echoes separated by an outage cannot release obstacle latch");
-  recordFrontSample(120);recordFrontSample(120);
+  frontCm(120);frontCm(120);
   check(!frontObstacleDetected(),"three consecutive fresh echoes recover after outage");
   tickHook=nullptr;
   resetFixture();clearPath();leftWheel.frozen=true;
@@ -316,61 +343,53 @@ int main() {
   check(shouldStop && linkFaultActive,"embedded carriage return cannot be stripped into valid GO");
   resetFixture(); clearPath(); rightWheel.rejectNext=true;
   check(!startTargetMove(1000,1000) && !leftWheel.isRunning() && !rightWheel.isRunning(),"one rejected motor command stops both wheels");
-  // 2026-11-14: one stray forward echo inside the stop distance no longer brakes
-  // the robot (a short stop-and-go); two consecutive ones do, as at the sides.
-  // Within VERY_CLOSE_DISTANCE_CM a single echo still latches at once.
-  resetFixture(); clearPath(); recordFrontSample(150); recordFrontSample(150); recordFrontSample(45);
+  // The forward-only filter used outside route sweeps confirms two ordinary
+  // close readings and latches a very-close result immediately.
+  resetFixture(); garbyState=GarbyState::IDLE; clearPath(); frontCm(150); frontCm(150); frontCm(45);
   check(!frontObstacleDetected(),"a single 45 cm echo after a clear history does not stop on its own");
-  recordFrontSample(150);
+  frontCm(150);
   check(!frontObstacleDetected(),"a stray echo the next ping does not repeat never latches");
-  recordFrontSample(45); recordFrontSample(45);
+  frontCm(45); frontCm(45);
   check(frontObstacleDetected(),"two consecutive forward echoes inside the stop distance stop");
-  resetFixture(); clearPath(); recordFrontSample(150); recordFrontSample(150); recordFrontSample(22);
+  resetFixture(); garbyState=GarbyState::IDLE; clearPath(); frontCm(150); frontCm(150); frontCm(22);
   check(frontObstacleDetected(),"a single echo within the very-close distance stops at once");
-  recordFrontSample(20); recordFrontSample(999,false);
+  frontCm(20); frontCm(999,false);
   check(frontObstacleDetected(),"a single ping with no echo does not clear a latched obstacle");
-  for(int i=0;i<3;i++){fakeNow+=40;recordFrontSample(120);}
+  for(int i=0;i<3;i++){fakeNow+=40;frontCm(120);}
   check(!frontObstacleDetected(),"three valid clear echoes release local latch");
-  // 2026-11-12: no echo inside the timeout means nothing within ~3 m (an open
-  // hallway). It counts as clear, with the same three-sample confirmation.
-  recordFrontSample(20); recordFrontSample(20);
-  for(int i=0;i<2;i++){fakeNow+=40;recordFrontSample(999,false);}
+  // A completed no-return shot is usable for the same three-sample confirmation.
+  frontCm(20); frontCm(20);
+  for(int i=0;i<2;i++){fakeNow+=40;frontCm(999,false);}
   check(frontObstacleDetected(),"two pings with no echo cannot release the latch");
-  fakeNow+=40;recordFrontSample(999,false);
-  check(!frontObstacleDetected() && frontDistanceFresh() && latestFrontDistance()>=ULTRASONIC_CLEAR_DISTANCE_CM,
+  fakeNow+=40;frontCm(999,false);
+  check(!frontObstacleDetected() && frontDistanceFresh() && latestFrontDistance()>=FRONT_RANGE_CLEAR_DISTANCE_CM,
         "three pings with no echo in range (open hallway) release it as a far, fresh reading");
-  recordFrontSample(0.5f);
-  check(!frontObstacleDetected(),"an echo under 1.5 cm is a glitch, not an obstacle or a clear reading");
-  // 2026-11-14: the sonar reads only to 1.1 m. A ping gives up after that echo
-  // time, and an echo from further away is "nothing in range" (a clear reading).
-  check(ULTRASONIC_TIMEOUT_US < 7000UL && ULTRASONIC_TIMEOUT_US > 6000UL,
-        "a ping waits only for the echo time of the sonar's 1.1 m range (was 18 ms, about 3 m)");
-  resetFixture(); clearPath(); commandServoTracked(DEFAULT_VIEW); fakeNow+=500;
-  ultrasonicPingInFlight=true; ultrasonicPingCommand=DEFAULT_VIEW; ultrasonicPingStartedUs=micros();
-  ultrasonicEchoReady=true; ultrasonicEchoWidthUs=7000;  // 120 cm
-  serviceUltrasonic();
-  check(frontDistanceFresh() && latestFrontRawCm>=999.0f && !frontObstacleDetected(),
-        "an echo from 120 cm, beyond the sonar's range, counts as nothing in range");
-  ultrasonicPingInFlight=false; fakeNow+=500;
-  ultrasonicPingInFlight=true; ultrasonicPingCommand=DEFAULT_VIEW; ultrasonicPingStartedUs=micros();
-  ultrasonicEchoReady=true; ultrasonicEchoWidthUs=5831;  // 100 cm
-  serviceUltrasonic();
-  check(std::fabs(latestFrontRawCm-100.0f)<0.5f,"an echo inside the range is read as its distance");
-  ultrasonicPingInFlight=false;
-  resetFixture(); clearPath(); recordFrontSample(20);
+  frontCm(0.5f);
+  check(frontObstacleDetected(), "a positive optical result at 5 mm is a very-close obstacle");
+  // A weak, noisy (sigma) result holds when near, is unknown in between and empty beyond
+  // Short mode's reach (2026-12-03).
+  check(readTofMillimetres(300, VL53L1X::SigmaFail) == 300 &&
+        readTofMillimetres(1000, VL53L1X::SigmaFail) == -1 &&
+        readTofMillimetres(2000, VL53L1X::SigmaFail) == 0 &&
+        readTofMillimetres(700, VL53L1X::HardwareFail) == -1 &&
+        readTofMillimetres(700, VL53L1X::SignalFail) == 0 &&
+        readTofMillimetres(700, VL53L1X::RangeValid) == 700,
+        "the sensor status distinguishes unusable, empty, and valid results");
+  resetFixture(); garbyState=GarbyState::IDLE; clearPath(); frontCm(20);
   const auto haltStarted=fakeNow;
-  tickHook=[&](){if(fakeNow-haltStarted>200){if(ultrasonicPingInFlight){ultrasonicEchoReady=true;ultrasonicEchoWidthUs=7000;}processESPMessage("GO");}if(fakeNow-haltStarted>2000){std::fprintf(stderr,"HALT never recovered\n");std::exit(1);}};
+  tickHook=[&](){if(fakeNow-haltStarted>200){tofReads(0);processESPMessage("GO");}if(fakeNow-haltStarted>2000){std::fprintf(stderr,"HALT never recovered\n");std::exit(1);}};
   haltAndWait("SONIC:BLOCKED");
   check(fakeNow-haltStarted>=200 && fakeNow-haltStarted<2000,"halt continues sensing and resumes on local plus LiDAR clearance");
-  resetFixture();clearPath();recordFrontSample(50);
+  resetFixture();garbyState=GarbyState::IDLE;clearPath();frontCm(50);
   const auto hysteresisStarted=fakeNow;bool deadbandObserved=false,holdReported=true;
   tickHook=[&](){
     processESPMessage("GO");
     if(fakeNow-hysteresisStarted<300){
-      recordFrontSample(70);ESP_Serial.tx.clear();processESPMessage("[ROBOT STATUS]");
+      frontCm(70);ESP_Serial.tx.clear();processESPMessage("[ROBOT STATUS]");
       deadbandObserved=true;
       holdReported=holdReported && ESP_Serial.tx.find("[MOTION:LOCAL_OBSTACLE]")!=std::string::npos;
-    } else if(ultrasonicPingInFlight){ultrasonicEchoReady=true;ultrasonicEchoWidthUs=7000;}
+      tofReads(70);
+    } else tofReads(0);
     if(fakeNow-hysteresisStarted>2000){std::fprintf(stderr,"Hysteresis hold never recovered\n");std::exit(1);}
   };
   haltAndWait("SONIC:BLOCKED");tickHook=nullptr;
@@ -379,8 +398,8 @@ int main() {
   ESP_Serial.tx.clear();processESPMessage("[ROBOT STATUS]");
   check(ESP_Serial.tx.find("[MOTION:CLEAR]")!=std::string::npos,
         "confirmed halt recovery clears the displayed motion hold");
-  resetFixture(); clearPath(); bool blockedOnce=false; const auto moveStarted=fakeNow;
-  tickHook=[&](){auto age=fakeNow-moveStarted;if(age>40 && !blockedOnce){processESPMessage("STOP");recordFrontSample(20);blockedOnce=true;}if(age>250){if(ultrasonicPingInFlight){ultrasonicEchoReady=true;ultrasonicEchoWidthUs=7000;}processESPMessage("GO");}if(age>5000){std::fprintf(stderr,"MOVE never recovered\n");std::exit(1);}};
+  resetFixture(); garbyState=GarbyState::IDLE; clearPath(); bool blockedOnce=false; const auto moveStarted=fakeNow;
+  tickHook=[&](){auto age=fakeNow-moveStarted;if(age>40 && !blockedOnce){processESPMessage("STOP");frontCm(20);blockedOnce=true;}if(age>250){tofReads(0);processESPMessage("GO");}if(age>5000){std::fprintf(stderr,"MOVE never recovered\n");std::exit(1);}};
   check(moveToTarget(1000,1000,false,true) && blockedOnce && leftWheel.position==1000 && rightWheel.position==1000,"blocked move resumes the original target and completes");
   resetFixture(); processESPMessage("[RESET:1234567890000]");
   check(routeFaultLatched && resetOutcome==ResetOutcome::FAILED,"return from incomplete outbound is rejected");
@@ -433,22 +452,114 @@ int main() {
   processESPMessage("[RESET:1234567890105]");
   check(garbyState==GarbyState::IDLE && !outboundComplete && resetOutcome==ResetOutcome::FAILED,
         "a plain reset from IDLE is still refused: only the Pi's :B names the collection area");
-  resetFixture();garbyState=GarbyState::IDLE;
-  recordLoadCellSample(std::numeric_limits<float>::quiet_NaN());loop();
+  resetFixture();
+  recordLoadCellSample(4.0f);
+  check(checkLoad(), "a calibrated 4.00 kg reading meets the unchanged 4 kg threshold");
+  resetFixture();
+  idleDisposalReady();
+  offerDisposal("SENSOR:US=90.00|AUTO=1|Q=10");
+  check(garbyState == GarbyState::IDLE && autoStartPending && ESP_Serial.tx.find("[AUTO START]") != std::string::npos,
+        "a confirmed 90 cm bin echo first sounds the alarm; the wheels wait for its end");
+  const uint32_t warnedAt = fakeNow;
+  check(automaticRun("SENSOR:US=90.00|AUTO=1|Q=10") && !motorsRunning() &&
+        fakeNow - warnedAt >= AUTO_START_WARNING_MS - 50UL && fakeNow - warnedAt < AUTO_START_WARNING_MS + 500UL,
+        "then the outbound route starts by itself with a ready, clear link");
+  check(ESP_Serial.tx.find("[AUTO DISPOSAL:BIN_LEVEL]") != std::string::npos,
+        "the executor reports the accepted bin-level cause");
+  // Evidence that may not start a run: too far, none, no Base offer, or not this protocol.
+  for (const char* packet : {"SENSOR:US=90.01|AUTO=1|Q=10", "SENSOR:US=999|AUTO=1|Q=01",
+                             "SENSOR:US=39|AUTO=1|Q=1", "SENSOR:US=39|AUTO=1|Q=20",
+                             "SENSOR:US=39|AUTO=1|Q=10|Q=00"}) {
+    resetFixture();
+    idleDisposalReady();
+    offerDisposal(packet);
+    check(!piSensors.seen && !autoStartPending, "invalid or contradictory qualification is rejected");
+  }
+  for (const char* packet : {"SENSOR:US=90.01|AUTO=1", "SENSOR:US=999|AUTO=1",
+                             "SENSOR:US=0|AUTO=1", "SENSOR:US=nan|AUTO=1",
+                             "SENSOR:US=39|AUTO=0|Q=10", "SENSOR:US=39|AUTO=1|AUTO=0",
+                             "SENSOR:US=999|AUTO=0|GAS=1|Q=01", "SENSOR:US=999|AUTO=1|GAS=1|GAS=1",
+                             "SENSOR:US=0|AUTO=1|GAS=1", "SENSOR:US=999|AUTO=1|GAS=2",
+                             "SENSOR:US=39|AUTO=2", "SENSOR:US=39|GAS=1|AUTO=1", "SENSOR:US=39|AUTO=1|ARM=2",
+                             "SENSOR:US=39|AUTO=1|ARM=1|GAS=1", "SENSOR:US=39", "SENSOR:",
+                             "SENSOR:US=999|MQ4=10000|MQ135=10000|MQ137=10000"}) {
+    resetFixture();
+    idleDisposalReady();
+    const auto bridgeRxAt = lastBridgeRxMs;
+    const auto pathCommandAt = lastPathCommandMs;
+    offerDisposal(packet);
+    check(garbyState == GarbyState::IDLE && !autoStartPending && lastBridgeRxMs == bridgeRxAt &&
+          lastPathCommandMs == pathCommandAt, "ineligible sensor input leaves IDLE and refreshes neither path nor readiness");
+    check(!automaticRun(packet), "repeating it never starts a run");
+  }
+  resetFixture();
+  idleDisposalReady();
+  processESPMessage("STOP:OPERATOR");
+  check(!automaticRun("SENSOR:US=39|AUTO=1|Q=10") && shouldStop,
+        "bridge STOP:OPERATOR blocks an automatic run before the ESTOP ACK");
+  resetFixture();
+  idleDisposalReady();
+  processESPMessage("STOP:LINK");
+  check(!automaticRun("SENSOR:US=39|AUTO=1|Q=10") && shouldStop, "disposal waits for a new handshake after link loss");
+  resetFixture();
+  idleDisposalReady();
+  mpuStreaming = false; heading = HeadingControl();
+  check(!automaticRun("SENSOR:US=39|AUTO=1|Q=10") && !motorsRunning(), "disposal waits in IDLE when MPU heading is unavailable");
+  mpuStreaming = true; primeMpu();
+  loop();
+  check(garbyState == GarbyState::IDLE, "restored heading still needs the whole warning");
+  check(automaticRun("SENSOR:US=39|AUTO=1|Q=10", NAN, AUTO_START_RETRY_MS + AUTO_START_WARNING_MS + 1500UL),
+        "with the heading back the same full bin starts the run after its warning");
+  resetFixture();
+  idleDisposalReady();
+  processESPMessage("STOP:FRONT");
+  check(automaticRun("SENSOR:US=39|AUTO=1|Q=10") && shouldStop && !motorsRunning(),
+        "a full bin can queue the normal route behind a path hold without issuing GO");
+  resetFixture();
+  idleDisposalReady();
+  processESPMessage("STOP:FRONT");
+  const auto gasPathAt = lastPathCommandMs;
+  const bool gasRan = automaticRun("SENSOR:US=999|AUTO=1|GAS=1|Q=01");
+  check(gasRan && shouldStop && !motorsRunning() && lastPathCommandMs == gasPathAt &&
+        ESP_Serial.tx.find("[AUTO DISPOSAL:GAS]") != std::string::npos,
+        "confirmed gas independently requests the route without refreshing path or motion permission");
+  resetFixture();
+  idleDisposalReady();
+  recordLoadCellSample(2.6f);
+  fakeNow += 100;
+  recordLoadCellSample(4.0f);
+  float measuredKg;
+  check(getLoadCellSample(measuredKg) && measuredKg == 2.6f && weightEvidence() != ThresholdEvidence::OVER,
+        "a single weight spike neither changes the median nor confirms disposal");
+  fakeNow += 100;
+  recordLoadCellSample(4.0f);
+  check(getLoadCellSample(measuredKg) && measuredKg == 4.0f && weightEvidence() != ThresholdEvidence::OVER,
+        "the median reports 4 kg after the second conversion while qualification is pending");
+  fakeNow += 100;
+  recordLoadCellSample(2.6f);
+  offerDisposal();
+  check(garbyState == GarbyState::IDLE && weightEvidence() != ThresholdEvidence::OVER && !autoStartPending,
+        "one fresh low conversion prevents load qualification even while the median is high");
+  resetFixture(); idleDisposalReady();
+  pollESP();  // Start a full reporting interval within this fixture's clock.
+  ESP_Serial.tx.clear();
+  fakeNow += 1000;
+  recordLoadCellSample(std::numeric_limits<float>::quiet_NaN());offerDisposal();
   check(garbyState==GarbyState::IDLE && ESP_Serial.tx.find("LOAD_CELL:-1.00")!=std::string::npos,"invalid weight stays idle and publishes unavailable telemetry");
-  fakeNow+=100;recordLoadCellSample(50);loop();
+  fakeNow+=100;recordLoadCellSample(50);offerDisposal();
   check(garbyState==GarbyState::IDLE,"out-of-range raw weight cannot contaminate load confirmation");
-  fakeNow+=100;recordLoadCellSample(5);loop();
-  check(garbyState==GarbyState::IDLE,"one valid weight after invalid data cannot trigger outbound");
-  fakeNow+=100;recordLoadCellSample(5);loop();
-  check(garbyState==GarbyState::RUNNING,"valid weight recovers after invalid samples without a reset");
-  resetFixture();garbyState=GarbyState::IDLE;recordLoadCellSample(5);loop();
-  fakeNow+=LOAD_SAMPLE_MAX_AGE_MS+1;loop();
-  check(garbyState==GarbyState::IDLE,"stale cached weight cannot start outbound");
-  recordLoadCellSample(5);loop();
-  check(garbyState==GarbyState::IDLE,"weight after a stale gap starts a new confirmation streak");
-  fakeNow+=100;recordLoadCellSample(5);loop();
-  check(garbyState==GarbyState::RUNNING,"two new weight samples restore triggering after an outage");
+  fakeNow+=100;recordLoadCellSample(5);offerDisposal();
+  check(garbyState==GarbyState::IDLE && !autoStartPending,"one valid weight after invalid data cannot trigger outbound");
+  fakeNow+=100;recordLoadCellSample(5);primeMpu();offerDisposal();
+  check(!autoStartPending && automaticRun("SENSOR:US=999|AUTO=1|Q=00", 5),
+        "ten seconds of valid weight recover after invalid samples without a reset");
+  resetFixture();idleDisposalReady();recordLoadCellSample(5);offerDisposal();
+  fakeNow+=LOAD_SAMPLE_MAX_AGE_MS+1;offerDisposal();
+  check(garbyState==GarbyState::IDLE && !autoStartPending,"stale cached weight cannot start outbound");
+  recordLoadCellSample(5);offerDisposal();
+  check(garbyState==GarbyState::IDLE && !autoStartPending,"weight after a stale gap starts a new confirmation streak");
+  check(automaticRun("SENSOR:US=999|AUTO=1",5),"a new ten-second streak restores weight triggering after an outage");
+  resetFixture();recordLoadCellSample(5);
   scale.ready=false;
   check(checkLoad(1),"load helper uses the fresh worker snapshot without waiting on the converter");
   fakeNow+=LOAD_SAMPLE_MAX_AGE_MS+1;
@@ -456,31 +567,75 @@ int main() {
   recordLoadCellSample(std::numeric_limits<float>::quiet_NaN());
   check(!checkLoad(1),"load helper rejects invalid samples");
   struct WorkerStopped {};
-  scale.ready=false;scale.units=2;scale.offset=0;
+  scale.ready = false;
+  scale.rawCounts = 8388607L;
   const uint32_t workerStarted=fakeNow;
-  bool unavailableDuringTare=true,workerRecovered=false;
+  bool unavailableDuringTare = true, workerRecovered = false, measuredSaturation = false;
   tickHook=[&](){
-    float kilograms;uint32_t sequence;
-    const bool valid=getLoadCellSample(kilograms,sequence);
-    if(!scale.ready) unavailableDuringTare=unavailableDuringTare && !valid;
-    if(fakeNow-workerStarted>=2500) scale.ready=true;
-    if(valid){workerRecovered=scale.offset==200000 && kilograms>1;throw WorkerStopped{};}
+    float kilograms;
+    const bool valid = getLoadCellSample(kilograms);
+    const uint32_t elapsed = fakeNow - workerStarted;
+    if (elapsed < 2800) unavailableDuringTare = unavailableDuringTare && !valid;
+    if (elapsed >= 2500) scale.ready = true;
+    if (elapsed >= 2800 && scale.rawCounts == 8388607L && !measuredSaturation) scale.rawCounts = 200000L;
+    if (Serial.tx.find("Empty-bin counts: 200000") != std::string::npos && !workerRecovered) {
+      scale.rawCounts = 600000L;
+    }
+    if (valid && kilograms == 4.0f) {
+      workerRecovered = true;
+      measuredSaturation = true;
+      scale.rawCounts = -8388608L;
+    } else if (workerRecovered && !valid) {
+      throw WorkerStopped{};
+    }
     if(fakeNow-workerStarted>5000){std::fprintf(stderr,"LOAD worker never recovered\n");std::exit(1);}
   };
   try{loadCellWorkerTask(nullptr);}catch(const WorkerStopped&){}
   tickHook=nullptr;
-  check(unavailableDuringTare,"missing converter cannot produce a valid untared weight");
-  check(workerRecovered,"background tare retries and publishes only after calibration succeeds");
-  for(float raw : {0.01f, 4.0f, -5.0f}) {
-    resetFixture();garbyState=GarbyState::IDLE;
-    recordLoadCellSample(raw);loop();fakeNow+=100;recordLoadCellSample(raw);loop();
-    check(garbyState==GarbyState::IDLE,"empty, below corrected 4kg, or negative load cannot trigger route");
+  check(scale.began && scale.fastProcessor && !scale.resetOnBegin && scale.powerCycles == 1,
+        "HX711 startup uses ESP32-safe clock pulses and resets without a blocking read");
+  check(unavailableDuringTare, "missing or saturated converter cannot produce a valid untared weight");
+  check(workerRecovered && measuredSaturation && !loadSampleValid,
+        "the HX711 worker converts the measured count span and withdraws weight at saturation");
+  resetFixture();
+  garbyState = GarbyState::IDLE;
+  operatorEmergencyLatched = true;
+  pollESP();
+  ESP_Serial.tx.clear();
+  fakeNow += 1000;
+  recordLoadCellSample(5.0f);
+  loop();
+  check(ESP_Serial.tx.find("LOAD_CELL:5.00\n") != std::string::npos &&
+        operatorEmergencyLatched && shouldStop && !motorsRunning(),
+        "emergency stop publishes valid weight without opening any motion gate");
+  ESP_Serial.tx.clear();
+  loop();
+  check(ESP_Serial.tx.find("LOAD_CELL:") == std::string::npos,
+        "fast polls do not flood the UART with weight telemetry");
+  ESP_Serial.tx.clear();
+  fakeNow += LOAD_SAMPLE_MAX_AGE_MS + 100;
+  loop();
+  check(ESP_Serial.tx.find("LOAD_CELL:-1.00\n") != std::string::npos,
+        "an expired weight clears the dashboard during emergency stop");
+  ESP_Serial.tx.clear();
+  fakeNow += 1100;
+  recordLoadCellSample(0.01f);
+  loop();
+  check(ESP_Serial.tx.find("LOAD_CELL:0.00\n") != std::string::npos && operatorEmergencyLatched,
+        "a fresh zero restores weight telemetry while emergency stop remains latched");
+  for (float kilograms : {0.01f, 3.99f, -5.0f}) {
+    resetFixture(); idleDisposalReady();
+    check(!automaticRun("SENSOR:US=999|AUTO=1", kilograms) && !autoStartPending,
+          "empty, below 4 kg, or invalid load leaves the route idle");
   }
-  resetFixture();garbyState=GarbyState::IDLE;
-  recordLoadCellSample(4.01f);loop();
-  check(garbyState==GarbyState::IDLE,"one corrected 4kg sample cannot trigger route");
-  fakeNow+=100;recordLoadCellSample(4.01f);loop();
-  check(garbyState==GarbyState::RUNNING,"two corrected 4kg samples trigger route");
+  resetFixture(); idleDisposalReady();
+  recordLoadCellSample(4.0f);offerDisposal();
+  check(garbyState == GarbyState::IDLE && !autoStartPending, "one 4.00 kg conversion cannot trigger the route");
+  fakeNow+=100;
+  check(!automaticRun("SENSOR:US=999|AUTO=0", 4.0f) && !autoStartPending,
+        "confirmed weight waits for the Pi's idle-at-Base offer");
+  check(automaticRun("SENSOR:US=999|AUTO=1", 4.0f) && ESP_Serial.tx.find("[AUTO DISPOSAL:LOAD_CELL]") != std::string::npos,
+        "two calibrated 4 kg conversions trigger without any bin echo");
   resetFixture();garbyState=GarbyState::IDLE;
   recordLoadCellSample(0.01f);
   Air780.rx=std::string(1000,'A');Serial.rx=std::string(1000,'B');

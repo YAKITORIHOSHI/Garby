@@ -41,6 +41,28 @@ class RoutePlaceTests(unittest.TestCase):
         self.assertEqual((point, at), ("IN_TRANSIT", 1010000))
         self.assertEqual(arrival["point"], "POINT_A")
 
+    def test_a_bin_brought_back_waits_to_be_emptied_across_restarts(self):
+        self.assertFalse(self.place.bin_to_empty)
+        for back in (self.place.on_return_complete, self.reversed_outbound):
+            self.place.on_state("RETURNING")
+            self.assertFalse(self.place.bin_to_empty)
+            back()
+            self.assertTrue(RoutePlace(self.path).bin_to_empty)
+            self.place.on_bin_emptied()
+            self.assertFalse(RoutePlace(self.path).bin_to_empty)
+            back()  # the executor repeats its completion line after every reconnect
+            self.assertFalse(RoutePlace(self.path).bin_to_empty)
+
+    def reversed_outbound(self):
+        self.place.note_leg("O", True)
+        self.place.on_reverse_complete()
+
+    def test_a_record_saved_before_this_rule_counts_a_return_as_not_emptied(self):
+        self.path.write_text('{"point": "POINT_A", "source": "RETURN_COMPLETE", "at": 5}')
+        self.assertTrue(RoutePlace(self.path).bin_to_empty)
+        self.path.write_text('{"point": "POINT_A", "source": "OPERATOR", "at": 5}')
+        self.assertFalse(RoutePlace(self.path).bin_to_empty)
+
     def test_duplicate_arrival_keeps_original_time(self):
         self.place.on_return_complete()
         self.now += 50

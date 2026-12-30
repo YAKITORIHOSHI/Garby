@@ -36,12 +36,12 @@ _STATE_BLOCKS = {
     "RETURNING": "GARBY is returning to the Base.",
     "REVERSING": "GARBY is going back to where its route started.",
     "TESTING": "A Developer test is running.",
-    "FAULT": ("GARBY stopped with a route fault. On the Controls tab use Continue, Reverse to "
-              "start or Release stop."),
+    "FAULT": ("GARBY stopped with a route fault. Press the emergency stop, then use Continue, "
+              "Reverse to start or Release stop."),
     "UNKNOWN": "Waiting for GARBY to report.",
 }
-_ON_THE_WAY = ("GARBY stopped on the way. Continue or Reverse to start it (Controls), or ask "
-               "the supervisor to set where it is.")
+_ON_THE_WAY = ("GARBY stopped on the way. Use Continue or Reverse to start, or ask the "
+               "supervisor to set where it is.")
 _NOT_KNOWN = "Where GARBY is is not known. Ask the supervisor to set it (Developer)."
 
 

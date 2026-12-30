@@ -144,7 +144,7 @@ class HealthRuntimeTests(unittest.TestCase):
     def test_runtime_packet_uses_sensor_freshness_and_real_cloud_status(self):
         runtime = load_runtime()
         self.assertTrue(hasattr(runtime, "collect_notice_health"), "Runtime SMS health wiring is missing")
-        runtime.lidar_healthy.set()
+        runtime.lidar_streaming.set()
         runtime.sensor_serial_connected.set()
         runtime.latest_sensor_readings.update(ultrasonic=30, mq4=20, mq135=10, mq137=None)
         runtime.firebase = type("Cloud", (), {"cloud_health": lambda self: {"online": False, "state": "Offline"}})()

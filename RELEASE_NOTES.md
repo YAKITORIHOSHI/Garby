@@ -1,5 +1,287 @@
 # GARBY release notes
 
+## Things at the side, dots, tilt recovery, parking and the self-started run — 2026-12-24
+
+- A person, a chair or a bin that stands still beside GARBY no longer stops it. For still things the
+  path is the 44 cm body plus 5 cm on each side. Something in the path still stops GARBY.
+- The low ToF sensor places things more exactly. It measures its servo's lag, judges a thin foot at its
+  edge, takes a second, stronger look before it calls the path clear, and also counts the weak
+  returns of thin, dark feet.
+- Single dots that flicker near GARBY on the LiDAR map are left out until they prove to be something.
+- Steering follows the tilt. The further GARBY is turned off the hallway, the slower it drives and the
+  sooner it corrects. Beyond 20 degrees it stops, spins back in place and drives on.
+- Back at the Base with the bin still full, GARBY waits until the bin has been emptied, also after a
+  restart.
+- Parking takes a last still look at the wall and closes the gap that is left.
+- The phone gets metres and time to go for each trip, and shows the LiDAR as working while it scans.
+- Use `SIDETILT-20261224` for the complete executor sketch and the entire `RasPi/` directory. The S3
+  bridge stays on `TOFFIX-20261203`. The app's new version shows the new values; older ones keep working.
+  [Behavior and limits](docs/side-tilt-2026-12-24.md)
+
+## Posture, the nudge, Collection parking and the run after a return — 2026-12-05
+
+- GARBY keeps its posture on the long hallway. With something near on both sides it runs
+  parallel to the hallway, and it never holds an angle toward a side it must keep away
+  from. The zigzag of the 17:37 floor run is gone.
+- A door-leaf sign from the LiDAR that comes and goes keeps one small step away (about
+  10 cm) until GARBY has passed, instead of a new step at every flicker. More steps, up to
+  30 cm, come only for a low thing the ToF sensor still sees beside the path.
+- After a clear look, the same object beside the path no longer stops GARBY again.
+- Parking at the Collection area reaches the wall even when someone behind GARBY delays
+  the squaring: the wall it already measured sets the backing.
+- Back at the Base with the bin not emptied, GARBY no longer sets off to the Collection
+  area again by itself. Empty the bin (or press Go) to arm it again.
+- Use `POSTURE-20261205` for the complete executor sketch and the entire `RasPi/`
+  directory. The S3 bridge stays on `TOFFIX-20261203`; the app is unchanged.
+  [Behavior and limits](docs/posture-park-2026-12-05.md)
+
+## Step nudge, a seated person beside GARBY and the 44 cm body — 2026-12-05
+
+- Nudging away from a person or object beside the path is gentle. GARBY moves 10 cm at a
+  time at up to 4 degrees, runs straight, then steps again if needed, 30 cm at most. It
+  returns to the hallway's centre once the side is free.
+- GARBY no longer turns toward a wall after a long hold. The walls keep the hallway's
+  direction even when the gyro drifts, and a side held by clearance no longer stops GARBY
+  turning back to parallel.
+- A person seated 35 cm or more beside the body no longer stops GARBY. The ToF sensor
+  compares its readings where GARBY stood for each shot, and it judges a foot at the middle
+  of what it saw.
+- The ToF sensor and parking use the measured 44 cm body. The Pi's LiDAR outline keeps
+  60 cm until it is checked.
+- Use `STEPNUDGE-20261205` for the complete executor sketch and the entire `RasPi/`
+  directory. The S3 bridge stays on `TOFFIX-20261203`; the app is unchanged.
+  [Behavior and limits](docs/step-nudge-2026-12-05.md)
+
+## A person beside GARBY, a tilted GARBY, Reverse to start and speed — 2026-12-05
+
+- A person standing beside the path no longer stops GARBY. The ToF sensor's chair-arm
+  allowance is judged where each shot pointed. After a look finds the path clear, feet
+  beside it no longer start another look. Each look's result is written to the log.
+- Turned far off its route while stopped (more than 20 degrees), GARBY spins back in
+  place before it drives on.
+- Reverse to start turns around square again: the walls may correct a long turn by up to
+  14% of it, enough for the gyro's 10% over-read on the turn-around.
+- Faster: 54 cm/s cruising (was 42) and 34 cm/s near things (was 27). Turns, parking and
+  the leaving step keep their speeds.
+- Use `SIDEPASS-20261205` for the complete executor sketch and the entire `RasPi/`
+  directory. The S3 bridge stays on `TOFFIX-20261203`; the app is unchanged.
+  [Behavior and limits](docs/side-pass-2026-12-05.md)
+
+## ToF map, the look and nudging past still objects — 2026-12-04
+
+- Held by something low on the long hallway, GARBY now stops and looks. After 1.5 s
+  the ToF sensor sweeps the area twice, slowly and with a narrow window. A chair foot
+  or a person's feet beside the path are mapped, and GARBY nudges away from them and
+  passes. A foot or a chair seat in its path keeps it waiting. Something that moved
+  between the two sweeps is looked at again.
+- The nudge away from a still object close beside GARBY stays on until the robot's
+  rear has passed it.
+- The phone's map shows what the sensor mapped as cyan squares.
+- The phone's cards keep their width. Short checks at each straight's start no longer
+  flash a hold on the phone.
+- Use `TOFMAP-20261204` for the complete executor sketch and the entire `RasPi/`
+  directory, with the companion app update. The S3 bridge stays on `TOFFIX-20261203`.
+  [Behavior and limits](docs/tof-map-2026-12-04.md)
+
+## ToF fixes, sweep rule, bin threshold and threshold release — 2026-12-03
+
+- Routes no longer hold at "Checking low front clearance" in an open hallway: the
+  VL53L1X's out-of-range results count as "no target", and a missed shot no longer
+  erases a bearing's reading. The phone Map shows the run's readings in a ToF map
+  below the LiDAR map.
+- The test switch and the supervisor toggle are called **ToF + servo**. The
+  Developer sweep runs only while the emergency stop is on; Release ends it.
+- The bin counts as full at 90 cm (was 40). A reached threshold at Base releases an
+  emergency stop that was on before the alarm, then runs under every motion gate.
+  A stop pressed during the alarm stays.
+- The S3 sends MTU-sized notifications, which ends the Pi's "BLE write glitch ...
+  INSUFFICIENT_RESOURCE". Small clock steps no longer drop LiDAR scans. A lost
+  internet link is one warning and one recovery line instead of repeated errors.
+- Use `TOFFIX-20261203` for the complete executor and S3 sketches and the entire
+  `RasPi/` directory, with the companion app update.
+  [Behavior and limits](docs/tof-fix-2026-12-03.md)
+
+## Front optical sweep, shapes and doors — 2026-12-03
+
+- The VL53L1X servo sweeps without stopping at 250°/s while the sensor ranges
+  back to back, about three times as many readings as before. The servo is
+  written through `map(position, 0, 1023, 0, 180)`. Routes sweep ±60°, the spin
+  survey ±70° and the Developer map ±64°.
+- A thin return (a possible chair leg or foot, 15 cm or less) uses 20 cm of
+  extra clearance on each side for possible overhang. An active thin hold
+  keeps that corridor through a missed width reading. A wider return uses
+  the body corridor. On the leaving straight the still far wall holds only
+  within 25 cm.
+- A recognized outward-opening door leaf can trigger a small offset away from
+  the leaf, followed by a return to centre after passing. The phone Map and the
+  monitor show it as a violet square.
+- Use `TOFSWEEP-20261203B` for the complete executor sketch and the entire
+  `RasPi/` directory, `TOFSWEEP-20261203` for the complete S3 bridge sketch
+  and the companion app update for door markers.
+  [Behavior and limits](docs/tof-sweep-2026-12-03.md)
+
+## Route optical clearance — 2026-12-02
+
+- The VL53L1X checks low obstacles from the parking spot to the LiDAR-measured
+  hallway centre and along the long hallway. The leaving range accounts for
+  the planned turn, measured floor scale and wheel travel since acquisition.
+- The executor uses 20 ms Short-mode shots at 10° spacing. A confirmed edge
+  correction in the hallway has an 8° bound and needs clearance to steer away.
+- The phone Map connects nearby optical returns at similar depths through the
+  new 15-value profile. Logs distinguish Developer sweeps from sensor dropouts.
+- Use both complete sketches and the entire `RasPi/` directory from
+  `TOFROUTE-20261202`. The full contour uses the companion app update.
+  [Behavior and limits](docs/route-optical-sweep-2026-12-02.md)
+
+## Optical surface sweep — 2026-12-01
+
+- The stationary Developer sweep advances after each completed VL53L1X shot.
+  A 20 ms Short-mode budget and a 4 × 4 receive window sample 33 bearings at
+  4° spacing for nearby surfaces.
+- The Android radar traces neighboring returns at similar depths and offers a
+  50 cm scale for objects such as a chair leg at sensor height.
+- Deploy `RasPi/`, upload both full sketches from build `TOFSURFACE-20261201`
+  and install the companion app update for the detailed profile.
+  [Timing and bench checks](docs/optical-surface-sweep-2026-12-01.md)
+
+## Optical range sweep repair — 2026-11-30
+
+- The Android Developer screen requests a stationary sweep and draws the executor's live
+  bearings with their own scale and freshness, even without a LiDAR scan.
+- The Pi checks confirmed IDLE, front distance enabled and the released stop before relaying a
+  sweep. The executor parks immediately on a ranging timeout and waits for sensor initialization
+  before accepting another sweep.
+- Deploy `RasPi/` and upload the complete `MAIN_EXECUTOR_CODE` sketch (`TOFMAPFIX-20261130`).
+  The bridge uses its existing `TOFMAP-20261130` firmware. Merge the two sweep rules for the
+  updated Android app. [Optical range sweep](docs/developer-front-range-map-2026-11-30.md)
+
+## Optical range sweep introduced — 2026-11-30
+
+- The companion app has an **Optical range sweep** radar in Developer.
+  Start a stationary test to plot fresh, individual distance returns without a LiDAR scan.
+- The test uses 17 servo bearings spaced 8° apart, a narrower 8 × 8 receive window
+  and the existing 50 ms measurement budget. The Pi publishes up to four updates per second.
+- Use the paired `TOFMAP-20261130` sketches, the complete `RasPi/` directory and the
+  updated Android app and Firebase rules. [Optical range sweep](docs/developer-front-range-map-2026-11-30.md)
+
+## Mobile front-range status and Continue run — 2026-11-30
+
+- The companion Android app shows VL53L1X status on Activity and Map, including
+  when readings are unavailable or the sensor is disabled.
+- Home offers **Continue run** when the executor confirms an emergency stop
+  and has an interrupted route it can resume. The operator confirms the request
+  and the executor resumes through its existing motion checks.
+- The Pi startup report now expects both sketches' front-range build,
+  `TOF-20261130`. Deploy all of `RasPi/`. This follow-up requires no new MCU
+  upload. An older robot installation needs both complete `TOF-20261130` sketches
+  to supply the sensor data. [Diagnosis and checks](docs/front-range-phone-2026-11-30.md)
+
+## Ten-second automatic disposal thresholds — 2026-11-27
+
+- Weight, bin level and gas can each qualify the outbound route after at least 10 s of
+  fresh readings at threshold. The Pi checks bin echoes at three-second intervals.
+  The gas heater warm-up and the executor's 4 s warning also apply.
+- A reading below the trigger, invalid data or silence breaks that source's
+  qualification. The bin's no-echo hold and gas and weight hysteresis can keep an
+  existing alarm active while dispatch waits for a qualifying source.
+- The executor can dispatch by itself at armed idle at Base with the app closed.
+  Emergency stop, startup and route gates still apply.
+- Deploy the entire `RasPi/` directory and upload the entire `MAIN_EXECUTOR_CODE`
+  sketch, both build `HOLD10-20261127`. **MCU upload requirement is Executor only.**
+  [Report](docs/threshold-hold-2026-11-27.md)
+
+## Start-up and power-pull safety — 2026-11-27
+
+- USB power trips are now in GARBY's own log. The Pi 5 shares one current limit across all
+  its USB ports, so the LiDAR and the sensor board lost power together. The log names each
+  trip and says what to do. At every start it names the supply and the USB limit. After a trip
+  the LiDAR driver waits 30-120 s before it starts again, instead of tripping the limit again
+  every few seconds.
+- A run that ended without its shutdown (a power cut, a reset, a crash) is reported at the next
+  start, with the last voltage and throttling it saw.
+- Phone requests other than the emergency stop wait until a time server has set the Pi's clock
+  (it has no clock battery), so a Go or Return tapped while GARBY was off cannot start it
+  minutes later. The cloud connection waits for the network time too, and a clock step is no
+  longer logged as a LiDAR fault.
+- Gas counts toward its threshold after a 3 min heater warm-up. No automatic run starts in the
+  first minute after GARBY or the executor starts. The alarm still sounds at once.
+- The log lists when each part became ready. It checks the firmware the boards report, and
+  names a controller restart after a brownout or a crash. The executor reports its build and
+  last reset, and its scale no longer takes its zero from the HX711's unsettled first readings.
+- Deploy the entire `RasPi/` directory and upload the entire `MAIN_EXECUTOR_CODE` sketch, both
+  build `STARTUP-20261127` (it includes `BUZZER-20261125`). **MCU upload requirement is
+  Executor only.** [Report](docs/startup-safety-2026-11-27.md)
+
+## Threshold buzzer and automatic run — 2026-11-25
+
+- A reached weight (4.00 kg), bin level (40 cm) or gas threshold sounds a 4 s buzzer alarm
+  in every state, the emergency stop included, with three reminder beeps every 20 s while
+  idle. Two short beeps at power-on prove the buzzer.
+- At Base a reached threshold starts the outbound run by itself after the alarm, also after
+  Release stop, with no Start. A latched emergency stop holds it, pressing it during the
+  warning cancels the run, and every route motion gate still applies. A Developer test that
+  moved the wheels, and Reverse to start, hold automatic runs until Go or the place is set to
+  Base.
+- The Pi sends bin and gas evidence in every state, with hysteresis, and logs each threshold,
+  why a run waits, the scale's raw counts and sensor-board lines it cannot use. The Danger
+  tab can shut down or reboot a parked GARBY without the emergency stop.
+- The scale reads up to 0.30 kg below its power-on zero as 0 kg and names a stuck HX711.
+- Upload the entire `MAIN_EXECUTOR_CODE` sketch and deploy the entire `RasPi/` directory,
+  both build `BUZZER-20261125`. **MCU upload requirement is Executor only.**
+  [Report](docs/threshold-buzzer-2026-11-25.md)
+
+## Automatic disposal triggers — 2026-11-25
+
+- From armed idle at Base, two confirmed 4.00 kg load readings, three confirmed
+  bin echoes at 40 cm or less, or the restored bin gas rule independently request
+  the normal outbound route. The Pi uses three fresh serial readings per
+  qualifying gas channel.
+- Emergency Stop holds the wheels. Release leaves GARBY idle for a deliberate
+  Start. Once a route is accepted, ordinary obstacle holds resume automatically
+  on fresh clearance.
+- Upload the entire `MAIN_EXECUTOR_CODE` sketch, build `DISPOSAL-20261125`, then
+  activate the entire matching `RasPi/` directory. **MCU upload requirement is
+  Executor only.** This build includes the earlier bin feedback and HX711 fixes.
+  [Verification report](docs/verification/2026-11-25-automatic-disposal/change-manifest.md)
+
+## Bin sensor feedback — 2026-11-25
+
+- The Pi assembles complete serial lines across read timeouts so split bin
+  readings and explicit no-echo reports reach the dashboard. Missing bin reports
+  clear their freshness while gas readings continue independently.
+- The Executor enables the HX711 clock timing for fast processors and can retry
+  tare when the converter is quiet at startup. The existing weight and bin
+  confirmation thresholds still apply.
+- Deploy the entire `RasPi/` directory and upload the complete
+  `MAIN_EXECUTOR_CODE` sketch, build `SENSORS-20261125`. **MCU upload requirement is Executor only.**
+  [Investigation and verification](docs/verification/2026-11-25-bin-sensor-feedback/change-manifest.md)
+
+## Automatic disposal by bin level or weight — 2026-11-23
+
+- At idle at Base, three fresh bin echoes at 40 cm or closer or two load
+  conversions at 4.00 kg or heavier request the normal outbound route.
+  Emergency Stop and the deliberate Start after Release remain in effect.
+- Weight uses an explicit raw-count tare and a three-reading median. The previous
+  extra 10 g subtraction is removed. HX711 initialization stays in the background.
+- Gas readings remain available for monitoring. The gas research records separate
+  warning references and the calibration needed for each sensor. [Investigation](docs/automatic-disposal-2026-11-23.md)
+- Deploy the entire `RasPi/` folder and upload the whole `MAIN_EXECUTOR_CODE`
+  sketch, build `DISPOSAL-20261123`. **MCU upload requirement is Executor only.**
+
+## Dashboard sensor updates throughout a run — 2026-11-23
+
+- Weight updates during driving, obstacle holds, parking and emergency stop.
+  Live weight refreshes roughly every 5 seconds, alongside bin level and gas readings.
+- Deploy the entire `RasPi/` folder and upload the whole `MAIN_EXECUTOR_CODE` sketch,
+  build `SENSORS-20261123`. **MCU upload requirement is Executor only.**
+
+## Bin sonar feedback — 2026-11-23
+
+- The Bin card shows **No echo** for a fresh timeout from the sensor board. Its
+  distance bar uses the owner's approximate 100 cm bin span.
+- Deploy `RasPi/` and update the [Android app](https://github.com/YAKITORIHOSHI/Garby-Mobile-App).
+  **MCU upload requirement: None.**
+
 ## Developer remote drive and RunStart — 2026-11-23
 
 - Phone arrows support hold-to-drive with an expiring cloud lease. A tap gives a short nudge.

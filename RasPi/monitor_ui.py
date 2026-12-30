@@ -39,8 +39,9 @@ RADAR = {
     "sweep": "#3dff8f", "robot": "#e8fff1", "ok": "#62e89f", "warning": "#ffc24d",
     "danger": "#ff6f61", "threshold": "#8a3a34",
     # Hallway markers (scene_objects.scene_markers): likely person, moving object,
-    # object standing between the walls.
-    "person": "#ff2d2d", "moving": "#ffb020", "object": "#ff8a3d", "marker_edge": "#ffffff",
+    # object standing between the walls, door leaf open into the hallway.
+    "person": "#ff2d2d", "moving": "#ffb020", "object": "#ff8a3d", "door": "#c08cff",
+    "marker_edge": "#ffffff",
 }
 # Robot frame, degrees counter-clockwise from FRONT (bridge_core sectors).
 # Canvas anchors keep each label outside the scope on its own side.
@@ -57,10 +58,11 @@ SWEEP_WEDGE_DEG = 5.0
 SWEEP_PERIOD_S = 2.4
 SWEEP_FRAME_MS = 50
 MAX_MAP_MARKERS = 16
-MARKER_KINDS = ("person", "moving", "object")
+MARKER_KINDS = ("person", "moving", "object", "door")
 MARKER_LABELS = {"person": ("likely person", "likely people"),
                  "moving": ("moving object", "moving objects"),
-                 "object": ("object", "objects")}
+                 "object": ("object", "objects"),
+                 "door": ("open door", "open doors")}
 MARKER_VELOCITY_S = 1.0          # the direction line shows this much travel
 LIDAR_UNAVAILABLE_AFTER_S = 45.0
 _NO_SOURCE_TIME = object()
@@ -856,7 +858,7 @@ class LidarGUI:
         self.run_status_lbl = self._label(panel, "No list run yet.", font=self.small_font,
                                           wraplength=760, justify="left")
         self.run_status_lbl.grid(row=2, column=0, columnspan=2, sticky="w", padx=12, pady=(2, 0))
-        self._label(panel, "No LiDAR, sonar or gyro checks: GARBY drives exactly these steps, "
+        self._label(panel, "No LiDAR, ToF or gyro checks: GARBY drives exactly these steps, "
                     "so keep its way clear. EMERGENCY STOP (top right) stops it at once; then "
                     "Continue run finishes the list or Reverse to start takes it back. Turns spin "
                     "in place; Bump calibrate goes forward in 100-step bumps.",
@@ -951,7 +953,7 @@ class LidarGUI:
         confirmed = messagebox.askyesno(
             "Start this list?",
             f"{listing}\n\nMax speed {speed} steps/s, acceleration {accel} steps/s\u00b2.\n\n"
-            "No LiDAR, sonar or gyro checks: GARBY drives exactly these steps. Keep its way "
+            "No LiDAR, ToF or gyro checks: GARBY drives exactly these steps. Keep its way "
             "clear. EMERGENCY STOP stops it at once.", parent=self.developer_window,
             default=messagebox.NO)
         self._current_health = dict(self.read_health())
@@ -975,7 +977,7 @@ class LidarGUI:
             ("Finish the list from where it stopped" if mode == "C" else
              "Drive the list back to where it started") + f" ({where})." +
             ("\n\nThis releases the emergency stop." if stopped else "") +
-            "\n\nNo LiDAR, sonar or gyro checks. EMERGENCY STOP stops it at once.",
+            "\n\nNo LiDAR, ToF or gyro checks. EMERGENCY STOP stops it at once.",
             parent=self.developer_window, default=messagebox.NO)
         if confirmed:
             result = self.request_run_resume(mode)
@@ -1146,7 +1148,7 @@ class LidarGUI:
                 (self.release_btn, "Release stop is not available now", self._release_unavailable_text),
                 (self.continue_btn, "Continue run is not available now", self._continue_unavailable_text),
                 (self.reverse_btn, "Reverse to start is not available now", self._reverse_unavailable_text),
-                (self.ultrasonic_btn, "Sonar setting is not available now", self._sonar_unavailable_text),
+                (self.ultrasonic_btn, "ToF + servo setting is not available now", self._sonar_unavailable_text),
                 (self.reset_btn, "Restart is not available now", self._reset_unavailable_text)):
             button.bind("<ButtonRelease-1>",
                         lambda event, b=button, t=title, r=reason: self._explain_click(event, b, t, r),
@@ -1222,7 +1224,7 @@ class LidarGUI:
 
     def _sonar_unavailable_text(self):
         return self._operator_text(
-            "The obstacle sonar can be switched on or off only while GARBY is idle.")
+            "The ToF + servo can be switched on or off only while GARBY is idle.")
 
     def _reset_unavailable_text(self):
         return self._operator_text(
@@ -1248,7 +1250,7 @@ class LidarGUI:
         self.developer_gate_checks = []
         for row, (bit, label) in enumerate(((1, "LiDAR: stop if something is close"),
                                            (2, "Gyro (MPU): hold heading; turns need it"),
-                                           (4, "Sonar: stop if something is in front")), start=1):
+                                           (4, "ToF + servo: stop if something low is in front")), start=1):
             check = ttk.Checkbutton(gates, text=label, variable=self.developer_gate_vars[bit],
                                     command=self._refresh_developer_controls)
             check.grid(row=row, column=0, sticky="w", pady=1)
@@ -1334,7 +1336,7 @@ class LidarGUI:
             return
         confirmed = action == "I"
         if not confirmed:
-            names = ((1, "LiDAR"), (2, "Gyro (MPU)"), (4, "Sonar"))
+            names = ((1, "LiDAR"), (2, "Gyro (MPU)"), (4, "ToF + servo"))
             obeys = ", ".join(name for bit, name in names if sensors & bit) or "nothing"
             ignores = ", ".join(name for bit, name in names if not sensors & bit) or "nothing"
             title = self.developer_buttons[action].cget("text")
@@ -1390,16 +1392,16 @@ class LidarGUI:
             font=self.small_font, tone="warning", wraplength=330, justify="left")
         self.safety_note_lbl.grid(row=2, column=0, sticky="w", padx=12, pady=(6, 8))
         ttk.Separator(left).grid(row=3, column=0, sticky="ew", padx=12)
-        self._label(left, "Obstacle ultrasonic + servo", font=self.heading_font).grid(
+        self._label(left, "Front ToF + servo", font=self.heading_font).grid(
             row=4, column=0, sticky="w", padx=12, pady=(8, 4))
-        self.ultrasonic_btn = ttk.Button(left, text="Ultrasonic: unknown", style="Monitor.TButton",
+        self.ultrasonic_btn = ttk.Button(left, text="ToF + servo: unknown", style="Monitor.TButton",
                                           command=self._request_ultrasonic, state="disabled")
         self.ultrasonic_btn.grid(row=5, column=0, sticky="w", padx=12)
         self.ultrasonic_status_lbl = self._label(
             left, "Controller confirmation required", font=self.small_font,
             tone="muted", wraplength=330, justify="left")
         self.ultrasonic_status_lbl.grid(row=6, column=0, sticky="w", padx=12, pady=(4, 0))
-        self._label(left, "Disable stops sonar and holds the servo at its default view. "
+        self._label(left, "Disable stops the ToF checks and holds the servo at its default view. "
                     "Bin sensing stays on. Changes require IDLE.",
                     font=self.small_font, tone="muted", wraplength=330, justify="left").grid(
                         row=7, column=0, sticky="w", padx=12, pady=(5, 8))
@@ -1454,8 +1456,8 @@ class LidarGUI:
             self._set(button, state="normal" if ready and callback and status.get(key) else "disabled")
         ultrasonic = status.get("ultrasonic_enabled")
         stopped = status.get("emergency_stopped")
-        sonar_text = ("Disable ultrasonic" if ultrasonic is True else
-                      "Enable ultrasonic" if ultrasonic is False else "Ultrasonic: unknown")
+        sonar_text = ("Disable ToF + servo" if ultrasonic is True else
+                      "Enable ToF + servo" if ultrasonic is False else "ToF + servo: unknown")
         self._set(self.ultrasonic_btn, text=sonar_text)
         self._set(self.ultrasonic_status_lbl,
                   text=("Enabled (controller confirmed)" if ultrasonic is True else
@@ -1836,10 +1838,10 @@ class LidarGUI:
             x, y = scan_canvas_point(forward, left, cx, cy, scale)
             line, dot, square = (self._map_marker_lines[index], self._map_marker_dots[index],
                                  self._map_marker_squares[index])
-            if kind == "object":
+            if kind in ("object", "door"):
                 r = 6
                 canvas.coords(square, x - r, y - r, x + r, y - r, x + r, y + r, x - r, y + r)
-                self._canvas_set(square, state="normal")
+                self._canvas_set(square, state="normal", fill=RADAR[kind])
                 self._canvas_set(dot, state="hidden")
                 self._canvas_set(line, state="hidden")
                 continue

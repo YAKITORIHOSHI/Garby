@@ -16,15 +16,22 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("combined_app")
+# urllib3 logged a WARNING for each retry over a weak link (2026-12-03: 870 in one day); a cloud
+# call that finally fails is named by FirebaseManager._cloud_call.
+logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
 # Pi software revision, shown by the phone app next to the controller build IDs.
-PI_SOFTWARE_ID = "RUNSTART-20261123"
+PI_SOFTWARE_ID = "SIDETILT-20261224"
 
 from bridge_core import (
+    BIN_FULL_CM,
+    DISPOSAL_HOLD_S,
+    GAS_WARMUP_S,
     CoalescingUpdateWorker,
     CoalescingBleQueue,
     ExponentialBackoff,
     ManualStartControl,
     SENSOR_SPECS,
+    SensorLineMonitor,
     SensorTransitionTracker,
     build_health_status,
     clamp_heading_error_cm,
@@ -52,7 +59,7 @@ from firebase_support import resolve_firebase_credentials
 from disposal_support import DisposalRelay, READY_MAX_AGE_S
 from lidar_map import build_lidar_map_snapshot
 from lidar_geometry import robot_scan_angles
-from hallway_geometry import (analyze_hallway, front_diagonal_lane_cm, front_gap_cm,
+from hallway_geometry import (analyze_hallway, front_lane_geometry, front_gap_cm,
                               front_sector_trip, geometry_from_environment, path_nearest_cm,
                               rear_band_hits, rear_box_hit)
 from rear_wall import crossing_centre_cm, fit_front_wall, fit_rear_wall, parking_wall_points
@@ -67,7 +74,13 @@ from trip_progress import TripProgress
 from route_place import RoutePlace
 import route_policy
 import cloud_control
+from front_range_map import FrontRangeMap
 import part_status
+from bin_alerts import WAIT_TEXT, BinAlerts, ScaleZeros
+import clock_state
+import power_watch
+import startup_report
+from run_record import RunRecord
 
 import serial
 # pyrefly: ignore [missing-import]
@@ -94,6 +107,18 @@ except ImportError as exc:
     credentials = None
     db = None
     FIREBASE_IMPORT_ERROR = exc
+
+# A missing or weak network link, not a defect (2026-12-03: the phone hotspot lost about 10% of
+# its packets). Matched by class name: firebase-admin, requests and google-auth are optional.
+_LINK_ERRORS = {"UnavailableError", "DeadlineExceededError", "TransportError", "ConnectionError",
+                "Timeout"}
+
+
+def cloud_unreachable(exc):
+    """True when a cloud call failed for want of the network (connection or timeout)."""
+    return isinstance(exc, (TimeoutError, ConnectionError)) or any(
+        kind.__name__ in _LINK_ERRORS for kind in type(exc).__mro__)
+
 
 class FirebaseManager:
     """Non-blocking, atomic Firebase RTDB bridge.
@@ -131,17 +156,29 @@ class FirebaseManager:
         self._cloud_lock = threading.Lock()
         self._cloud_success_at = None
         self._cloud_last_ok = None
+        self._cloud_lost_at = None
 
     def _cloud_call(self, operation, *args):
+        """Every cloud read and write. A lost network is one WARNING and its end one INFO line;
+        the callers retry without logging it again (cloud_unreachable)."""
         try:
             result = operation(*args)
-        except Exception:
+        except Exception as exc:
             with self._cloud_lock:
+                lost = cloud_unreachable(exc) and self._cloud_lost_at is None
+                if lost:
+                    self._cloud_lost_at = time.monotonic()
                 self._cloud_last_ok = False
+            if lost:
+                logger.warning("Firebase unreachable (%s): the phone and the database wait for the "
+                               "network; GARBY itself is not affected", type(exc).__name__)
             raise
         with self._cloud_lock:
+            lost_at, self._cloud_lost_at = self._cloud_lost_at, None
             self._cloud_success_at = time.monotonic()
             self._cloud_last_ok = True
+        if lost_at is not None:
+            logger.info("Firebase reachable again after %.0f s", time.monotonic() - lost_at)
         return result
 
     def cloud_health(self):
@@ -161,7 +198,7 @@ class FirebaseManager:
             self._cloud_call(self._root.update, dict(updates))
         except Exception as exc:
             now = time.monotonic()
-            if now - self._last_write_error_log >= 15.0:
+            if not cloud_unreachable(exc) and now - self._last_write_error_log >= 15.0:
                 logger.error("Firebase write failed; retrying with backoff: %s", exc)
                 self._last_write_error_log = now
             raise
@@ -270,6 +307,9 @@ class FirebaseManager:
 
     def update_map_frame(self, device_id, frame):
         self._update({f"devices/{device_id}/map/frame": frame})
+
+    def update_front_range_map(self, device_id, frame):
+        self._update({f"devices/{device_id}/map/frontRange": frame})
 
     def update_logs(self, device_id, paths):
         """Fixed slots under devices/<id>/logs (cloud_control.LogPublisher, 2026-11-19)."""
@@ -380,17 +420,21 @@ class FirebaseManager:
         self._update(updates)
 
     def update_raspi_sensors(self, air_quality=None, ammonia=None,
-                             methane=None, ultrasonic_distance=None):
+                             methane=None, ultrasonic_distance=None, *, ultrasonic_no_echo=False):
         updated_at = int(time.time() * 1000)
         updates = {}
-        if ultrasonic_distance is not None:
+        if ultrasonic_distance is not None or ultrasonic_no_echo:
+            unavailable_distance = SENSOR_SPECS["ultrasonic"].sentinel
+            distance = unavailable_distance if ultrasonic_no_echo else ultrasonic_distance
+            level_updated_at = updated_at if ultrasonic_no_echo or distance != unavailable_distance else 0
             updates.update({
-                "RASPI/VALUES/ULTRASONIC_SENSOR/CM_DISTANCE": ultrasonic_distance,
-                "RASPI/VALUES/ULTRASONIC_SENSOR/updatedAt": updated_at,
-                f"devices/{RESET_DEVICE_ID}/sensors/level/value": ultrasonic_distance,
+                "RASPI/VALUES/ULTRASONIC_SENSOR/CM_DISTANCE": distance,
+                "RASPI/VALUES/ULTRASONIC_SENSOR/updatedAt": level_updated_at,
+                f"devices/{RESET_DEVICE_ID}/sensors/level/value": distance,
                 f"devices/{RESET_DEVICE_ID}/sensors/level/unit": "cm",
                 f"devices/{RESET_DEVICE_ID}/sensors/level/sensorType": "ULTRASONIC_SENSOR",
-                f"devices/{RESET_DEVICE_ID}/sensors/level/updatedAt": updated_at
+                f"devices/{RESET_DEVICE_ID}/sensors/level/updatedAt": level_updated_at,
+                f"devices/{RESET_DEVICE_ID}/sensors/level/noEchoAt": updated_at if ultrasonic_no_echo else 0,
             })
         if air_quality is not None:
             updates.update({
@@ -451,8 +495,8 @@ BACK_THRESHOLD_CM = 35.0                  # back distance shown on the monitor
 # bridge requires only while the executor backs ([BACK:START]..[BACK:END]).
 BACK_DISTANCE_HOLDS_MOTION = False
 # FRONT_LEFT/FRONT_RIGHT stop the robot at 60 cm, counting only the returns in the lane the
-# body sweeps forward (body width + the front box's 10 cm each side; hallway_geometry
-# front_diagonal_lane_cm). Owner, 2026-11-21: "Person walking beside was not walking on it's
+# body sweeps forward (body width + the front box's 5 cm each side; hallway_geometry
+# front_lane_geometry). Owner, 2026-11-21: "Person walking beside was not walking on it's
 # pathway yet it still detects as obstacle problem ... if the person was not on its pathway
 # make still run". Counting the whole sector, the limit reached 12-25 cm beside the front
 # corners, where everyone passing in the owner's 1.85 m hallway walks, and a wall that near held
@@ -478,7 +522,6 @@ HWMON_GLOB = "/sys/class/hwmon/hwmon*"
 FIREBASE_RESET_POLL_S = 2.0
 FIREBASE_IDLE_POLL_S = 10.0
 LOAD_CELL_CHANGE_KG = 0.05
-LOAD_CELL_REFRESH_S = 30.0
 ALLOW_RUNTIME_SAFETY_DISABLE = True
 
 # Software LiDAR convention is 0 deg FRONT / 90 deg LEFT. Keep the physical
@@ -502,7 +545,7 @@ LIDAR_REFLECT_LEFT_RIGHT = _lidar_reflection in ("1", "true", "yes", "on")
 
 # Chassis outline relative to the LiDAR (hallway_geometry.py). Its boxes only add
 # STOP/SLOW evidence to the sector limits below, and its wall line fits supply the
-# WL/WR/H centering fields. Width 60 cm is the owner's figure; the LiDAR-to-edge
+# WL/WR/H centering fields. Width 44 cm is the owner's measurement; the LiDAR-to-edge
 # distances, LiDAR lateral offset and spin centre are unmeasured defaults.
 CHASSIS = geometry_from_environment(warn=logger.warning)
 # Long-baseline wall heading (hallway_geometry far fit, 2026-11-14). "0" keeps the
@@ -527,6 +570,13 @@ trip_progress = TripProgress()
 place_record = RoutePlace()
 # The phone's general status (owner, 2026-11-19): what the controllers say about their parts.
 part_tracker = part_status.PartTracker()
+_front_range_report = None  # last validated executor report and its monotonic receipt time
+_front_range_points = None  # the executor's look map (2026-12-04) and its receipt time
+_mirror_motion_hold = cloud_control.SettledText(cloud_control.HOLD_SETTLE_S)
+_front_range_map = FrontRangeMap()
+# Bin thresholds for the log and the phone: the executor's buzzer alarm and why a reached
+# threshold does not start the run (owner, 2026-11-25). Display only.
+bin_alerts = BinAlerts(pi_reason=lambda: automatic_run_blocker(), log=logger, zeros=ScaleZeros())
 ROUTE_STATES = ("OUTBOUND", "RETURNING", "REVERSING")
 try:
     STATION_WALL_MIN_GAP_CM = max(0.0, float(os.environ.get("GARBY_STATION_WALL_MIN_GAP_CM", "0")))
@@ -545,6 +595,42 @@ try:
         raise ValueError
 except ValueError:
     LEAVING_CONTACT_CM = 25.0
+
+
+def _env_seconds(name, default, maximum=3600.0):
+    """A non-negative number of seconds from the environment; the default when unusable."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %.0f s", name, raw, default)
+        return default
+    return min(value, maximum)
+
+
+# Start-up and power-pull evidence (2026-11-27, docs/startup-safety-2026-11-27.md). Log and
+# display only, except the waits named here: none of them grants motion.
+#  * Gas readings count toward the threshold GAS_WARMUP_S after the sensor board's port opens:
+#    its MQ heaters start cold at every Pi start and every USB power trip.
+#  * An automatic run waits AUTO_START_HOLD_S after the Pi starts or the executor reports
+#    [MCU READY] (a controller restart), so whoever switched GARBY on can step away first. The
+#    threshold alarm still sounds at once; a Go from the phone or the monitor is not held.
+#  * Phone requests other than the emergency stop wait for the network time (clock_state).
+GAS_WARMUP_SECONDS = _env_seconds("GARBY_GAS_WARMUP_S", GAS_WARMUP_S)
+AUTO_START_HOLD_S = _env_seconds("GARBY_AUTO_START_HOLD_S", 60.0)
+_auto_start_hold_from = time.monotonic()
+usb_trips = power_watch.UsbTripWatch(logger)
+clock_watch = clock_state.ClockWatch()
+network_time = clock_state.NetworkTimeGate(logger)
+run_record = RunRecord(log=logger)
+startup = startup_report.StartupChecklist(logger)
+# Firebase waits this long for the network time before trying with the clock it has: Google
+# refuses a key signed with a clock that is far off (invalid_grant, 2026-11-27 16:57).
+CLOUD_CLOCK_WAIT_S = 90.0
 _route_leg_logged = ""
 wall_heading_offset = WallHeadingOffset(
     mounting=(LIDAR_YAW_OFFSET_DEG, LIDAR_REFLECT_LEFT_RIGHT),
@@ -675,6 +761,9 @@ _SERIAL_LABEL_TO_KEY = {
     "MQ137": "mq137",
     "MQ135": "mq135",
 }
+_SENSOR_LINE_MAX_BYTES = 160
+# What the sensor board sends that cannot be used, or no longer sends (log and parts list).
+sensor_lines = SensorLineMonitor(_SERIAL_LABEL_TO_KEY)
 
 _SENSOR_FIREBASE_KEYS = {
     "ultrasonic": "ultrasonic_distance",
@@ -694,8 +783,24 @@ def _queue_sensor_batch(batch):
     if not batch or not firebase:
         return False
     kwargs = {_SENSOR_FIREBASE_KEYS[key]: value for key, value in batch.items()}
+    if "ultrasonic" in batch and batch["ultrasonic"] is None:
+        kwargs["ultrasonic_no_echo"] = True
     firebase.update_raspi_sensors(**kwargs)
     return True
+
+
+def note_bin_thresholds(now):
+    """Log bin level and gas thresholds as this Pi judges them, with or without a robot link."""
+    evidence = sensor_tracker.disposal_evidence(now)
+    values = sensor_tracker.latest_for_transport(now=now)
+    distance = values.get("ultrasonic")
+    bin_alerts.note_sensor(
+        "BIN", evidence.bin_qualified,
+        "no usable echo" if distance is None or distance <= 0
+        else f"{distance:.1f} cm to the trash, threshold {BIN_FULL_CM:.0f} cm")
+    bin_alerts.note_sensor("GAS", evidence.gas_qualified, ", ".join(
+        f"{label} {'none' if values.get(key) is None else values[key]}"
+        for label, key in (("MQ4", "mq4"), ("MQ137", "mq137"), ("MQ135", "mq135"))))
 
 
 def receiveSerial(stop_event):
@@ -709,6 +814,10 @@ def receiveSerial(stop_event):
     )
     pending_firebase = {}
     last_protocol_line = 0.0
+    partial_line = b""
+    partial_at = None
+    discard_line = False
+    gas_warming = False
 
     while not stop_event.is_set():
         if ser is None:
@@ -727,7 +836,14 @@ def receiveSerial(stop_event):
                 except Exception:
                     pass
                 reconnect_backoff.reset()
+                sensor_lines.reset()
                 logger.info("Opened sensor serial %s at %d baud.", port, SERIAL_BAUD)
+                # Its gas heaters may have just been powered (Pi start, USB power trip).
+                sensor_tracker.link_opened(time.monotonic(), GAS_WARMUP_SECONDS)
+                gas_warming = GAS_WARMUP_SECONDS > 0
+                if gas_warming:
+                    logger.info("Gas readings count toward the gas threshold after a %.0f s heater "
+                                "warm-up (MQ sensors read high while cold).", GAS_WARMUP_SECONDS)
             except Exception as exc:
                 ser = None
                 sensor_serial_connected.clear()
@@ -742,24 +858,44 @@ def receiveSerial(stop_event):
                 continue
 
         try:
-            raw = ser.readline()
+            raw = ser.readline(_SENSOR_LINE_MAX_BYTES + 1)
             now = time.monotonic()
             if raw:
-                line = raw[:160].decode("utf-8", errors="replace").strip()
+                # pySerial may return a partial line on timeout. Wait for LF so
+                # a prefix such as ULTRASONIC:9 cannot count as a bin echo.
+                line_at = now if partial_at is None else partial_at
+                if (len(partial_line) + len(raw) > _SENSOR_LINE_MAX_BYTES
+                        or now - line_at > SENSOR_OFFLINE_DB_DELAY_S):
+                    discard_line = True
+                if raw.endswith(b"\n"):
+                    raw = b"" if discard_line else partial_line + raw
+                    partial_line, partial_at, discard_line = b"", None, False
+                else:
+                    if not discard_line:
+                        partial_line += raw
+                    partial_at = line_at
+                    raw = b""
+            if raw:
+                line = raw.decode("utf-8", errors="replace").strip()
                 label, separator, raw_value = line.partition(":")
                 key = _SERIAL_LABEL_TO_KEY.get(label.strip().upper()) if separator else None
+                usable = False
                 if key is not None:
-                    # Ignore corrupted numeric text without converting a single
-                    # bad UART byte into an outage. Explicit -1/999 and numeric
-                    # out-of-range values do represent unavailable hardware.
+                    # A bad numeric line interrupts qualification and leaves the display
+                    # available until its normal liveness timeout.
                     try:
                         numeric_value = float(raw_value.strip())
                     except ValueError:
                         numeric_value = None
                     if numeric_value is not None and math.isfinite(numeric_value):
-                        is_valid = sensor_tracker.ingest(key, numeric_value, now=now)
-                        last_protocol_line = now
+                        is_valid = sensor_tracker.ingest(key, numeric_value, now=line_at)
+                        # The bin's 999 is a report too: the sensor answered without an echo.
+                        usable = is_valid or (key == "ultrasonic"
+                                              and numeric_value == SENSOR_SPECS[key].sentinel)
+                        last_protocol_line = line_at
                         sensor_serial_connected.set()
+                        if usable:
+                            startup.ready("sensors", str(getattr(ser, "port", "") or ""))
                         if is_valid:
                             value = SENSOR_SPECS[key].normalize(numeric_value)
                             if key == "ultrasonic":
@@ -770,7 +906,18 @@ def receiveSerial(stop_event):
                                 mq137 = value
                             elif key == "mq135":
                                 mq135 = value
+                    else:
+                        sensor_tracker.interrupt_disposal(key)
+                problem = sensor_lines.line(line, key, usable, line_at)
+                if problem:
+                    logger.log(logging.INFO if key is None else logging.WARNING, "%s", problem)
 
+            for message in sensor_lines.missing(now):
+                logger.warning("%s", message)
+            if gas_warming and sensor_tracker.gas_warmup_left(now) <= 0:
+                gas_warming = False
+                logger.info("Gas sensors warmed up: gas readings count toward the gas threshold now.")
+            note_bin_thresholds(now)
             if last_protocol_line and now - last_protocol_line >= SENSOR_OFFLINE_DB_DELAY_S:
                 sensor_serial_connected.clear()
 
@@ -791,6 +938,7 @@ def receiveSerial(stop_event):
             except Exception:
                 pass
             ser = None
+            partial_line, partial_at, discard_line = b"", None, False
             stop_event.wait(reconnect_backoff.next_delay())
         except Exception as exc:
             # An unexpected parser bug must not create a tight crash/restart loop.
@@ -865,7 +1013,7 @@ def collect_health_status():
         cpu_temperature_c=cpu_temp,
         throttled_flags=throttled_flags,
         ble_connected=ble_connected.is_set(),
-        lidar_healthy=lidar_healthy.is_set(),
+        lidar_healthy=lidar_streaming.is_set(),  # a blind direction is not a dead LiDAR
         sensor_serial_connected=sensor_serial_connected.is_set(),
     )
 
@@ -878,7 +1026,7 @@ def collect_notice_health():
         SENSOR_SPECS[key].normalize(readings.get(key)) is not None for key in SENSOR_SPECS)
     return {
         "cloud": firebase.cloud_health() if firebase else None,
-        "lidar": lidar_healthy.is_set(),
+        "lidar": lidar_streaming.is_set(),  # a blind direction must not text "LiDAR down"
         "sensors": sensors_valid,
         "cpu_temperature_c": _read_cpu_temperature_c(),
         "throttled_flags": _read_throttled_flags(),
@@ -907,12 +1055,26 @@ def _health_text(status):
             f"CPU {status.get('cpuTemperatureC', 'unknown')} C")
 
 
-def _health_log_text(status):
+def _health_log_text(status, voltage=None):
     """The minute line (pi_health_log): clock, fan, load and input voltage read only now."""
-    return pi_health_log.health_line(
+    text = pi_health_log.health_line(
         status.get("cpuTemperatureC"), pi_health_log.cpu_frequency_mhz(),
         pi_health_log.fan_rpm(HWMON_GLOB), pi_health_log.load_average(),
-        pi_health_log.input_voltage_v(VCIO_DEVICE), describe_throttle_flags(status.get("throttledFlags")))
+        voltage, describe_throttle_flags(status.get("throttledFlags")))
+    # 2026-11-27: the USB power trips of Nov 23-27 were only in the kernel journal.
+    return text + (f", USB power trips since start: {usb_trips.trips}" if usb_trips.trips else "")
+
+
+def _service_startup_evidence():
+    """Every health poll (5 s): USB power trips, clock steps, network time, the start-up list."""
+    usb_trips.poll()
+    for step in clock_watch.take_unreported():
+        logger.info("The system clock was set %s (by a time server: the Pi has no clock "
+                    "battery). Log times before this line are off by that much; motion checks "
+                    "use their own clock and are not affected.", clock_state.describe_step(step))
+    if network_time.is_set():
+        startup.ready("clock")
+    startup.poll()
 
 
 def raspi_heartbeat_loop(stop_event):
@@ -929,21 +1091,31 @@ def raspi_heartbeat_loop(stop_event):
     last_cloud_beat = None
     while not stop_event.is_set():
         try:
+            _service_startup_evidence()
+        except Exception:
+            logger.exception("Start-up evidence check failed")
+        try:
             status = collect_health_status()
             latest_pi_health = status
             decision = policy.update(time.monotonic(), status.get("cpuTemperatureC"),
                                      status.get("throttledFlags"))
             if decision is not None:
                 warning, reason = decision
+                voltage = pi_health_log.input_voltage_v(VCIO_DEVICE)
                 logger.log(logging.WARNING if warning else logging.INFO, "%s: %s", reason,
-                           _health_log_text(status))
+                           _health_log_text(status, voltage))
+                # What the next start reports if this run ends without its shutdown.
+                run_record.alive(inputV=voltage,
+                                 throttling=describe_throttle_flags(status.get("throttledFlags")),
+                                 usbTrips=usb_trips.trips or None, robot=_robot_state)
             now = time.monotonic()
             if firebase and (last_cloud_beat is None
                              or now - last_cloud_beat >= RASPI_HEARTBEAT_PERIOD_S):
                 firebase.update_raspi_heartbeat(status)
                 last_cloud_beat = now
         except Exception as e:
-            logger.error(f"RasPi heartbeat update failed: {e}")
+            if not cloud_unreachable(e):
+                logger.error(f"RasPi heartbeat update failed: {e}")
         stop_event.wait(RASPI_HEALTH_POLL_S)
     logger.info("RasPi heartbeat updater stopped.")
 
@@ -961,6 +1133,21 @@ def firebase_connection_loop(stop_event):
         60.0,
         jitter=lambda delay: delay * random.uniform(0.9, 1.1),
     )
+    # 2026-11-27: started at boot, before a time server had set the clock, the key was
+    # refused ("invalid_grant ... iat and exp") and the phone bridge logged ERROR tracebacks.
+    # The robot does not wait for the cloud; only the cloud connection waits, at most this long.
+    waited_from = time.monotonic()
+    if network_time.must_wait():
+        logger.info("The cloud connection waits for the network time (up to %.0f s): the Pi has "
+                    "no clock battery, and the cloud refuses a key signed with a wrong clock.",
+                    CLOUD_CLOCK_WAIT_S)
+        while (not stop_event.is_set() and network_time.must_wait()
+               and time.monotonic() - waited_from < CLOUD_CLOCK_WAIT_S):
+            stop_event.wait(1.0)
+        if not stop_event.is_set() and network_time.must_wait():
+            logger.warning("The network time is still not set after %.0f s; connecting to the "
+                           "cloud with the Pi's own clock. If it is far off, the cloud refuses "
+                           "the key until a time server answers.", CLOUD_CLOCK_WAIT_S)
     while not stop_event.is_set() and firebase is None:
         try:
             manager = FirebaseManager()
@@ -983,10 +1170,12 @@ def firebase_connection_loop(stop_event):
                 # poller will retry without restarting the safety bridge.
                 logger.warning("Firebase initial read unavailable: %s", exc)
             logger.info("Firebase bridge initialized.")
+            startup.ready("cloud")
             break
         except Exception as exc:
             delay = backoff.next_delay()
-            logger.error("Firebase initialization failed (%s); retry in %.1f s", exc, delay)
+            logger.log(logging.WARNING if cloud_unreachable(exc) else logging.ERROR,
+                       "Firebase initialization failed (%s); retry in %.1f s", exc, delay)
             stop_event.wait(delay)
 
     # This thread otherwise idles after SDK initialization. Retry a failed first
@@ -1035,6 +1224,12 @@ def firebase_reset_command_loop(stop_event):
             should_send = status in ("pending", "ack")
             if should_send:
                 wait_s = FIREBASE_RESET_POLL_S
+            if (should_send and requested_at != in_flight_requested_at
+                    and requested_at != completed_requested_at and network_time.held()):
+                # Its age cannot be judged before the clock is set (clock_state, 2026-11-27):
+                # a Return tapped while GARBY was off must not start it minutes later.
+                stop_event.wait(FIREBASE_RESET_POLL_S)
+                continue
             now_ms = int(time.time() * 1000)
             if should_send and requested_at <= 0:
                 if requested_at != completed_requested_at:
@@ -1138,7 +1333,8 @@ def firebase_reset_command_loop(stop_event):
                 completed_requested_at = in_flight_requested_at
                 in_flight_requested_at = 0
         except Exception as e:
-            logger.error(f"Firebase reset bridge error: {e}")
+            if not cloud_unreachable(e):
+                logger.error(f"Firebase reset bridge error: {e}")
             wait_s = poll_backoff.next_delay()
 
         stop_event.wait(wait_s)
@@ -1151,6 +1347,88 @@ def manual_disposal_available():
     return (0 <= age <= READY_MAX_AGE_S and not operator_control.blocks_motion()
             and manual_start.status(ble_connected.is_set())["enabled"]
             and current_route_offer().can_go)
+
+
+# Setting the place to Base by hand also arms the executor's automatic run again after a
+# Developer test or a reverse run (ARM=1 in the SENSOR frame, for this long).
+AUTO_ARM_S = 5.0
+_auto_arm_until = float("-inf")
+
+
+def automatic_run_blocker(ignore_stop=False):
+    """Why the Pi offers no automatic run now, in plain words; "" when it does. ignore_stop:
+    the same were the emergency stop released (release_stop_for_threshold); the controllers
+    then show readiness by [SYSTEM READY], since [DISPOSAL READY:1] waits for the release."""
+    connected = ble_connected.is_set()
+    if app_shutting_down.is_set():
+        return "The robot software is stopping."
+    offer = current_route_offer(ignore_stop=ignore_stop)
+    if not offer.can_go:
+        return offer.go_blocked
+    if place_record.bin_to_empty:
+        return WAIT_TEXT["SENT_BACK"]
+    if operator_control.status(connected)["pending"]:
+        return "Another command is still being confirmed."
+    if not (manual_start.status(connected)["enabled"] if ignore_stop else manual_disposal_available()):
+        return "Waiting for the controllers to report ready."
+    if automatic_run_hold_left() > 0:
+        # 2026-11-27: right after power-on someone is usually beside GARBY, and leaving its spot
+        # only moving objects or something within 25 cm hold it. The alarm still sounds.
+        return (f"GARBY has just started: an automatic run waits {AUTO_START_HOLD_S:.0f} s after "
+                "start-up, so whoever switched it on can step away.")
+    return ""
+
+
+# A reached threshold releases an emergency stop that was on before it (owner, 2026-12-03:
+# "bypass release stop if the gas, bin distance, and loadcell reached its threshold"). The
+# executor names the stop only when nothing else of its own holds the run, and the run then
+# follows the usual alarm warning and every motion gate. A stop pressed after the alarm began
+# is the operator's answer to it: it stays on until that alarm ends.
+_operator_estop_at = float("-inf")
+
+
+def release_stop_for_threshold():
+    """Release the stop for a threshold's run when nothing else holds it. True if requested."""
+    since = bin_alerts.stop_holds_alarm_since()
+    if since is None or _operator_estop_at >= since or automatic_run_blocker(ignore_stop=True):
+        return False
+    if not operator_control.status(ble_connected.is_set())["can_release"]:
+        return False
+    return _request_operator_packet("RELEASE", "threshold alarm") is not None
+
+
+def automatic_run_hold_left(now=None):
+    """Seconds an automatic run still waits after the Pi or the executor started; 0 when none."""
+    now = time.monotonic() if now is None else now
+    return max(0.0, _auto_start_hold_from + AUTO_START_HOLD_S - now)
+
+
+_bin_emptied_since = None
+
+
+def _note_bin_emptied(evidence, now):
+    """The bin was emptied once it reads below every threshold for DISPOSAL_HOLD_S; no reading at
+    all is not that. Then thresholds may start a run again (place_record.bin_to_empty)."""
+    global _bin_emptied_since
+    if (evidence.bin_distance is None or evidence.bin_distance <= BIN_FULL_CM
+            or evidence.gas_alert or bin_alerts.mirror()["alarm"]):
+        _bin_emptied_since = None
+    elif _bin_emptied_since is None:
+        _bin_emptied_since = now
+    elif now - _bin_emptied_since >= DISPOSAL_HOLD_S:
+        place_record.on_bin_emptied()
+
+
+def _automatic_disposal_packet():
+    """Build the threshold frame at GATT write time, including the two qualification flags."""
+    now = time.monotonic()
+    evidence = sensor_tracker.disposal_evidence(now)
+    _note_bin_emptied(evidence, now)
+    echo = "999" if evidence.bin_distance is None else f"{evidence.bin_distance:.2f}"
+    gas = "|GAS=1" if evidence.gas_alert else ""
+    arm = "|ARM=1" if now < _auto_arm_until else ""
+    auto = "0" if automatic_run_blocker() else "1"
+    return f"SENSOR:US={echo}|AUTO={auto}{gas}{arm}|Q={int(evidence.bin_qualified)}{int(evidence.gas_qualified)}"
 
 
 def disposal_unavailable_reason():
@@ -1178,12 +1456,13 @@ def firebase_disposal_command_loop(stop_event):
         try:
             if firebase:
                 relay.poll(firebase, RESET_DEVICE_ID, ble_connected.is_set(),
-                           operator_control.blocks_motion())
+                           operator_control.blocks_motion(), hold=network_time.held())
                 backoff.reset()
             else:
                 wait_s = FIREBASE_IDLE_POLL_S
-        except Exception:
-            logger.exception("Manual disposal cloud relay unavailable")
+        except Exception as exc:
+            if not cloud_unreachable(exc):
+                logger.exception("Manual disposal cloud relay unavailable")
             wait_s = backoff.next_delay()
         stop_event.wait(wait_s)
 
@@ -1240,20 +1519,9 @@ def on_demand_status_responder(lidar_node, stop_event):
                 continue
             last_sensor_send = now
 
-            with sensor_readings_lock:
-                readings = dict(latest_sensor_readings)
-
-            us      = readings.get("ultrasonic")
-            mq4_v   = readings.get("mq4")
-            mq137_v = readings.get("mq137")
-            mq135_v = readings.get("mq135")
-            us_str    = f"{us:.1f}"  if us      is not None else "999"
-            mq4_str   = str(mq4_v)   if mq4_v   is not None else "-1"
-            mq137_str = str(mq137_v) if mq137_v is not None else "-1"
-            mq135_str = str(mq135_v) if mq135_v is not None else "-1"
-            sensor_msg = (f"SENSOR:US={us_str}|MQ4={mq4_str}"
-                          f"|MQ137={mq137_str}|MQ135={mq135_str}")
-            ble_send_queue.put_nowait(sensor_msg)
+            # Coalesce the poll. Build the offer at the GATT write so a queued
+            # snapshot cannot outlive its sensor evidence or Base eligibility.
+            ble_send_queue.put_nowait("SENSOR:")
         except Exception:
             # Missing packets become STOP at the bridge, so continuing is fail-closed.
             if last_status_send - last_error_log >= 5.0:
@@ -1272,7 +1540,7 @@ def on_demand_status_responder(lidar_node, stop_event):
 # a new monitor and changes nothing.
 _route_check_pending = True      # until the first known state of this Pi process
 _operator_pause_reason = ""
-_OPERATOR_CHOICE = "Choose Continue run, Reverse to start, or Release stop (Controls tab)."
+_OPERATOR_CHOICE = "Choose Continue run, Reverse to start, or Release stop."
 
 
 def pause_route_for_operator(reason):
@@ -1303,6 +1571,7 @@ def publish_robot_state(state: str):
         _disposal_ready_at = None
         operator_control.disconnect()
         developer_tests.disconnect()
+        bin_alerts.disconnect()
         station_mode.invalidate()  # no controller state: back on the ordinary rules
     else:
         operator_control.note_state(state)
@@ -1330,14 +1599,14 @@ def publish_robot_state(state: str):
     publish_disposal_availability()
 
 
-def current_route_offer(place_check=True):
+def current_route_offer(place_check=True, ignore_stop=False):
     """Which route may start from the remembered place now (route_policy.py, owner
     2026-11-19 evening). Display and request gating only: it never grants motion."""
     connected = ble_connected.is_set()
     busy = developer_tests.busy() or manual_start.status(connected)["pending"]
     return route_policy.route_offer(place_record.point, _robot_state, connected=connected,
-                                    stopped=operator_control.blocks_motion(), busy=busy,
-                                    place_check=place_check)
+                                    stopped=operator_control.blocks_motion() and not ignore_stop,
+                                    busy=busy, place_check=place_check)
 
 
 def request_manual_start(place_check=True):
@@ -1386,9 +1655,10 @@ def safety_checks_changed():
 
 
 def _request_operator_packet(action, source="monitor"):
-    global _operator_pause_reason
+    global _operator_pause_reason, _operator_estop_at
     _operator_pause_reason = ""  # the operator's own action: no Pi-made reason stands
     if action == "ESTOP":
+        _operator_estop_at = time.monotonic()
         developer_tests.stopped_by_emergency()
     elif developer_tests.busy():
         return None
@@ -1465,12 +1735,15 @@ DEV_RETURN_OUTCOMES = {
 
 def set_route_place_by_hand(point, source="the phone"):
     """The Developer's "GARBY is at ..." (owner, 2026-11-19 evening). (taken, plain reason)."""
+    global _auto_arm_until
     offer = current_route_offer()
     if not offer.can_set_place:
         return False, offer.set_place_blocked
     if not place_record.set_by_operator(point):
         return False, "That is not a place GARBY parks at."
     logger.warning("Route place set by hand to %s (from %s)", route_policy.PLACE_NAMES[point], source)
+    if point == "POINT_A":
+        _auto_arm_until = time.monotonic() + AUTO_ARM_S
     if firebase:
         firebase.update_route_place()
     publish_disposal_availability()
@@ -1616,8 +1889,8 @@ _DEVELOPER_STATE_BLOCKS = {
     "OUTBOUND": "A route is running. Wait for it to finish first.",
     "RETURNING": "GARBY is returning. Wait for it to finish first.",
     "REVERSING": "GARBY is reversing to its start. Wait for it to finish first.",
-    "AT_DESTINATION": "GARBY is parked at the destination. Send it back first (Controls tab).",
-    "FAULT": "Route fault. Press Reset on the Controls tab first.",
+    "AT_DESTINATION": "GARBY is parked at the destination. Send it back first.",
+    "FAULT": "Route fault. Press the emergency stop, then Release stop.",
     "TESTING": "The last test is still finishing…",
 }
 
@@ -1628,7 +1901,7 @@ def developer_test_blocker():
     if not connected:
         return "Robot not connected. Wait for the Bluetooth link."
     if operator_control.blocks_motion():
-        return "Emergency stop is on. Release it on the Controls tab first."
+        return "Emergency stop is on. Release it first."
     if _robot_state != "IDLE":
         return _DEVELOPER_STATE_BLOCKS.get(_robot_state, f"The robot is busy ({_robot_state}).")
     if manual_start.status(connected)["pending"]:
@@ -1731,6 +2004,22 @@ def release_hold():
     return developer_test_status()
 
 
+def current_front_range():
+    report = _front_range_report
+    if report is None or not ble_connected.is_set():
+        return None
+    received_at, sample = report
+    now = time.monotonic()
+    age = now - received_at
+    if not 0 <= age <= cloud_control.TOF_REPORT_MAX_AGE_S:
+        return None
+    result = {**sample, "ageMs": int(age * 1000), "frontCm": CHASSIS.front_cm}
+    points = _front_range_points
+    if points is not None and points[1] and 0 <= now - points[0] <= cloud_control.TOF_REPORT_MAX_AGE_S:
+        result["o"] = points[1]  # display only: what the executor's look mapped
+    return result
+
+
 def build_operator_mirror():
     node = _lidar_node_ref
     people = objects = 0
@@ -1741,30 +2030,42 @@ def build_operator_mirror():
     pause = read_operator_pause()
     if pause:
         status["message"] = pause  # the phone shows why the Pi stopped the route
+    elif not status["pending"]:
+        # ... and why a reached bin threshold has not started the run.
+        status["message"] = bin_alerts.message() or status["message"]
     point, changed_ms, _arrival = place_record.snapshot()
     robot_state = _robot_state
     leg = station_mode.leg()
     route = current_route_offer().mirror(place_source=place_record.source(), place_at=changed_ms)
+    front_range = current_front_range()
     return cloud_control.operator_mirror(
         status, robot_state=robot_state,
         front_read_only=front_disabled.is_set(), back_read_only=back_disabled.is_set(),
         side_read_only=side_disabled.is_set(), developer=developer_test_status(),
         read_only_allowed=ALLOW_RUNTIME_SAFETY_DISABLE,
-        motion_hold=current_motion_hold() if robot_state in ROUTE_STATES else "",
+        motion_hold=_mirror_motion_hold.show(
+            current_motion_hold() if robot_state in ROUTE_STATES else "", time.monotonic()),
         zones=zones, route_leg=leg.describe() if robot_state in ROUTE_STATES else "",
-        people=people, objects=objects, launcher=dict(_launcher_info), parts=current_parts(),
-        route=route, trip=trip_progress.mirror(
+        people=people, objects=objects, parts=current_parts(),
+        launcher={**_launcher_info, "boards": startup.firmware()},
+        front_range_state=front_range["state"] if front_range is not None else None,
+        automation=bin_alerts.mirror(), route=route, trip=trip_progress.mirror(
             leg, robot_state, connected=status["connected"], in_transit=point == "IN_TRANSIT"))
 
 
 def current_parts():
-    """The Activity tab's general status (owner, 2026-11-19): RasPi and MCU parts, display only."""
+    """The phone's Status tab (owner, 2026-11-19): RasPi and MCU parts, display only."""
     with sensor_readings_lock:
         readings = dict(latest_sensor_readings)
+    now = time.monotonic()
+    problems = {key: sensor_lines.problem(key, now) for key in SENSOR_SPECS}
+    node = _lidar_node_ref
+    blind, scanned = node.blind_sides(now) if node is not None else ((), False)
     return {
-        "pi": {"lidar": part_status.lidar_part(lidar_healthy.is_set(), lidar_driver_status.snapshot()),
+        "pi": {"lidar": part_status.lidar_part(lidar_streaming.is_set(), lidar_driver_status.snapshot(),
+                                               blind, scanned),
                "sensors": part_status.sensor_board_part(sensor_serial_connected.is_set(), readings,
-                                                        SENSOR_SPECS)},
+                                                        SENSOR_SPECS, problems)},
         "mcu": part_tracker.mcu_parts(ble_connected.is_set()),
     }
 
@@ -1782,8 +2083,10 @@ def _write_status_file(mirror):
         temporary = f"{path}.{os.getpid()}.tmp"
         with open(temporary, "w", encoding="utf-8") as handle:
             json.dump({**mirror, "pid": os.getpid(), "bleConnected": ble_connected.is_set(),
-                       "lidarHealthy": lidar_healthy.is_set(),
-                       "cloud": (firebase.cloud_health()["state"] if firebase else "Unavailable")},
+                       "lidarHealthy": lidar_streaming.is_set(),
+                       "cloud": (firebase.cloud_health()["state"] if firebase else "Unavailable"),
+                       # What each board reported (2026-11-27): was it flashed?
+                       "firmware": {"Pi": PI_SOFTWARE_ID, **startup.firmware()}},
                       handle)
         os.replace(temporary, path)
     except OSError:
@@ -1791,10 +2094,11 @@ def _write_status_file(mirror):
 
 
 def cloud_pi_power(action):
-    """Shut down or reboot the Pi alone, from the phone's Danger tab (owner, 2026-11-18).
+    """Shut down or reboot the Pi alone, from the phone (owner, 2026-11-18).
 
     (accepted, reason, then): ``then`` starts ``sudo systemctl poweroff|reboot`` a moment
-    after the phone has been answered. The emergency stop is latched before and stays so."""
+    after the phone has been answered. A latched emergency stop stays latched; a GARBY that
+    stands parked needs none (owner, 2026-11-25) and is as it was after the restart."""
     verb, word = pi_power.VERBS[action], pi_power.WORDS[action]
     if not pi_power.permitted(verb):
         logger.warning("Pi %s from the phone refused: sudo does not allow systemctl %s "
@@ -1804,7 +2108,9 @@ def cloud_pi_power(action):
     if not accepted:
         logger.info("Pi %s from the phone refused: %s", word, reason)
         return False, reason, None
-    logger.warning("Pi %s requested from the phone; the emergency stop stays latched", word)
+    logger.warning("Pi %s requested from the phone; %s", word,
+                   "the emergency stop stays latched" if operator_control.local_stop
+                   else "GARBY stands parked, no emergency stop needed")
     publish_disposal_availability()
     _status_requested.set()
 
@@ -1822,7 +2128,8 @@ def _pi_power_after_reply(verb, word):
     try:
         pi_power.power(verb)
     except Exception as exc:
-        logger.error("Pi %s failed; emergency stop remains latched: %s", word, exc)
+        logger.error("Pi %s failed%s: %s", word,
+                     "; emergency stop remains latched" if operator_control.local_stop else "", exc)
         operator_control.pi_power_result(str(exc))
     else:
         logger.warning("Pi %s started (sudo systemctl %s)", word, verb)
@@ -1838,7 +2145,7 @@ def firebase_control_loop(stop_event):
     logs = cloud_control.LogPublisher(log_buffer.since) if log_buffer is not None else None
     last_poll = last_mirror_at = last_file_at = last_error_log = float("-inf")
     last_mirror = None
-    lease = log_lease = None
+    lease = log_lease = sweep_lease = None
     phone_holding = False
     logger.info("Phone control bridge started.")
     while not stop_event.is_set():
@@ -1856,7 +2163,8 @@ def firebase_control_loop(stop_event):
                     commands = manager.get_commands(RESET_DEVICE_ID)
                     commands = commands if isinstance(commands, dict) else {}
                     operator = commands.get("operator")
-                    relay.poll(manager, RESET_DEVICE_ID, operator)
+                    # The emergency stop is never held; other requests wait for the clock.
+                    relay.poll(manager, RESET_DEVICE_ID, operator, hold=network_time.held())
                     stopping = (isinstance(operator, dict) and operator.get("status") in ("pending", "claimed")
                                 and operator.get("action") in ("ESTOP", "DEV_CANCEL", "DEV_HOLD_STOP"))
                     phone_holding = developer_tests.update_phone_hold(
@@ -1865,6 +2173,7 @@ def firebase_control_loop(stop_event):
                         and _robot_state in ("IDLE", "TESTING"))
                     lease = commands.get("map")
                     log_lease = commands.get("logs")
+                    sweep_lease = commands.get("frontRangeMap")
                     mirror = build_operator_mirror()
                 if (cloud_control.mirror_changed(last_mirror, mirror)
                         or now - last_mirror_at >= cloud_control.STATUS_REFRESH_S):
@@ -1873,6 +2182,13 @@ def firebase_control_loop(stop_event):
                 node = _lidar_node_ref
                 hot = bool(latest_pi_health.get("thermalWarning")) or (
                     (latest_pi_health.get("cpuTemperatureC") or 0) >= 75.0)
+                keep, sweep_frame = _front_range_map.poll(
+                    sweep_lease, enabled=_front_range_map_allowed() and not network_time.held(),
+                    now_ms=int(time.time() * 1000), now=time.monotonic(), hot=hot)
+                if keep is not None:
+                    ble_send_queue.put_nowait(keep[0], expires_at=keep[1])
+                if sweep_frame is not None:
+                    manager.update_front_range_map(RESET_DEVICE_ID, sweep_frame)
                 if (node is not None and cloud_control.lease_fresh(lease, int(time.time() * 1000))
                         and publisher.due(hot, now)):
                     frame = node.cloud_map_frame(publisher.seq)
@@ -1883,12 +2199,13 @@ def firebase_control_loop(stop_event):
                         cloud_control.lease_fresh(log_lease, int(time.time() * 1000)), now)
                     if paths:
                         manager.update_logs(RESET_DEVICE_ID, paths)
-        except Exception:
-            if now - last_error_log >= 30.0:
+        except Exception as exc:
+            if not cloud_unreachable(exc) and now - last_error_log >= 30.0:
                 last_error_log = now
                 logger.exception("Phone control bridge unavailable; retrying")
         stop_event.wait(0.25)
     developer_tests.update_phone_hold(None, False, False)
+    _front_range_map.reset()
     logger.info("Phone control bridge stopped.")
 
 
@@ -1909,11 +2226,57 @@ def _reboot_after_controller_ack():
 _last_run_saved = ""
 
 
+def _front_range_map_allowed():
+    """The Developer sweep: only while the confirmed emergency stop holds GARBY idle (owner,
+    2026-12-03: "Release stop means garby were ready to run")."""
+    if not ble_connected.is_set() or _robot_state != "IDLE":
+        return False
+    status = operator_control.status(connected=True)
+    return (status["can_configure"] and status["emergency_stopped"] is True
+            and status["ultrasonic_enabled"] is True)
+
+
 def ble_notify_handler(msg: str):
     global _last_load_cell_value, _last_load_cell_publish, _motion_hold, _disposal_ready_at
-    global _route_leg_logged, _last_run_saved
+    global _route_leg_logged, _last_run_saved, _auto_start_hold_from, _front_range_report
+    global _front_range_points
     stripped = msg.strip()
+    if stripped.startswith("[TR:"):
+        if _front_range_map_allowed():
+            _front_range_map.observe(stripped, time.monotonic())
+        return
+    if stripped.startswith("[TOFM:"):
+        points = cloud_control.decode_front_range_map(stripped)
+        if points is not None and ble_connected.is_set():
+            _front_range_points = (time.monotonic(), points)
+        return
+    if stripped.startswith("[TOF:"):
+        sample = cloud_control.decode_front_range(stripped)
+        if sample is not None and ble_connected.is_set():
+            _front_range_report = (time.monotonic(), sample)
+        return
+    if stripped.startswith("[TOF LOST:"):
+        logger.warning("%s", stripped)
+        return
+    if stripped == "[TOF READY]" or stripped.startswith("[TOF MAP:"):
+        logger.info("%s", stripped)
+        return
+    if stripped in ("[MCU READY]", "CONNECTED..."):
+        _front_range_report = _front_range_points = None
+        _front_range_map.reset()
     part_tracker.observe(stripped)  # display only; it never consumes a line
+    # Start-up evidence (2026-11-27): firmware IDs, restarts after a brownout or a crash,
+    # and when each controller part became ready. Display and log only.
+    if startup.observe(stripped):
+        return  # the executor's [EXECUTOR BOOT:..] line, logged in plain words
+    if stripped == "[MCU READY]":
+        # A controller (re)start: an automatic run waits again (AUTO_START_HOLD_S).
+        _auto_start_hold_from = time.monotonic()
+    elif stripped == "[SYSTEM READY]":
+        startup.controller_line()
+        startup.ready("controllers")
+    elif stripped.startswith("[BRIDGE MPU VALID"):
+        startup.ready("heading")
     if developer_tests.receive(stripped):
         if stripped.startswith(("[TEST ACK:", "[TEST DONE:", "[TEST FAILED:", "[TEST RESULT:")):
             logger.info("%s", stripped)
@@ -1942,6 +2305,9 @@ def ble_notify_handler(msg: str):
             _route_leg_logged = described
             logger.info("Route step: %s", described or "none (route ended)")
         return
+    if bin_alerts.observe(stripped):
+        release_stop_for_threshold()
+        return  # logged in plain words; the raw line is not for the window
     # Status polls drive control but carry no useful GUI log information.
     # Excluding them also leaves room for fault and route notifications.
     if stripped not in (REQUEST_TOKEN, "[SYSTEM READY]"):
@@ -1949,12 +2315,14 @@ def ble_notify_handler(msg: str):
             ble_recv_queue.put_nowait(msg)
         except queue.Full:
             pass
-    if stripped.startswith(("[BRIDGE ", "[HEADING ", "[HEADING:START", "[ROUTE ",
-                            "[REVERSE COMPLETE", "[PARK ")):
+    if stripped.startswith(("[BRIDGE ", "[HEADING ", "[HEADING:START", "[ROUTE ", "[AUTO DISPOSAL:",
+                            "[REVERSE COMPLETE", "[PARK ", "[TOF LOOK ", "[TOF LAG ", "[TOF SEES ")):
         # Firmware ID, reset cause and link timing separate a supply problem from
         # a radio drop. Headless mode would otherwise discard them with the GUI queue.
         # [HEADING ...] lines are the executor's turn, straight and wall-fusion
-        # reports: the evidence a floor run leaves for tuning.
+        # reports: the evidence a floor run leaves for tuning. [TOF LOOK ...] is
+        # what each ToF look decided (2026-12-05), [TOF LAG ...] the servo lag it
+        # learned, [TOF SEES ...] the Developer sweep's nearest return and its light.
         logger.info("%s", stripped)
         if stripped == "[REVERSE COMPLETE]":
             if place_record.on_reverse_complete() and firebase:
@@ -1991,7 +2359,12 @@ def ble_notify_handler(msg: str):
             "STOP:CLEARING": "Confirming clearance", "STOP:LINK": "BLE link unavailable",
             "CONFIRMING_CLEARANCE": "Confirming clearance",
             "STOP:MCU_LINK": "Controller UART unavailable", "STOP:PROTOCOL": "Invalid path data",
-            "STOP:SEQUENCE": "Path sequence error", "LOCAL_OBSTACLE": "Local sonar obstacle",
+            "STOP:SEQUENCE": "Path sequence error", "LOCAL_OBSTACLE": "Front distance obstacle",
+            "LOCAL_THIN": "Chair leg or foot near the path (front distance)",
+            # 2026-12-04: held at rest, the front sensor sweeps slowly to see what is there.
+            "LOCAL_LOOK": "Looking closely at a low object ahead (front distance)",
+            "LOCAL_MOVING": "Something low is moving near the path (front distance)",
+            "TOF_UNAVAILABLE": "VL53L1X unavailable", "TOF_COVERAGE": "Checking low front clearance",
             "MOTORS_UNAVAILABLE": "Motor outputs unavailable", "ROUTE_FAULT": "Route fault",
             "STOP:TURN": "Turn sweep blocked", "STOP:TURN_UNKNOWN": "Turn sweep unknown",
             "STOP:TURN_CLEARANCE": "Confirming turn clearance",
@@ -2072,19 +2445,21 @@ def ble_notify_handler(msg: str):
             value = float(stripped.split(":", 1)[1])
             if not math.isfinite(value) or (value != -1 and (value < 0.0 or value > 200.0)):
                 raise ValueError("load-cell value outside 0..200 kg or -1 unavailable sentinel")
+            bin_alerts.note_weight(value)
             now = time.monotonic()
             with _load_cell_lock:
                 changed = (
                     _last_load_cell_value is None
                     or abs(value - _last_load_cell_value) >= LOAD_CELL_CHANGE_KG
                 )
-                refresh_due = now - _last_load_cell_publish >= LOAD_CELL_REFRESH_S
+                refresh_due = now - _last_load_cell_publish >= SENSOR_DB_PERIOD_S
                 if firebase and (changed or refresh_due):
                     firebase.update_mcu_load_cell(round(value, 2))
                     _last_load_cell_value = value
                     _last_load_cell_publish = now
         except Exception as e:
-            logger.error(f"Load-cell Firebase update failed: {e}")
+            if not cloud_unreachable(e):
+                logger.error(f"Load-cell Firebase update failed: {e}")
         return
     if stripped in ("[RESET]", "[IDLE]"):
         _robot_running.clear()
@@ -2280,6 +2655,7 @@ class BleService(threading.Thread):
         _robot_running.clear()
         ble_connected.clear()
         ble_send_queue.clear()
+        _front_range_map.reset()
         ego_motion.invalidate()
         publish_robot_state("UNKNOWN")
         self._notification_decoder.reset()
@@ -2405,6 +2781,9 @@ class BleService(threading.Thread):
                     msg, ble_connected.is_set(), developer_test_eligible(),
                     stopped=operator_control.blocks_motion()):
                 return
+            if msg.startswith("[TM:") and (expires_at is None or time.monotonic() >= expires_at
+                    or not _front_range_map_allowed() or not _front_range_map.accepts(msg[4:-1])):
+                return
             if operator_control.blocks_motion():
                 if msg.startswith(("[START", "[RESET", "[TEST")) and not msg.startswith("[TEST END:"):
                     return
@@ -2442,6 +2821,8 @@ class BleService(threading.Thread):
                 return
             if msg.startswith("[START STATUS:") and not manual_start.can_query(msg, ble_connected.is_set()):
                 return
+            if msg == "SENSOR:":
+                payload = _automatic_disposal_packet().encode("ascii")
             if msg.startswith("[START:"):
                 manual_start.mark_sent(msg)
             if msg.startswith("[OP:"):
@@ -2449,7 +2830,8 @@ class BleService(threading.Thread):
             if msg.startswith(("[TEST", "[RUN")):
                 developer_tests.mark_sent(msg)
             acknowledged = (
-                msg.startswith(("P:", "[RESET", "[START", "[OP", "[TEST", "[RUN", "[HEALTH:", "[RASPI READY]"))
+                msg.startswith(("P:", "SENSOR:", "[RESET", "[START", "[OP", "[TEST", "[RUN",
+                                "[HEALTH:", "[RASPI READY]"))
                 or len(payload) > no_response_limit
             )
             await asyncio.wait_for(
@@ -2886,10 +3268,36 @@ class LidarDriverSupervisor(threading.Thread):
             self._searching_since = None
         return port
 
+    def _restart_delay(self, attempt_at):
+        """The wait before the next start. After a USB power trip during this attempt, the
+        trip cool-down (2026-11-27): each start tripped the shared USB limit again, 3-4
+        times per boot, and every trip also cut the sensor board's power."""
+        delay = self._backoff.next_delay()
+        if attempt_at is None:
+            return delay
+        # The kernel counts the trip as the devices drop; read the counters a moment later.
+        if self.stop_event.wait(1.0):
+            return 0.0
+        usb_trips.poll()
+        # A trip during this attempt, and recent: an old trip the driver rode out is not why
+        # it stopped now.
+        if not usb_trips.tripped_since(max(attempt_at - 2.0, time.monotonic() - 60.0)):
+            return delay
+        cooldown = usb_trips.cooldown_s()
+        if cooldown > delay:
+            logger.warning("The USB power limit tripped while the LiDAR driver started: waiting "
+                           "%.0f s before starting it again, so the supply recovers and the "
+                           "sensor board keeps its power. %s.", cooldown, power_watch.FIX_ADVICE)
+            lidar_driver_status.set("failed", f"USB power tripped; starting the LiDAR again in "
+                                              f"{cooldown:.0f} s")
+            delay = cooldown
+        return delay
+
     def run(self):
         self._searching_since = self._last_note = None
         while not self.stop_event.is_set():
             port = None
+            attempt_at = None
             try:
                 lidar_driver_status.set("searching", self.SEARCH_MESSAGE if self._searching_since
                                         is not None else "Looking for the LiDAR")
@@ -2898,6 +3306,7 @@ class LidarDriverSupervisor(threading.Thread):
                     # Not a failure: look again soon, without the restart backoff.
                     self.stop_event.wait(self.SEARCH_POLL_S)
                     continue
+                attempt_at = time.monotonic()
                 proc = start_lidar_driver(self.stop_event, self.ros_node, port=port)
                 with self._process_lock:
                     self._process = proc
@@ -2951,7 +3360,7 @@ class LidarDriverSupervisor(threading.Thread):
                 _terminate_process(proc)
 
             if not self.stop_event.is_set():
-                self.stop_event.wait(self._backoff.next_delay())
+                self.stop_event.wait(self._restart_delay(attempt_at))
 
 # ═══ ROS 2 Node – FAST VERSION ═══
 # pyrefly: ignore [missing-import]
@@ -3038,8 +3447,10 @@ class LidarDistanceReader(Node):
         self._last_scan_time = 0.0
         self._last_scan_stamp_ns = None
         self._last_scan_ros_clock_ns = None
+        self._clock_steps_seen = clock_watch.steps()
         self._scan_acquisition_id = 0
         self._sector_data_valid = {side: False for side in self.SIDES}
+        self._blind_since = {}  # when each direction's scans began to come back empty
         # Zones and wall fits of the current acquisition only (None = unknown).
         self._hallway = None
         self._rear_wall = None  # unmasked rear wall; parking orientation only
@@ -3050,8 +3461,8 @@ class LidarDistanceReader(Node):
         self._path_nearest_cm = None  # nearest return in the swept corridor ahead (CF)
         self._path_clearance_valid = False
         self._path_nearest_history = deque(maxlen=self.HISTORY_DEPTH)
-        # (FRONT_LEFT, FRONT_RIGHT) lane returns per scan, cm (FRONT_DIAGONAL_THRESHOLD_CM).
-        self._diagonal_lane_history = deque(maxlen=self.HISTORY_DEPTH)
+        self._front_lane_history = deque(maxlen=self.HISTORY_DEPTH)
+        self._front_edges = 0
         # Moving-object prediction (motion_tracker.py). It only adds STOP/SLOW
         # evidence; its failure leaves the sector and zone limits in charge.
         self._tracker = MotionTracker(CHASSIS)
@@ -3072,6 +3483,7 @@ class LidarDistanceReader(Node):
         # Objects standing between the fitted walls (scene_objects.py). Like the
         # prediction it only adds caution speed; its failure changes nothing else.
         self._scene = SceneMonitor(CHASSIS)
+        self._doors_logged = 0
         self._scene_caution = False
         self._markers = ()
         self._view_logged = (0, 0)
@@ -3137,6 +3549,11 @@ class LidarDistanceReader(Node):
             # Nothing has been received yet, so nothing has gone stale: the driver
             # is still being found or started. The STOP below is sent either way.
             logger.info("Waiting for the first LiDAR scan; holding fail-closed STOP")
+        elif clock_watch.stepped_within(3.0):
+            # 2026-11-27 18:06:12: a time server set the clock (+1 h 9 min) and the scans
+            # stamped across the change were dropped as old. Not a sensor fault.
+            logger.info("LiDAR scans across a system clock change were dropped; holding "
+                        "fail-closed STOP until fresh scans arrive")
         else:
             logger.error("LiDAR stream stale for > %.1f s; issuing fail-closed STOP",
                          LIDAR_STALE_TIMEOUT_S)
@@ -3205,6 +3622,8 @@ class LidarDistanceReader(Node):
         for side in group:
             if side in self.FRONT_DIAGONALS:
                 d, limit_cm = self._lane_quick_min(side), FRONT_DIAGONAL_THRESHOLD_CM
+            elif side == "FRONT" and self._hallway_leg():
+                d, limit_cm = self._lane_quick_min(side), threshold_cm
             else:
                 d, limit_cm = self._quick_min(side), threshold_cm
             if d is not None and d <= limit_cm:
@@ -3212,11 +3631,16 @@ class LidarDistanceReader(Node):
         return blocked
 
     FRONT_DIAGONALS = ("FRONT_LEFT", "FRONT_RIGHT")
+    FRONT_LANE_SECTORS = ("FRONT", *FRONT_DIAGONALS)
+
+    def _hallway_leg(self):
+        return (ble_connected.is_set() and _robot_state in ROUTE_STATES
+                and station_mode.leg().op == "H")
 
     def _lane_quick_min(self, side):
-        """Nearest lane return of a front diagonal over the same scans as _quick_min."""
-        column = self.FRONT_DIAGONALS.index(side)
-        valid = [entry[column] for entry in self._diagonal_lane_history
+        """Nearest in-lane return in this front sector over the quick-min window."""
+        column = self.FRONT_LANE_SECTORS.index(side)
+        valid = [entry[column] for entry in self._front_lane_history
                  if entry[column] is not None]
         return min(valid) if valid else None
 
@@ -3352,7 +3776,7 @@ class LidarDistanceReader(Node):
     def _front_status(self):
         """The FRONT sector's 95 cm limit and the front diagonals' 60 cm in the body's lane
         (FRONT_DIAGONAL_THRESHOLD_CM, 2026-11-21), plus the front box (the path: body width +
-        10 cm each side, to 95 cm from the LiDAR), plus a moving object on course to reach the
+        5 cm each side, to 95 cm from the LiDAR), plus a moving object on course to reach the
         path within STOP_TTC_S and already within 1 m of the body (2026-11-21).
 
         On a movers-only step (_movers_only_step: leaving, either turn, parking) only the
@@ -3574,12 +3998,20 @@ class LidarDistanceReader(Node):
                 else:
                     logger.info("Moving-object prediction: clear")
 
+    BLIND_SHOW_S = 3.0  # a direction empty for a scan or two is no news for the phone
+
+    def blind_sides(self, now):
+        """(directions without returns for BLIND_SHOW_S, whether a scan ever came), for the status."""
+        return (tuple(side for side, since in self._blind_since.items() if now - since >= self.BLIND_SHOW_S),
+                self._first_scan_received)
+
     def cloud_view(self):
         """(likely people, objects between the walls, active zones) for the phone."""
         with self._history_lock:
             if self._lidar_is_stale():
                 return 0, 0, ()
-            return (self._motion.person_count, len(self._scene.scene.standing()),
+            return (self._motion.person_count,
+                    sum(obj.kind == "object" for obj in self._scene.scene.standing()),
                     tuple(self._active_zones()))
 
     def cloud_map_frame(self, seq):
@@ -3588,7 +4020,7 @@ class LidarDistanceReader(Node):
             return cloud_control.encode_map_frame(
                 self._cloud_frame, seq=seq, scan_age_s=time.monotonic() - self._last_scan_time,
                 hallway=self._hallway, markers=self._markers, zones=self._active_zones(),
-                path=self._last_path_codes, hold=_motion_hold)
+                path=self._last_path_codes, hold=_motion_hold, front_range=current_front_range())
 
     SPECKLE_LOG_S = 60.0
 
@@ -3665,6 +4097,13 @@ class LidarDistanceReader(Node):
             scene = analyze_scene(frame, self._hallway, CHASSIS)
             self._scene_caution = self._scene.update(scene, self._last_scan_time)
             self._markers = scene_markers(scene, self._motion)
+            doors = self._scene.door_edges(self._last_scan_time)
+            if doors != self._doors_logged:
+                self._doors_logged = doors
+                logger.info("Door leaf open into the hallway: %s",
+                            ("none ahead", "left (keeps a little right on the long hallway)",
+                             "right (keeps a little left on the long hallway)",
+                             "both sides (stays centred)")[doors])
         except Exception:
             self._scene.reset()
             self._scene_caution = False
@@ -3675,7 +4114,8 @@ class LidarDistanceReader(Node):
                 logger.exception("Hallway object detection failed; sector and zone limits remain")
             return
         people = self._motion.person_count
-        objects = len(scene.standing())
+        standing = [obj for obj in scene.standing() if obj.kind == "object"]  # doors log apart
+        objects = len(standing)
         view = (people, objects)
         now = time.monotonic()
         if view != self._view_logged and (people > self._view_logged[0]
@@ -3683,7 +4123,7 @@ class LidarDistanceReader(Node):
             self._view_logged = view
             self._last_view_log = now
             if people or objects:
-                nearest = scene.standing()[0] if objects else None
+                nearest = standing[0] if objects else None
                 logger.info(
                     "Hallway view: %d likely person(s), %d object(s) between the walls%s%s",
                     people, objects,
@@ -3715,7 +4155,8 @@ class LidarDistanceReader(Node):
         self._path_nearest_cm = None
         self._path_clearance_valid = False
         self._path_nearest_history.clear()
-        self._diagonal_lane_history.clear()
+        self._front_lane_history.clear()
+        self._front_edges = 0
         publish_rear_wall_view(None)
         self._tracker.reset()
         self._motion = MotionAssessment()
@@ -3787,6 +4228,14 @@ class LidarDistanceReader(Node):
             if stamp_ns <= 0:
                 return None
             ros_clock_ns = self.get_clock().now().nanoseconds
+            steps = clock_watch.steps()
+            if steps != self._clock_steps_seen:
+                # The LiDAR stamps scans with the wall clock. When it was stepped back
+                # (2026-12-03), new scans read as older than the last one and were dropped
+                # until the clock caught up. Start the marks again; each scan's age is still
+                # judged by the clock as it is now.
+                self._clock_steps_seen = steps
+                self._last_scan_stamp_ns = self._last_scan_ros_clock_ns = None
             # Receipt of the same acquisition is not a new observation. Keep
             # high-water marks even after rejecting a scan, so alternating old
             # stamps cannot reset the freshness budget under a paused clock.
@@ -3826,7 +4275,7 @@ class LidarDistanceReader(Node):
                 self.history[side].clear()
                 self.steering_history[side].clear()
                 self._pending_jump[side] = [None, 0]
-            self._diagonal_lane_history.clear()
+            self._front_lane_history.clear()
         # Convert the remaining acquisition-age budget to monotonic time so
         # later clock adjustments cannot extend permission on this scan.
         self._last_scan_time = now - scan_age
@@ -3835,6 +4284,7 @@ class LidarDistanceReader(Node):
         self._lidar_stale_announced = False
         if first_scan:
             logger.info("First LiDAR scan received with %d range samples.", len(msg.ranges))
+            startup.ready("lidar", f"{len(msg.ranges)} range samples")
 
         # One pass creates two geometries: gap-free nearest 45° sectors for
         # collision safety, and centered 22° slices for clean wall steering.
@@ -3904,15 +4354,16 @@ class LidarDistanceReader(Node):
             side: len(safety_dists[side]) >= self.MIN_VALID_POINTS
             for side in self.SIDES
         }
-        diagonal_lane = None
+        self._blind_since = {side: self._blind_since.get(side, now)
+                             for side, valid in self._sector_data_valid.items() if not valid}
+        front_lane, edge_mask = None, 0
         try:
-            diagonal_lane = front_diagonal_lane_cm(frame, CHASSIS)
+            front_lane, edge_mask = front_lane_geometry(frame, CHASSIS)
         except Exception:
-            logger.exception("Front diagonal lane failed; the whole diagonal sectors hold")
-        if diagonal_lane is None:
-            # Unknown lane: the whole sectors stop at 60 cm, as before 2026-11-21.
-            diagonal_lane = tuple(robust_near_distance_cm(safety_dists[side])
-                                  for side in self.FRONT_DIAGONALS)
+            logger.exception("Front lane projection failed; using the full sectors")
+        if front_lane is None:
+            front_lane = tuple(robust_near_distance_cm(safety_dists[side])
+                               for side in self.FRONT_LANE_SECTORS)
         self._hallway = analyze_hallway(
             ranges, angle_min=angle_min, angle_increment=angle_inc,
             range_min=minimum_range, range_max=maximum_range, geometry=CHASSIS, frame=frame,
@@ -3966,7 +4417,9 @@ class LidarDistanceReader(Node):
                 self._path_nearest_history.append(path_nearest)
             else:
                 self._path_nearest_history.clear()
-            self._diagonal_lane_history.append(diagonal_lane)
+            self._front_lane_history.append(front_lane)
+            # An open door leaf ahead adds its side (scene_objects.DOOR_NUDGE_AHEAD_CM).
+            self._front_edges = edge_mask | self._scene.door_edges(self._last_scan_time)
             for side in self.SIDES:
                 dists = safety_dists[side]
                 if len(dists) >= self.MIN_VALID_POINTS:
@@ -4239,6 +4692,12 @@ class LidarDistanceReader(Node):
         if sides_parts:
             sides_cmd = "|".join(sides_parts)
             sides_msg = f"S:{seq}|{sides_cmd}"
+            if self._hallway_leg():
+                edge_field = f"|E={self._front_edges}"
+                # Reserve three more bytes for G to grow before the BLE write.
+                if len(sides_msg) + len(edge_field) <= BLE_STEERING_MAX_BYTES - 3:
+                    sides_msg += edge_field
+                    sides_cmd += edge_field
             if len(sides_msg.encode("ascii")) <= BLE_STEERING_MAX_BYTES:
                 self.last_sides_status = "SIDES:" + sides_cmd
             else:
@@ -4285,6 +4744,32 @@ def show_log_in_window(gui, window_log, log_dir):
     terminal_note(f"GARBY monitor {PI_SOFTWARE_ID} is running in its window. The log is on its "
                   "Log tab" + (f" and in {path}" if path else "") + ".")
     return path
+
+
+def log_power_and_previous_run():
+    """At start (2026-11-27): the Pi's supply and USB limit, USB trips earlier in this boot,
+    and whether the previous run ended without its normal shutdown (a power cut)."""
+    try:
+        supply = power_watch.read_supply()
+        usb_trips.limit_ma = power_watch.usb_limit_ma(supply)
+        logger.info("%s", power_watch.supply_text(supply, pi_health_log.input_voltage_v(VCIO_DEVICE)))
+        if supply and supply.get("usb_over_current_detected"):
+            logger.warning("The Pi's firmware reported a USB over-current at power-up. %s.",
+                           power_watch.FIX_ADVICE)
+        earlier = max(power_watch.over_current_counts().values(), default=0)
+        if earlier:
+            logger.warning("The USB power limit already tripped %d time(s) since the Pi started "
+                           "(before this run): every USB device lost power then. %s.", earlier,
+                           power_watch.FIX_ADVICE)
+        usb_trips.poll()   # later trips are counted from here
+    except Exception:
+        logger.exception("Pi supply check failed")
+    try:
+        described = run_record.describe_previous(run_record.start(PI_SOFTWARE_ID))
+        if described:
+            logger.log(*described)
+    except Exception:
+        logger.exception("Previous-run check failed")
 
 
 def main():
@@ -4344,6 +4829,9 @@ def _run_application(args):
         # 2026-11-18: a headless run started without --log-dir (run_bridge.sh with no
         # display) used to keep no file, so the floor run's heat and resets left no record.
         log_path = enable_file_log(getattr(args, "log_dir", "") or log_support.DEFAULT_LOG_DIR)
+    # After the window is painted and the log file is open: the supply, USB trips earlier in
+    # this boot, and whether the previous run ended without its shutdown (2026-11-27).
+    log_power_and_previous_run()
 
     def ble_cb_status(text, color):
         if gui is not None:
@@ -4426,6 +4914,10 @@ def _run_application(args):
         shutdown_started.set()
         app_shutting_down.set()
         logger.info("Shutting down...")
+        try:
+            run_record.closed()   # an orderly stop; the next start reports nothing
+        except Exception:
+            pass
 
         # Watchdog: guarantees the process actually exits even if a step
         # below hangs (e.g. rclpy's executor.shutdown() blocking forever on

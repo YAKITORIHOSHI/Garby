@@ -1,3 +1,40 @@
+2026-11-30  VL53L1X front scan and hallway clearance
+
+The executor uses Pololu's VL53L1X library with 50 ms Long-mode single shots,
+GPIO27 SDA and GPIO14 SCL. Mount the breakout on the low front servo. The Pi
+sensor board still measures bin level with its ultrasonic sensor.
+
+On a long hallway straight the executor can use the existing caution speed
+and move the centring target by up to 10 cm from the hallway centre. It limits
+the clearance steering target to 4 degrees. A ToF return or LiDAR return beside
+the guarded corridor can request the shift. It needs fresh opposite-side ToF
+readings, LiDAR wall clearance, steering permission and MPU heading. Centre
+and side returns inside the guarded path still hold motion. A stale or failed
+front sensor holds the hallway until the executor confirms clearance again.
+Normal route steps, turns, backing and operator commands use their existing flow.
+
+The app overlays recent front sensor arcs on the obstacle map. The ESP32-S3
+relays the executor's [TOF:1:...] report and the Pi adds it to the existing map
+frame while the map is open. Depth on an arc is measured. The position within
+the arc is uncertain.
+
+For MCU Flasher, add the Pololu VL53L1X library to the executor project and check
+both sketches in the Build Console. Verify left/right servo bearings, bracket
+offset, and clear/blocked readings with the wheels lifted before a floor run.
+With GARBY_VERBOSE_DIAGNOSTICS set to 1, Serial Monitor shows [TOF:1:...] at
+115200 baud. Seven millimetre fields run right to left. Zero means no target
+and -1 means the reading is unavailable.
+
+2026-11-27: Start-up safety (STARTUP-20261127)
+
+The executor reports [EXECUTOR BOOT:FW=<build>:RESET=<POWERON|BROWNOUT|PANIC|..>:UP_S=<s>]
+when a Bluetooth session starts and once more about 5 s later, so the Pi's log names a
+brownout or a crash and which firmware runs, without a USB cable. The HX711 is read but not
+used for 500 ms after power-up (LOAD_POWER_UP_SETTLE_MS): the zero used to be the mean of the
+first five, unsettled, conversions. Both STEP pins are driven low as the first statement of
+setup(). Upload the whole sketch (it contains BUZZER-20261125); the bridge is unchanged.
+MCU upload: Executor only. Details: docs/startup-safety-2026-11-27.md (system root).
+
 2026-11-17: MPU turn correction and developer speed (TURNSCALE-20261116)
 
 MPU scale is provisionally 100/90 from the owner's approximate floor estimate;

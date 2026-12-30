@@ -20,7 +20,7 @@ class LidarMapSnapshot:
     acquired_at: float
     yaw_offset_deg: float
     # (forward m, left m, kind, vx m/s, vy m/s) from scene_objects.scene_markers:
-    # "person" (likely person), "moving" or "object". Display only.
+    # "person" (likely person), "moving", "object" or "door". Display only.
     markers: tuple = ()
 
 

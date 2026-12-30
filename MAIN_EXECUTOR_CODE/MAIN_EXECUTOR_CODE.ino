@@ -4,6 +4,13 @@
 // SETUP
 // ============================================================
 void setup() {
+  // Hold both STEP inputs low first (2026-11-27). The drivers have no enable line, and until
+  // FastAccelStepper takes these pins below (after the UARTs and a 250 ms settle) they float.
+  // FastAccelStepper drives them low itself, so this only shortens that window.
+  pinMode(STEP_PIN1, OUTPUT);
+  digitalWrite(STEP_PIN1, LOW);
+  pinMode(STEP_PIN2, OUTPUT);
+  digitalWrite(STEP_PIN2, LOW);
   initOperatorControls();
 
   setCpuFrequencyMhz(EXECUTOR_CPU_MHZ);
@@ -49,23 +56,19 @@ void setup() {
   delay(100);
 
   // ── Servo Setup ───────────────────────────────────────────
-  // The sonar sweep (SonarSweep.h) moves it from loop(); this only centres it.
-  servo.setPeriodHertz(50);
+  // The front ranging service owns the servo position after attachment.
+  servo.setPeriodHertz(SERVO_PWM_HZ);
   servo.attach(SERVO_PIN, 500, 2500);
-  servo.write(DEFAULT_VIEW);
   Serial.printf("[SERVO] Ready: forward %d, sweep %d..%d (servo commands)\n",
                 DEFAULT_VIEW, SCAN_RIGHT, SCAN_LEFT);
 
   // ── Sensor / Buzzer Pin Setup ─────────────────────────────
-  pinMode(TRIG_PIN, OUTPUT);
-  pinMode(ECHO_PIN, INPUT);
   pinMode(BUZZER_PIN, OUTPUT);
   startBuzzer();
-  initUltrasonicMonitor();
+  initFrontRange();
   delay(100);
 
   // ── Load Cell Setup ───────────────────────────────────────
-  scale.begin(LOADCELL_DOUT_PIN, LOADCELL_SCK_PIN);
   startLoadCellMonitor();
 
   // ── Handshake: Signal BLE bridge that MCU hardware setup is complete ───────────
@@ -74,7 +77,7 @@ void setup() {
   ESP_Serial.println("[MCU READY]");
   startModemInitialization();
 
-  // loop() already services UART, sonar and the bounded handshake retry.
+  // loop() already services UART, front ranging and the bounded handshake retry.
   // Enter it immediately; waiting here added up to eight seconds to startup.
   // The motors stay fail-closed until fresh path confirmations arrive.
   Serial.println("[BOOT] Hardware ready; BLE handshake continues in main loop.");
@@ -98,43 +101,23 @@ static void requestParkedStatus() {
 // ============================================================
 void loop() {
   static unsigned long lastIdleStatusRequestMs = 0;
-  static unsigned long lastIdleSensorLogMs = 0;
-  static uint32_t evaluatedLoadSampleSequence = 0;
-  static unsigned long evaluatedSensorPacketMs = 0;
-  static float filteredLoadKg = 0.0f;
-  static bool loadFilterReady = false;
-  static int loadConfirmCount = 0;
-  static int gasConfirmCount  = 0;
   static GarbyState previousState = GarbyState::IDLE;
   const bool enteredIdle = garbyState == GarbyState::IDLE &&
                            previousState != GarbyState::IDLE;
   previousState = garbyState;
   if (enteredIdle) {
     routeFaultLatched = false;
-    loadConfirmCount = 0;
-    gasConfirmCount = 0;
-    loadFilterReady = false;
-    filteredLoadKg = 0.0f;
-    evaluatedSensorPacketMs = 0;
-    evaluatedLoadSampleSequence = 0;
   }
   // The persistent modem owner handles all cellular UART traffic. Its task
   // creation retry is bounded; this call never waits for a modem or network.
   startModemInitialization();
   pollESP();
-  serviceUltrasonic();
+  serviceFrontRange();
   serviceBridgeRecovery();
-  if (lastSensorPacketMs != 0 &&
-      millis() - lastSensorPacketMs > SENSOR_DATA_TIMEOUT_MS) {
-    sensorTripped = false;
-  }
-
   // Only the top-level loop can retire an interrupted route stack. RELEASE
   // is rejected until this point is reached and the controller reports IDLE.
   if (serviceOperatorStop()) {
-    loadConfirmCount = gasConfirmCount = 0;
-    loadFilterReady = false;
-    vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelay(frontRangeMapActive() ? 1 : pdMS_TO_TICKS(10));  // the sweep runs only here
     return;
   }
 
@@ -151,77 +134,9 @@ void loop() {
       lastIdleStatusRequestMs = idleNow;
       requestStatus();
     }
-    const bool logIdleSensor =
-      idleNow - lastIdleSensorLogMs >= 1000UL;
-    if (logIdleSensor) lastIdleSensorLogMs = idleNow;
-
-    bool newLoadSample = false;
-    float absW;
-    uint32_t sampleSequence;
-    const bool loadValid = getLoadCellSample(absW, sampleSequence);
-    if (!loadValid) {
-      loadFilterReady = false;
-      filteredLoadKg = 0.0f;
-      loadConfirmCount = 0;
-      evaluatedLoadSampleSequence = sampleSequence;
-    } else if (sampleSequence != evaluatedLoadSampleSequence) {
-      evaluatedLoadSampleSequence = sampleSequence;
-      if (!loadFilterReady) {
-        filteredLoadKg = absW;
-        loadFilterReady = true;
-      } else {
-        filteredLoadKg = filteredLoadKg * 0.65f + absW * 0.35f;
-      }
-      newLoadSample = true;
-
-      if (filteredLoadKg >= LOAD_TRIGGER_KG && filteredLoadKg <= LOAD_VALID_MAX_KG) {
-        loadConfirmCount++;
-        if (logIdleSensor) {
-          Serial.printf("[IDLE] Load threshold met! Confirm count: %d/2\n",
-                        loadConfirmCount);
-        }
-      } else {
-        loadConfirmCount = 0;
-      }
-    }
-
-    if (logIdleSensor) {
-      ESP_Serial.printf("LOAD_CELL:%.2f\n", loadFilterReady ? filteredLoadKg : -1.0f);
-    }
-
-    if (lastSensorPacketMs != 0 &&
-        lastSensorPacketMs != evaluatedSensorPacketMs) {
-      evaluatedSensorPacketMs = lastSensorPacketMs;
-      if (sensorTripped) {
-        gasConfirmCount++;
-      } else {
-        gasConfirmCount = 0;
-      }
-    } else if (lastSensorPacketMs == 0 ||
-               idleNow - lastSensorPacketMs > SENSOR_DATA_TIMEOUT_MS) {
-      gasConfirmCount = 0;
-    }
-
-    bool loadReady = (loadConfirmCount >= 2);
-    bool gasReady  = (gasConfirmCount >= 3);
-
-    if (operatorAutomaticStartAllowed() && (loadReady || gasReady)) {
-      if (gasReady && !loadcellSMSSent) {
-        loadcellSMSSent = queueSMSNotice(SmsNoticeKind::TRIP,
-                "GARBY: Dangerous gas detected. Outbound run requested; motion awaits safety clearance.");
-      } else if (loadReady && !loadcellSMSSent) {
-        loadcellSMSSent = queueSMSNotice(SmsNoticeKind::TRIP,
-                "GARBY: Load threshold reached. Outbound run requested; motion awaits safety clearance.");
-      }
-      loadConfirmCount = 0;
-      gasConfirmCount  = 0;
-      outboundComplete = false;
-      returnComplete = false;
-      garbyState = GarbyState::RUNNING;
-      ESP_Serial.println("[RUNNING]");
-      Serial.println("[STATE] IDLE -> RUNNING");
-    } else {
-      vTaskDelay(pdMS_TO_TICKS(newLoadSample ? 5 : 10));
+    serviceAutomaticDisposal();
+    if (garbyState == GarbyState::IDLE) {
+      vTaskDelay(frontRangeMapActive() ? 1 : pdMS_TO_TICKS(10));
     }
 
   // ── RUNNING ────────────────────────────────────────────────

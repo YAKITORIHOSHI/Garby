@@ -3,9 +3,11 @@ import raspi_path  # noqa: F401  (puts the deployable RasPi/ folder on sys.path)
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -65,6 +67,50 @@ class FirebaseContractTests(unittest.TestCase):
         with patch.object(self.runtime.time, "monotonic", return_value=161):
             self.assertEqual(self.manager.cloud_health()["state"], "Stale")
 
+    def test_a_lost_network_is_one_warning_and_its_end_one_info_line(self):
+        # 2026-12-03: a phone hotspot losing packets made every cloud loop's retry an ERROR
+        # with a traceback, and urllib3 added a WARNING for each retry.
+        runtime = self.runtime
+
+        class UnavailableError(Exception):           # firebase_admin's, matched by name
+            pass
+
+        def offline(*_args, **_kwargs):
+            raise UnavailableError("Failed to establish a connection")
+
+        class Offline:
+            def __getattr__(self, _name):
+                return offline
+
+        class OnePass:
+            count = 0
+            def is_set(self):
+                return self.count >= 1
+            def wait(self, _seconds):
+                self.count += 1
+
+        with self.assertLogs(runtime.logger, "INFO") as caught:
+            for _ in range(3):
+                with self.assertRaises(UnavailableError):
+                    self.manager._cloud_call(offline)
+            self.manager._cloud_call(lambda: None)
+            with patch.object(runtime, "firebase", Offline()):
+                runtime.firebase_disposal_command_loop(OnePass())
+                runtime.firebase_control_loop(OnePass())
+            with self.assertRaises(UnavailableError):
+                self.manager._root = types.SimpleNamespace(update=offline)
+                self.manager._commit_root_update({"a": 1})
+        levels = [r.levelname for r in caught.records]
+        self.assertNotIn("ERROR", levels)
+        self.assertEqual([r.getMessage().split(" (")[0] for r in caught.records
+                          if r.getMessage().startswith("Firebase")][:2],
+                         ["Firebase unreachable", "Firebase reachable again after 0 s"])
+        self.assertTrue(runtime.cloud_unreachable(UnavailableError()))
+        self.assertTrue(runtime.cloud_unreachable(TimeoutError()))
+        self.assertFalse(runtime.cloud_unreachable(ValueError("a defect")))
+        import logging
+        self.assertGreaterEqual(logging.getLogger("urllib3.connectionpool").getEffectiveLevel(), logging.ERROR)
+
     def test_sensor_batch_matches_dashboard_and_legacy_paths(self):
         self.manager.update_raspi_sensors(air_quality=12, ammonia=3, methane=4, ultrasonic_distance=25)
         result = self.snapshot()
@@ -77,7 +123,107 @@ class FirebaseContractTests(unittest.TestCase):
             self.assertEqual(result[f'devices/garby-bin-01/sensors/{sensor}/value'], value)
             self.assertEqual(result[f'RASPI/VALUES/{legacy}'], value)
             self.assertGreater(result[f'devices/garby-bin-01/sensors/{sensor}/updatedAt'], 0)
+        self.assertEqual(result["devices/garby-bin-01/sensors/level/noEchoAt"], 0)
         self.assertFalse(any('/commands/' in path for path in result))
+
+    def test_bin_no_echo_arrives_from_serial_with_its_own_dashboard_status(self):
+        stop = threading.Event()
+
+        def read_no_echo(_size=None):
+            stop.set()
+            return b"ULTRASONIC:999\n"
+
+        self.runtime.find_sensor_port = lambda: "/dev/ttyUSB-test"
+        self.runtime.serial.Serial = lambda **_kwargs: types.SimpleNamespace(
+            readline=read_no_echo, reset_input_buffer=lambda: None, close=lambda: None
+        )
+        self.runtime.firebase = self.manager
+        self.runtime.receiveSerial(stop)
+        self.assertIsNone(self.runtime.latest_sensor_readings["ultrasonic"])
+
+        result = self.snapshot()
+        prefix = "devices/garby-bin-01/sensors/level/"
+        self.assertEqual(result[prefix + "value"], 999.0)
+        self.assertGreater(result[prefix + "updatedAt"], 0)
+        self.assertEqual(result[prefix + "noEchoAt"], result[prefix + "updatedAt"])
+        self.assertEqual(result["RASPI/VALUES/ULTRASONIC_SENSOR/CM_DISTANCE"], 999.0)
+
+    def test_split_bin_frames_publish_only_complete_echo_or_timeout(self):
+        stop = threading.Event()
+        fragments = iter((b"ULTRASONIC:9", b"", b"99\r\n", b"ULTRA", b"SONIC:74.5\r\n"))
+
+        def readline(_size=None):
+            fragment = next(fragments, None)
+            if fragment is None:
+                stop.set()
+                return b""
+            return fragment
+
+        self.runtime.find_sensor_port = lambda: "/dev/ttyUSB-test"
+        self.runtime.serial.Serial = lambda **_kwargs: types.SimpleNamespace(
+            readline=readline, reset_input_buffer=lambda: None, close=lambda: None
+        )
+        self.runtime.firebase = self.manager
+        self.manager._update = lambda data: self.writes.append(dict(data))
+        self.runtime.receiveSerial(stop)
+
+        prefix = "devices/garby-bin-01/sensors/level/"
+        level_reports = [batch for batch in self.writes if prefix + "value" in batch]
+        live_values = [batch[prefix + "value"] for batch in level_reports if batch[prefix + "updatedAt"]]
+        self.assertEqual(live_values, [999.0, 74.5])
+        timeout, echo = level_reports[-2:]
+        self.assertEqual(timeout[prefix + "noEchoAt"], timeout[prefix + "updatedAt"])
+        self.assertEqual(echo[prefix + "noEchoAt"], 0)
+        self.assertEqual(self.runtime.latest_sensor_readings["ultrasonic"], 74.5)
+        self.assertIsNone(self.runtime.sensor_tracker.confirmed_bin_distance(time.monotonic()))
+
+    def test_bin_reader_discards_overlong_and_expired_lines(self):
+        stop = threading.Event()
+        start = now = time.monotonic()
+        stale_after = self.runtime.SENSOR_OFFLINE_DB_DELAY_S
+        fragments = iter((
+            (0.0, b"ULTRASONIC:5"),
+            (0.3, b" " * 161),
+            (0.4, b"ULTRASONIC:2\n"),  # tail of the overlong line
+            (1.0, b"ULTRASONIC:7"),
+            (stale_after + 2.0, b"2\n"),  # finish the stale line
+            (stale_after + 2.1, b"ULTRASONIC:81\n"),
+        ))
+
+        def readline(_size=None):
+            nonlocal now
+            reading = next(fragments, None)
+            if reading is None:
+                stop.set()
+                return b""
+            elapsed, fragment = reading
+            now = start + elapsed
+            return fragment
+
+        self.runtime.find_sensor_port = lambda: "/dev/ttyUSB-test"
+        self.runtime.serial.Serial = lambda **_kwargs: types.SimpleNamespace(
+            readline=readline, reset_input_buffer=lambda: None, close=lambda: None
+        )
+        self.runtime.firebase = self.manager
+        self.manager._update = lambda data: self.writes.append(dict(data))
+        clock = types.SimpleNamespace(monotonic=lambda: now, time=time.time)
+        with patch.object(self.runtime, "time", clock):
+            self.runtime.receiveSerial(stop)
+
+        prefix = "devices/garby-bin-01/sensors/level/"
+        live_values = [batch[prefix + "value"] for batch in self.writes if batch.get(prefix + "updatedAt")]
+        self.assertEqual(live_values, [81.0])
+        self.assertIsNone(self.runtime.sensor_tracker.confirmed_bin_distance(now))
+
+    def test_unavailable_bin_clears_freshness_while_gas_keeps_reporting(self):
+        self.manager.update_raspi_sensors(ultrasonic_distance=999.0, methane=4)
+        result = self.snapshot()
+        prefix = "devices/garby-bin-01/sensors/level/"
+        self.assertEqual(result[prefix + "value"], 999.0)
+        self.assertEqual(result[prefix + "updatedAt"], 0)
+        self.assertEqual(result[prefix + "noEchoAt"], 0)
+        self.assertEqual(result["RASPI/VALUES/ULTRASONIC_SENSOR/updatedAt"], 0)
+        self.assertGreater(result["devices/garby-bin-01/sensors/mq4/updatedAt"], 0)
 
     def test_unavailable_weight_invalidates_all_timestamp_mirrors(self):
         self.manager.update_mcu_load_cell(-1)
@@ -86,6 +232,88 @@ class FirebaseContractTests(unittest.TestCase):
                      'devices/garby-bin-01/sensors/weight/updatedAt'):
             self.assertEqual(result[path], 0)
         self.assertEqual(result['devices/garby-bin-01/sensors/weight/value'], -1)
+
+    def test_dashboard_weight_refreshes_in_motion_and_while_stopped(self):
+        self.runtime.firebase = self.manager
+        self.manager._update = lambda data: self.writes.append(dict(data))
+        self.runtime.ble_connected.set()
+        now = 100.0
+        start = now
+        clock = types.SimpleNamespace(monotonic=lambda: now, time=lambda: 1000.0 + now)
+        prefix = "devices/garby-bin-01/sensors/weight/"
+        with patch.object(self.runtime, "time", clock):
+            self.runtime.ble_notify_handler("LOAD_CELL:2.50")
+            now += 1.0
+            self.runtime.ble_notify_handler("LOAD_CELL:2.52")
+            self.assertEqual(len(self.writes), 1)
+
+            for index, (state, hold, stopped) in enumerate((
+                ("OUTBOUND", "", False),
+                ("OUTBOUND", "LiDAR obstacle", False),
+                ("RETURNING", "", False),
+                ("IDLE", "", True),
+            ), 1):
+                with self.subTest(state=state, hold=hold, stopped=stopped):
+                    now = start + index * 5.0
+                    self.runtime._robot_state = state
+                    self.runtime._motion_hold = hold
+                    self.runtime.operator_control.local_stop = stopped
+                    self.runtime.ble_notify_handler("LOAD_CELL:2.52")
+                    self.assertEqual(self.writes[-1][prefix + "value"], 2.52)
+                    self.assertEqual(self.writes[-1][prefix + "updatedAt"], int(clock.time() * 1000))
+
+            now += 1.0
+            self.runtime.ble_notify_handler("LOAD_CELL:-1.00")
+            self.assertEqual(self.writes[-1][prefix + "updatedAt"], 0)
+            now += 1.0
+            self.runtime.ble_notify_handler("LOAD_CELL:0.00")
+            self.assertEqual(self.writes[-1][prefix + "value"], 0.0)
+            self.assertEqual(self.writes[-1][prefix + "updatedAt"], int(clock.time() * 1000))
+        self.assertTrue(self.runtime.operator_control.blocks_motion())
+        with self.assertRaises(queue.Empty):
+            self.runtime.ble_send_queue.get_nowait()
+
+    def test_bin_and_gas_dashboard_values_refresh_from_serial_during_route_and_stops(self):
+        stop = threading.Event()
+        self.runtime.firebase = self.manager
+        self.manager._update = lambda data: self.writes.append(dict(data))
+        sensors = (("ULTRASONIC", "level", 25), ("MQ4", "mq4", 4),
+                   ("MQ135", "mq135", 12), ("MQ137", "mq137", 3))
+        states = (("OUTBOUND", "", False), ("OUTBOUND", "LiDAR obstacle", False), ("IDLE", "", True))
+        start = now = time.monotonic()
+        clock = types.SimpleNamespace(monotonic=lambda: now, time=lambda: 1000.0 + (now - start))
+        frames = iter((index * 5.0 + channel * 0.125, state, hold, stopped, f"{label}:{value + index}\n")
+                      for index, (state, hold, stopped) in enumerate(states)
+                      for channel, (label, _, value) in enumerate(sensors))
+
+        def readline(_size=None):
+            nonlocal now
+            frame = next(frames, None)
+            if frame is None:
+                stop.set()
+                return b""
+            seconds, state, hold, stopped, report = frame
+            now = start + seconds
+            self.runtime._robot_state = state
+            self.runtime._motion_hold = hold
+            self.runtime.operator_control.local_stop = stopped
+            return report.encode()
+
+        self.runtime.find_sensor_port = lambda: "/dev/ttyUSB-test"
+        self.runtime.serial.Serial = lambda **_kwargs: types.SimpleNamespace(
+            readline=readline, reset_input_buffer=lambda: None, close=lambda: None)
+        with patch.object(self.runtime, "time", clock):
+            self.runtime.receiveSerial(stop)
+
+        for channel, (_, sensor, value) in enumerate(sensors):
+            with self.subTest(sensor=sensor):
+                prefix = f"devices/garby-bin-01/sensors/{sensor}/"
+                sentinel = 999 if sensor == "level" else -1
+                samples = [(batch[prefix + "value"], batch[prefix + "updatedAt"])
+                           for batch in self.writes if prefix + "value" in batch
+                           and batch[prefix + "value"] != sentinel]
+                self.assertEqual(samples, [(value + index, 1000000 + index * 5000 + channel * 125)
+                                           for index in range(len(states))])
 
     def test_readiness_and_heartbeat_do_not_grant_motion(self):
         self.manager.update_robot_state('AT_DESTINATION')

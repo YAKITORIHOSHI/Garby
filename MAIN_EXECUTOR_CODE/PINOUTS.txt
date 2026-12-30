@@ -1,6 +1,6 @@
 GARBY PINOUTS AND WIRING REFERENCE
 ================================
-Based on the active source definitions, 2026-10-29.
+Executor front sensor wiring updated 2026-11-30.
 
 Main sketch: MAIN_EXECUTOR_CODE.ino / .h / .cpp
 Bridge sketch: BLE_Receiver-Final/BLE_Receiver-Final.ino and MpuHeading.h
@@ -20,9 +20,9 @@ Motor 2 STEP / STEP_PIN2  13 output   Motor driver 2 STEP/PUL signal input
 Motor 2 DIR / DIR_PIN2    12 output   Motor driver 2 DIR signal input
 Bridge RX / ESP_RX       18 input    Bridge ESP32-S3 GPIO17 TX
 Bridge TX / ESP_TX       19 output   Bridge ESP32-S3 GPIO18 RX
-Sonar servo / SERVO_PIN  23 output   Servo signal/control lead
-Sonar trigger / TRIG_PIN  5 output   Obstacle ultrasonic sensor TRIG
-Sonar echo / ECHO_PIN     4 input    Obstacle ultrasonic sensor ECHO
+Front scan servo         23 output   Servo signal/control lead
+VL53L1X SDA / TOF_SDA_PIN 27         Breakout SDA, 3.3 V I2C
+VL53L1X SCL / TOF_SCL_PIN 14         Breakout SCL, 3.3 V I2C
 Load data / LOADCELL_DOUT_PIN
                          33 input    HX711 DT/DOUT
 Load clock / LOADCELL_SCK_PIN
@@ -50,10 +50,13 @@ Motor assignment:
 Servo settings: 50 Hz, attach pulse range 500–2500 microseconds.
 Forward view = 70 degrees; configured left = 140, right = 0.
 These are servo commands; verify physical bracket orientation and travel.
-Since 2026-11-12 the servo sweeps (SonarSweep.h): forward/+25/forward/-25 while
-driving, forward between +-25/+-50/+-70 while stopped in a route, forward only while
-spinning, idle or parked. Sweep limits are SCAN_RIGHT..SCAN_LEFT; a true +-90 degree
-sweep needs the horn re-mounted so straight ahead is command 90.
+Mount the VL53L1X on the low front servo, aligned with the chassis centreline.
+While driving it samples centre, +24, +48, centre, -24, -48 degrees.
+When holding it also samples +/-70 degrees. Positive angles face left.
+Wire the breakout ground to the ESP32 ground. Use a breakout supply and
+I2C pull-ups rated for 3.3 V logic on SDA and SCL. Check the module's VIN
+rating and pull-up wiring before using the UNO sample's 5 V connection.
+The executor uses the Pololu VL53L1X library and the 7-bit address 0x29.
 
 HX711: connect the load cell to the amplifier's E+/E-/A+/A- terminals according
 to the actual cell datasheet. Wire colours, bridge polarity and B-channel usage
@@ -106,8 +109,7 @@ External bin/gas sensor board -> Pi: separate serial device selected by
   Its firmware/pin definitions are not supplied here, so its sensor GPIOs
   cannot be documented accurately from this repository.
 
-The main controller's obstacle sonar on GPIO5/GPIO4 is distinct from the bin
-ultrasonic reading delivered through the Pi's sensor serial connection.
+The Pi's sensor serial connection still supplies the bin ultrasonic reading.
 LiDAR and the sensor board must use distinct serial devices.
 
 4. POWER AND HARDWARE DETAILS NOT DEFINED IN CODE
@@ -118,9 +120,9 @@ LiDAR and the sensor board must use distinct serial devices.
   GPIOs are control signals, not power outputs for these loads.
 - Verify the Air780E breakout's UART levels and PWRKEY interface before wiring;
   the code's GPIO assignment does not specify its required interface circuit.
-- Main GPIO12 and GPIO5 need board-specific boot-strapping checks.
+- Main GPIO12 needs a board-specific boot-strapping check.
 - Driver model, supply voltage/current, enable wiring, load-cell wire colours,
   connector positions, Pi header assignments and emergency-stop wiring are
   not defined by the provided source. Consult the actual hardware documents.
 - Connect with power removed. Confirm common grounds, levels, motor direction,
-  servo direction and echo behavior before an on-floor run.
+  servo direction and ToF ranging before an on-floor run.

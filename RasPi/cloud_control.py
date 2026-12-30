@@ -30,10 +30,11 @@ Rules that keep it safe
 * The read-only toggles obey the Pi's ALLOW_RUNTIME_SAFETY_DISABLE and are off
   again after every restart.
 * Health, Firebase, UI and SMS never grant GO. Nothing here is path evidence.
-* Shut down / reboot the Pi alone (``PI_SHUTDOWN``/``PI_REBOOT``, the phone's Danger tab,
+* Shut down / reboot the Pi alone (``PI_SHUTDOWN``/``PI_REBOOT``, the phone's power buttons,
   owner 2026-11-18) are the one exception to "only what the monitor can": the monitor runs
-  on that Pi. They pass ``OperatorControl.pi_power_request`` (the stop latched, confirmed by
-  connected controllers), are answered "accepted" first and run ``sudo systemctl`` after.
+  on that Pi. They pass ``OperatorControl.pi_power_request`` (GARBY confirmed parked, or the
+  stop latched and confirmed by connected controllers), are answered "accepted" first and run
+  ``sudo systemctl`` after.
 """
 import base64
 import math
@@ -70,7 +71,14 @@ MAP_PERIOD_S = 0.5
 MAP_PERIOD_HOT_S = 1.0           # a hot Pi halves the map rate
 MAP_MAX_SCAN_AGE_S = 0.8         # never publish a scan the path logic calls stale
 MAP_MAX_MARKERS = 12
-MARKER_CODES = {"person": 1, "moving": 2, "object": 3}
+TOF_REPORT_MAX_AGE_S = 1.6
+_TOF_FRAME = re.compile(r"\[TOF:1:([RFO]):([LR-]):((?:-1|[0-9]{1,4})(?:,(?:-1|[0-9]{1,4})){6})\]")
+_TOF_PROFILE = re.compile(r"\[TOF:2:([RFO]):([LR-]):((?:--|[0-9A-Z]{2}){15})\]")
+_TOF_LEGACY_INDICES = (0, 2, 5, 7, 9, 12, 14)
+# The look's map (2026-12-04): up to 8 points, cm forward and left of the ToF sensor, p = post.
+_TOF_MAP = re.compile(r"\[TOFM:1:((?:-?[0-9]{1,3},-?[0-9]{1,3}p?)(?:;-?[0-9]{1,3},-?[0-9]{1,3}p?){0,7})?\]")
+HOLD_SETTLE_S = 1.0              # a motion hold reaches the phone once it has lasted this long
+MARKER_CODES = {"person": 1, "moving": 2, "object": 3, "door": 4}  # older apps drop 4
 LOG_SLOTS = 200                  # lines kept for the phone: logs/lines/0..LOG_SLOTS-1
 LOG_PERIOD_S = 2.0
 LOG_TEXT_MAX = 200
@@ -120,17 +128,19 @@ class OperatorRelay:
         self._clock = clock
         self._active = None      # {"requestId", "controllerId", "at"} of this process's claim
 
-    def poll(self, manager, device_id, command, now_ms=None):
+    def poll(self, manager, device_id, command, now_ms=None, hold=""):
+        """hold: why requests other than the emergency stop wait (clock_state, 2026-11-27):
+        they stay pending, unjudged, and are judged by their real age once it is ""."""
         now_ms = int(time.time() * 1000) if now_ms is None else now_ms
         if not isinstance(command, dict):
             return
         status = command.get("status")
         if status == "pending":
-            self._pending(manager, device_id, command, now_ms)
+            self._pending(manager, device_id, command, now_ms, hold)
         elif status == "claimed":
             self._claimed(manager, device_id, command, now_ms)
 
-    def _pending(self, manager, device_id, command, now_ms):
+    def _pending(self, manager, device_id, command, now_ms, hold=""):
         problem = command_problem(command, now_ms)
         action = command.get("action")
         if action == "ESTOP" and problem in (None, "expired_request"):
@@ -143,6 +153,9 @@ class OperatorRelay:
             if manager.claim_operator(device_id, command):
                 self._active = {"requestId": command["requestId"], "controllerId": controller_id,
                                 "at": now_ms}
+            return
+        if hold:
+            # Its age is unknown until the clock is right: neither carried out nor refused.
             return
         if problem is not None:
             manager.finish_operator(device_id, command, "failed", problem)
@@ -216,7 +229,8 @@ class OperatorRelay:
 
 def operator_mirror(status, *, robot_state, front_read_only, back_read_only, side_read_only=False,
                     developer=None, read_only_allowed, motion_hold, zones, route_leg, people,
-                    objects, launcher, parts=None, route=None, trip=None, now_ms=None):
+                    objects, launcher, parts=None, route=None, trip=None, automation=None,
+                    front_range_state=None, now_ms=None):
     """The ``devices/<id>/operator`` document from the monitor's own status."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     developer = developer or {}
@@ -234,7 +248,7 @@ def operator_mirror(status, *, robot_state, front_read_only, back_read_only, sid
         "canContinue": bool(status.get("can_continue")),
         "canReverse": bool(status.get("can_reverse")),
         "canReset": bool(status.get("can_reset")),
-        # 2026-11-18: the Danger tab's Shut down / Reboot Raspberry Pi.
+        # 2026-11-18: the phone's Shut down / Reboot Raspberry Pi.
         "canPowerPi": bool(status.get("can_power_pi")),
         "message": str(status.get("message", ""))[:160],
         "robotState": str(robot_state),
@@ -259,8 +273,14 @@ def operator_mirror(status, *, robot_state, front_read_only, back_read_only, sid
         "developerRun": developer_run_mirror(developer.get("run")),
         "launcher": launcher,
     }
+    if front_range_state is not None:
+        document["frontRangeState"] = front_range_state
     if trip is not None:
         document["trip"] = trip
+    if automation is not None:
+        # 2026-11-25: the buzzer alarm's thresholds and why none has started the run
+        # (bin_alerts.BinAlerts.mirror). Display only.
+        document["automation"] = automation
     if parts is not None:
         # 2026-11-19: the Activity tab's general status (RasPi and MCU parts,
         # part_status.py). Display only, like the rest of this document.
@@ -306,6 +326,23 @@ def mirror_changed(previous, current):
             != {k: v for k, v in current.items() if k != "updatedAt"})
 
 
+class SettledText:
+    """A phone card's text that changes once a new value has held for ``settle_s``
+    (2026-12-04: the cards jumped with each straight's half-second checks)."""
+
+    def __init__(self, settle_s):
+        self._settle_s = settle_s
+        self.shown = self._next = ""
+        self._since = 0.0
+
+    def show(self, text, now):
+        if text != self._next:
+            self._next, self._since = text, now
+        if now - self._since >= self._settle_s:
+            self.shown = text
+        return self.shown
+
+
 def lease_fresh(lease, now_ms):
     """Whether an app is watching the map right now."""
     if not isinstance(lease, dict) or type(lease.get("leaseAt")) is not int:
@@ -326,8 +363,46 @@ def distances_per_degree(frame):
     return cm.astype("<u2").tobytes()
 
 
+def decode_front_range(line):
+    """Decode one executor report into signed millimetres, right to left."""
+    profile = _TOF_PROFILE.fullmatch(line)
+    match = profile or _TOF_FRAME.fullmatch(line)
+    if match is None:
+        return None
+    state, nudge, fields = match.groups()
+    if profile:
+        pairs = (fields[i:i + 2] for i in range(0, len(fields), 2))
+        readings = [-1 if pair == "--" else int(pair, 36) * 10 for pair in pairs]
+    else:
+        readings = [int(mm) for mm in fields.split(",")]
+    if any(not -1 <= mm <= 4000 for mm in readings):
+        return None
+    if state != "R" and (nudge != "-" or any(mm != -1 for mm in readings)):
+        return None
+    return {
+        "state": {"R": "ready", "F": "fault", "O": "off"}[state],
+        "nudge": {"L": "left", "R": "right", "-": ""}[nudge],
+        "mm": [readings[i] for i in _TOF_LEGACY_INDICES] if profile else readings,
+        **({"p": readings} if profile else {}),
+    }
+
+
+def decode_front_range_map(line):
+    """The look's map as [forward cm, left cm, 1 for a post]; None when malformed."""
+    match = _TOF_MAP.fullmatch(line)
+    if match is None:
+        return None
+    points, body = [], match.group(1)
+    for item in body.split(";") if body else ():
+        forward, left = (int(value) for value in item.rstrip("p").split(","))
+        if not (-60 <= forward <= 130 and -150 <= left <= 150):
+            return None
+        points.append([forward, left, int(item.endswith("p"))])
+    return points
+
+
 def encode_map_frame(frame, *, seq, scan_age_s, hallway=None, markers=(), zones=(), path="",
-                     hold="", now_ms=None):
+                     hold="", front_range=None, now_ms=None):
     """The ``devices/<id>/map/frame`` document, about 1.2 kB; None when unusable."""
     if (np is None or frame is None or not math.isfinite(scan_age_s)
             or not 0.0 <= scan_age_s <= MAP_MAX_SCAN_AGE_S):
@@ -349,6 +424,8 @@ def encode_map_frame(frame, *, seq, scan_age_s, hallway=None, markers=(), zones=
               for forward, left, kind, vx, vy in list(markers)[:MAP_MAX_MARKERS]
               if kind in MARKER_CODES],
     }
+    if front_range is not None:
+        document["frontRange"] = front_range
     if hallway is not None:
         if hallway.left is not None:
             document["wl"] = round(hallway.left.distance_cm, 1)

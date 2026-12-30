@@ -109,6 +109,12 @@ for label, key in (("Held by", "motionHold"), ("Zones", "zones"), ("Route step",
         print(f"  {label:<15} {status[key]}")
 print(f"  In view         {status.get('people', 0)} likely person(s), {status.get('objects', 0)} object(s)")
 print(f"  Message         {status.get('message', '')}")
+firmware = status.get("firmware") if isinstance(status.get("firmware"), dict) else {}
+if firmware:
+    named = [f"{part} {firmware[part]}" for part in ("Pi", "S3 bridge", "executor") if firmware.get(part)]
+    silent = [part for part in ("S3 bridge", "executor") if not firmware.get(part)]
+    print("  Firmware        " + ", ".join(named) +
+          (f" ({' and '.join(silent)} not reported yet)" if silent else ""))
 PY
     else
         echo "No status yet ($status_file)."

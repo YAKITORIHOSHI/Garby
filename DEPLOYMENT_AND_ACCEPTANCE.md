@@ -1,5 +1,405 @@
 # GARBY deployment and acceptance
 
+## Things at the side, dots, tilt recovery, parking and the self-started run — 2026-12-24
+
+Use `SIDETILT-20261224` for the complete executor sketch and the entire `RasPi/` directory. The S3
+bridge stays on `TOFFIX-20261203`. Verify that the Pi log or the phone's Developer tab reports both
+expected controller build IDs. Supervise the first runs.
+
+Before the first run, measure from the LiDAR's centre to GARBY's rearmost and front edges. Set
+`PARK_REAR_EDGE_CM` (executor) and `GARBY_CHASSIS_REAR_CM` (Pi) together if the rear is not 22 cm.
+
+1. On the bench, controllers on, emergency stop pressed: start the ToF sweep on the Developer tab with
+   the thin armchair foot 40, 60 and 80 cm ahead, then with nothing ahead. The log shows
+   `[TOF SEES ..]` and `[TOF LAG ms=..]`. The foot is seen at each distance.
+2. Long hallway, a person standing or sitting 20 cm and more beside the body: GARBY passes. Nearer, at
+   most one stop with a look.
+3. The armchair foot in the path: GARBY stops short and holds. The foot beside the body: it passes.
+4. Turn GARBY 10, 15 and 30 degrees while it drives: it slows, comes back to the centre without
+   reaching the wall, and from 20 degrees spins back in place.
+5. Park at the Collection area with a person standing behind GARBY, who then steps away:
+   `[PARK back=FINISH ..]` and the rear ends at the wall.
+6. Return to Base with the bin still full, then restart GARBY: no new run. Empty the bin for 10 s: the
+   next full bin starts one.
+7. Watch the phone's map for ten minutes with nobody near: no single dots within 2 m.
+
+## Posture, the nudge, Collection parking and the run after a return — 2026-12-05
+
+Use `POSTURE-20261205` for the complete executor sketch and the entire `RasPi/`
+directory. The S3 bridge stays on `TOFFIX-20261203`; the app is unchanged. Verify that
+the Pi log reports both expected controller build IDs.
+
+1. The long hallway past an open door: `[HEADING FUSE ..]` shows `ctr` easing back to 0,
+   not swinging between +4 and -4, and `y` crosses the centre line at most once per thing
+   passed.
+2. One person on each side of the hallway: GARBY runs straight between them, not angled.
+3. Park at the Collection area with someone standing behind GARBY:
+   `[PARK back=START ... wall=..]` shows the measured wall (not `-1.0`) and the rear ends
+   at the wall.
+4. Return to Base with the bin still full: no new run, reminder beeps, and the log says
+   "GARBY came back to the Base with the bin not emptied". Empty the bin: the next full bin
+   starts a run.
+5. A trash bin 30-50 cm from GARBY's side: no stop. 10-15 cm: one stop and one look, then
+   GARBY passes without stopping again. A bin reaching into its path still holds it.
+
+## Step nudge, a seated person beside GARBY and the 44 cm body — 2026-12-05
+
+Use `STEPNUDGE-20261205` for the complete executor sketch and the entire `RasPi/`
+directory. The S3 bridge stays on `TOFFIX-20261203`; the app is unchanged. Verify that
+the Pi log reports both expected controller build IDs.
+
+1. A person seated 35 cm beside the body's side, feet forward, then 40 and 50 cm: GARBY
+   passes without stopping.
+2. A person standing 35 and 50 cm beside: no look, at most a short pause.
+3. A person 20-30 cm beside the path: GARBY steps away 10 cm at a time, runs straight
+   between steps, never aims at the far wall, and returns to the centre once past.
+4. Hold GARBY on the long hallway for a minute, then step away: it drives on without a
+   respin, and `[HEADING FUSE ..]` lines continue through the hold.
+5. While it is held, turn it about 45 degrees by hand: it spins back to the hallway
+   (`[HEADING STRAIGHT respin ..]`) and drives on straight.
+6. Before setting `GARBY_CHASSIS_WIDTH_CM=44` on the Pi, take a LiDAR scan with nothing
+   around GARBY. No return may lie 22-30 cm from the centre line.
+
+## A person beside GARBY, a tilted GARBY, Reverse to start and speed — 2026-12-05
+
+Use `SIDEPASS-20261205` for the complete executor sketch and the entire `RasPi/`
+directory. The S3 bridge stays on `TOFFIX-20261203`; the app is unchanged. Verify that
+the Pi log reports both expected controller build IDs. Supervise the first runs: the
+cruise is 54 cm/s (was 42).
+
+1. Long hallway, a person standing 35-50 cm beside the body's side: GARBY passes without
+   a look. Note any pause.
+2. Feet 20-30 cm beside the path: at most one look (`[TOF LOOK verdict=CLEAR ..]` in the
+   log), then GARBY nudges away and passes.
+3. Chair feet on both sides of the path, and a foot in the path: GARBY holds short.
+4. Hold GARBY on the long hallway (stand in front), turn it about 45 degrees right by hand
+   and step away: it spins back in place (`[HEADING STRAIGHT respin ..]`) and drives on
+   straight.
+5. Reverse to start from the long hallway: the turn-around logs `align=OK` or
+   `CORRECTED`, and the `[HEADING FUSE ..]` lines on the way back show small `hdg`.
+6. At 54 cm/s, watch for stalls with a full bin and test a stop at a sudden obstacle.
+
+## ToF map, the look and nudging past still objects — 2026-12-04
+
+Use `TOFMAP-20261204` for the complete executor sketch and the entire `RasPi/`
+directory. The S3 bridge stays on `TOFFIX-20261203`, which both boards reported on
+Dec 3. Verify that the Pi log reports both expected controller build IDs. The companion
+app update draws the mapped points and keeps the cards' width.
+[Android repository](https://github.com/YAKITORIHOSHI/Garby-Mobile-App)
+
+1. Supervised long hallway, a person standing with their feet about 15 cm beside the
+   path: GARBY holds, shows "Looking closely at a low object ahead", sweeps slowly
+   twice, then nudges away and passes. Note the hold time and the gap.
+2. The same with the armchair beside the path, its feet about 15 cm from the body's
+   side: the Map shows cyan squares at the feet, and GARBY passes them. With nothing
+   moving, the phone never shows "Something low is moving near the path".
+3. The armchair foot in the path: GARBY stops at least 20 cm short and stays,
+   looking again about every 8 s. Move the chair away: it carries on.
+4. A person steps beside the path during the look: the phone shows "Something low is
+   moving near the path" and GARBY looks again.
+5. A door leaf open into the hallway beside the path: GARBY nudges away and passes.
+   With the leaf reaching into the path, it holds.
+6. Phone Controls tab: open it while GARBY connects. The cards stay the full width
+   and keep their size as the words change.
+
+[Behavior and verification](docs/tof-map-2026-12-04.md)
+
+## ToF fixes, sweep rule, bin threshold and threshold release — 2026-12-03
+
+Use `TOFFIX-20261203` for the complete executor sketch, the complete S3 bridge
+sketch and the entire `RasPi/` directory. Verify that the Pi log reports both
+expected controller build IDs. The companion app update adds the ToF map, the
+**ToF + servo** names and the 90 cm bin threshold.
+[Android repository](https://github.com/YAKITORIHOSHI/Garby-Mobile-App)
+
+1. Idle, facing the open hallway: the Map's VL53L1X line reads a distance or "No
+   target ahead" and the ToF map shows the forward reading.
+2. Supervised, empty lane, at Base with the stop released: press Go. The route
+   starts without a lasting "Checking low front clearance".
+3. Start sweep with the stop released is refused. With EMERGENCY STOP on it sweeps,
+   and Release ends it.
+4. Read the empty bin's distance on Home. Report it if it is 90 cm or less.
+5. Supervised, empty lane, EMERGENCY STOP on at Base: hold 4 kg or more on the scale
+   for 10 s. The alarm sounds, the stop releases and the run starts after the
+   warning. Repeat and press EMERGENCY STOP during the alarm: GARBY stays.
+6. Idle for 10 minutes: no `BLE write glitch ... INSUFFICIENT_RESOURCE` in the log.
+
+[Behavior and verification](docs/tof-fix-2026-12-03.md)
+
+## Front optical sweep, shapes and doors — 2026-12-03
+
+Use `TOFSWEEP-20261203B` for the complete executor sketch and the entire
+`RasPi/` directory. Use `TOFSWEEP-20261203` for the complete S3 bridge
+sketch. Verify that the Pi log reports both expected controller build IDs.
+The companion app update draws door leaves; older apps skip them.
+[Android repository](https://github.com/YAKITORIHOSHI/Garby-Mobile-App)
+
+1. Wheels lifted: start a Developer sweep and watch the servo cover ±64°
+   smoothly, and check that the supply holds while it moves. Hold a thin pole
+   about 50 cm ahead and compare its edge bearing in the two sweep directions
+   on the phone. Adjust `SERVO_LAG_MS` if they differ.
+2. Measure the hallway armchair's leg width and how far its arm reaches past
+   the leg. Compare with `THIN_MAX_CM` (15 cm) and `THIN_OVERHANG_CM` (20 cm).
+3. In a supervised, empty lane with a stop at hand: run the leaving straight
+   and record where the wheels stop relative to the far wall (it should be
+   the LiDAR centre, never the 60 cm optical hold).
+4. Place a bin beside the hallway path, then a chair with its leg at the same
+   place. Check that the bin passes and the chair holds with "Chair leg or foot
+   near the path".
+5. Open a hallway door outward and run the long hallway. Look for
+   `Door leaf open into the hallway`, a violet square on the Map and a small
+   offset away from the door, then the return to centre.
+
+[Behavior and verification](docs/tof-sweep-2026-12-03.md) ·
+[Thin-hold verification](artifacts/tof-sweep-resume-2026-12-03/VERIFICATION.md)
+
+## Route optical clearance — 2026-12-02
+
+Use `TOFROUTE-20261202` for both complete controller sketches and the entire
+`RasPi/` directory. Verify that the Pi log reports both expected build IDs.
+Use the matching companion app to see the contour in **Map**. The optional
+profile travels in the existing leased map document.
+[Android repository](https://github.com/YAKITORIHOSHI/Garby-Mobile-App)
+
+1. Secure GARBY with its wheels lifted and an empty bin. Time the servo's
+   ordinary route sweep and verify settling at both ends of the fan. The
+   Developer sweep uses a different optical window and bearing sequence.
+2. With an empty, supervised test lane and a stop available at the robot,
+   verify the leaving stop against the measured hallway centre. Record
+   `[HEADING CENTRE ...]`, the far wall's distance and where the wheels stop.
+3. Repeat with the actual thin, dark chair foot at sensor height, from several
+   positions in the lane and under the site's lighting. Record detection
+   distance, travel after the stop request and resumption after removal. Check
+   a low object beside the hallway path with each steering direction permitted
+   and vetoed. Compare the Map contour with the objects.
+4. Check dropout and reacquisition with the wheels lifted. Look for
+   `[TOF LOST:...]`, `[TOF READY]` and any `[TOF MAP:...]` session lines. A
+   supervised run also needs supply measurements under motor and servo load
+   to diagnose the Dec 1 power resets.
+
+[Behavior and verification](docs/route-optical-sweep-2026-12-02.md)
+
+## Optical surface sweep — 2026-12-01
+
+Upload the complete `MAIN_EXECUTOR_CODE` and `BLE_Receiver-Final` sketches and
+deploy the complete `RasPi/` directory for build `TOFSURFACE-20261201`. Install
+the companion app with surface profiles. The setup uses the existing
+`commands/frontRangeMap` and `map/frontRange` permissions.
+[Android repository](https://github.com/YAKITORIHOSHI/Garby-Mobile-App)
+
+1. Secure GARBY with the wheels lifted and the bin empty. In stationary IDLE,
+   enable front distance sensing and confirm the stop is released. Open
+   **Controls → Developer → Optical range sweep**.
+2. At the height of the VL53L1X, start with a flat target at tape-measured
+   distances of 25, 50 and 75 cm. Compare the plotted profile and range at the
+   centre and to either side. Check the actual servo angle and timing on both
+   sweeps, including the reversal at each end.
+3. Put a chair leg in the beam with another surface farther behind it. Use the
+   **50 cm** or **1 m** scale, and check that the leg and background appear at
+   their respective ranges with a break at the depth change. Repeat for the
+   leg material and lighting at the installation. Move the leg out of the beam
+   and verify its old returns disappear.
+4. Stop the sweep and try leaving Developer, losing link, and applying the
+   emergency stop in separate trials. Verify that the servo parks forward and
+   full-field ranging resumes when enabled.
+
+[Timing, field of view and data format](docs/optical-surface-sweep-2026-12-01.md)
+
+## Optical range sweep — 2026-11-30
+
+Deploy the complete `RasPi/` directory and upload the full `MAIN_EXECUTOR_CODE` sketch
+(`TOFMAPFIX-20261130`). The bridge still uses `TOFMAP-20261130`. Upload the full
+`BLE_Receiver-Final` sketch if its installed build predates sweep support. Use the updated
+Android app and merge the `commands/frontRangeMap` and `map/frontRange` rules from its separate
+repository into the deployed rules. [Android repository](https://github.com/YAKITORIHOSHI/Garby-Mobile-App)
+
+For a bench check, secure GARBY with the wheels off the floor and keep it idle with an
+empty bin. With front distance sensing enabled and the emergency stop released, start the
+sweep in **Controls → Developer → Optical range sweep**. Put a flat target at a tape-measured distance
+and then place two targets at different distances and bearings. Compare readings at 0.5,
+1 and 2 m, check left and right orientation, and time a complete pass. Try the materials
+and lighting expected at the installation. Remove a target and verify its old returns fade.
+Stop the sweep, leave Developer and apply the emergency stop in separate trials. Verify
+the servo returns forward and regular ranging resumes when enabled. [Test limits and protocol](docs/developer-front-range-map-2026-11-30.md)
+
+## Mobile front-range status and Continue run — 2026-11-30
+
+Build the updated Android app from its separate checkout and deploy the complete
+`RasPi/` directory for the firmware version reporting. The existing front-range
+integration needs both complete `TOF-20261130` sketches. The Pi log reports that
+ID for the bridge and the executor once each communicates. Verify installed
+revisions before deciding which uploads are needed. [Android repository](https://github.com/YAKITORIHOSHI/Garby-Mobile-App)
+
+During supervised acceptance, check **Activity → General status → MCU → VL53L1X**
+and the sensor line on **Map**. With the sensor reporting, Map shows a distance
+when there is a fresh centre return. The status still appears without a LiDAR map
+frame. To check route continuation, apply the emergency stop during a route and
+wait for confirmation. Home should offer **Continue run**. Confirming it should
+resume from the saved point when the robot's motion checks pass. A stop with no
+saved route should offer **Release stop**. [Diagnosis and checks](docs/front-range-phone-2026-11-30.md)
+
+## Ten-second automatic disposal thresholds — 2026-11-27
+
+Deploy all of `RasPi/` and upload the entire `MAIN_EXECUTOR_CODE` sketch from build
+`HOLD10-20261127`. **MCU upload requirement is Executor only.** The bridge build
+`RUNSTART-20261123` forwards the new qualification digits in `SENSOR`.
+The Pi service runs from this tree and loads its new files on the next start.
+Use the matched pair for acceptance. With an older Pi, the new executor can use
+its own weight qualification. With the updated Pi and older executor, the
+executor rejects the extended frame and receives no automatic offer.
+
+During supervised acceptance, isolate motion for alarm timing and use a clear
+route for a dispatch check.
+
+1. At armed idle at Base, test weight, bin level and gas separately. Record the
+   first at-threshold measurement and the first alarm. Weight and warmed gas need
+   at least 10 s of readings. At an exact three-second echo cadence, the bin
+   qualifies at the 12 s check. Allow for the next `SENSOR` write and relay.
+2. Interrupt each streak before it qualifies. Confirm a new full span is needed.
+   Repeat the interruption during the 4 s warning. With every other sensor below
+   threshold, the outbound cause must remain absent.
+3. With the emergency stop latched, a qualifying source sounds the alarm while
+   the wheels remain held. With the stop released at Base and the app closed,
+   check that the full warning precedes `[AUTO DISPOSAL:…]` and that motion obeys
+   the route's own gates. Repeat the stop during the warning.
+
+[Report](docs/threshold-hold-2026-11-27.md) ·
+[Verification](artifacts/threshold-hold-2026-11-27/VERIFICATION.md)
+
+## Start-up and power-pull safety — 2026-11-27
+
+The boot service runs `RasPi/` from this tree, so the Pi part takes effect at the service's
+next start (a reboot, or `sudo systemctl restart garby-bridge`). Upload the full
+`MAIN_EXECUTOR_CODE` sketch build `STARTUP-20261127` (it contains `BUZZER-20261125`).
+**MCU upload requirement is Executor only.** The bridge forwards the executor's new boot line
+unchanged. Mixed versions are safe: an older executor sends no boot line, and the Pi then says
+so once. Older Pi software ignores the line.
+
+With the wheels lifted or the route clear, and someone at the emergency stop:
+
+1. Restart the Pi service and read the Logs tab: `Pi supply: ...` with the USB limit,
+   `Start-up: ... ready after N s` for each part, then `Start-up complete`, or after 90 s
+   what is still missing. Before the executor is flashed: `The executor has not reported its
+   firmware ...`; after: `Executor firmware STARTUP-20261127 (last start: POWERON, up N s)`.
+2. With a threshold reached at the Base, power the robot on: the alarm sounds at once, and
+   the log says the automatic run waits 60 s after start-up. After that it starts as before.
+3. Gas from a serial fixture right after the sensor board connects: no gas alarm until
+   `Gas sensors warmed up` (3 min).
+4. Send a phone Go while the Pi is still booting, before `The system clock was set ...`. It
+   stays pending, and once the clock is set it is refused as expired if it was old. Press the
+   phone emergency stop during the boot: it applies at once.
+5. While GARBY runs, cut the Pi's power and power it on again: the log names the lost run
+   with its last input voltage.
+6. On the weaker supply only, and only if the owner wants the evidence: plug in both USB
+   devices. Each trip is now a WARNING with what to do, and the LiDAR restarts after 30 s, not 2 s.
+
+[Report](docs/startup-safety-2026-11-27.md) ·
+[Verification](artifacts/startup-safety-2026-11-27/VERIFICATION.md)
+
+## Threshold buzzer and automatic run — 2026-11-25
+
+Upload the full `MAIN_EXECUTOR_CODE` sketch build `BUZZER-20261125`, then deploy the
+entire matching `RasPi/` directory (`BUZZER-20261125`) and restart the Pi service.
+**MCU upload requirement is Executor only.** The bridge relays the new `SENSOR` fields and
+the executor's new lines unchanged. Mixed versions fail safe: the previous Executor treats a
+frame with `ARM=1`, or bin/gas evidence with `AUTO=0`, as no offer.
+
+With the wheels lifted or the route clear, and someone at the emergency stop:
+
+1. Power on the executor: two short beeps.
+2. With Emergency Stop latched, place 4 kg on the scale: within half a second a 4 s alarm
+   (10 beeps), no motion, and on the Logs tab "Buzzer alarm: weight threshold reached" and
+   "Automatic run waits: the emergency stop is on".
+3. At the remembered Base, Release stop: the alarm sounds again and about 4 s later the
+   outbound run starts by itself, with no Start.
+4. Repeat with only the bin level (trash within 40 cm of the bin sonar) and with only the gas
+   rule from a serial fixture.
+5. Press Emergency Stop during the 4 s warning: no run; Release, and the whole warning sounds
+   before the wheels may move.
+6. Take the weight off: the reminder beeps stop and the log shows "Buzzer alarm ended".
+7. After a Developer test that moved the wheels, confirm that nothing starts by itself until
+   Go or the Developer place is set to Base.
+8. Danger tab, GARBY parked at idle with the stop released: Shut down Pi is offered without
+   the emergency stop, and after the next power-on a full bin starts by itself again.
+
+Check the scale lines (`Scale: … kg (raw …, zero …)`) against a known mass. If the bin level
+never appears, the log now says whether the sensor board sends no `ULTRASONIC` line or an
+unusable one. [Report](docs/threshold-buzzer-2026-11-25.md) ·
+[Verification](artifacts/threshold-buzzer-2026-11-25/VERIFICATION.md)
+
+## Automatic disposal triggers — 2026-11-25
+
+Upload the full `MAIN_EXECUTOR_CODE` sketch build `DISPOSAL-20261125`, then
+activate the entire matching `RasPi/` directory. **MCU upload requirement is
+Executor only.** The new Executor accepts the previous Pi's bin and load offer.
+The matching Pi sends the gas field through the existing BLE bridge.
+
+For supervised acceptance, start with GARBY armed and idle at its remembered
+Base. With motion isolated, confirm that two measurements at 4.00 kg request an
+outbound run. Repeat with only three valid bin echoes at or below 40 cm. Use a
+serial sensor fixture on an isolated bench for the gas rule and verify
+`[AUTO DISPOSAL:GAS]` is emitted for confirmed readings. Exercise a latched stop
+and confirm all three trigger sources leave the wheels stopped. After Release,
+verify GARBY stays at idle until a deliberate Start. During an ordinary obstacle
+hold, verify the accepted route resumes on fresh clearance. [Verification report](docs/verification/2026-11-25-automatic-disposal/change-manifest.md)
+
+## Bin sensor feedback — 2026-11-25
+
+Deploy the entire `RasPi/` directory and start the service with build
+`SENSORS-20261125`. Upload that build of the complete `MAIN_EXECUTOR_CODE`
+sketch. **MCU upload requirement is Executor only.** Both changes use the
+existing BLE and Android telemetry formats.
+
+With motion isolated and Emergency Stop latched, boot with the installed bin
+empty for tare. On the dashboard, look for a fresh zero, then apply a known
+mass and verify the reported kilograms. Place a flat target at a known distance
+under the bin sonar and verify the measured centimetres and later updates.
+An explicit `ULTRASONIC:999` timeout should display **No echo** in the app that
+supports this state. A silent level stream should show unavailable while gas
+continues updating.
+
+If weight remains unavailable, inspect the Executor USB console for tare status
+and use the HX711 wiring and raw-count checks in the November 23 investigation.
+If only level remains unavailable, check the bin sonar wiring and aim, then
+capture the sensor board's 9600-baud output with exclusive access to its port.
+[Pinout](MAIN_EXECUTOR_CODE/PINOUTS.txt) ·
+[Load-cell investigation](docs/automatic-disposal-2026-11-23.md) ·
+[Sensor feedback verification](docs/verification/2026-11-25-bin-sensor-feedback/change-manifest.md)
+
+## Automatic disposal and load-cell checks — 2026-11-23
+
+Upload the whole `MAIN_EXECUTOR_CODE` sketch and deploy the entire `RasPi/` folder,
+both build `DISPOSAL-20261123`. **MCU upload requirement is Executor only.** Install
+the executor first. It accepts automatic disposal only after the matching Pi is in place.
+The existing BLE bridge relays the updated sensor packet and the executor's acceptance notice.
+
+With the wheels lifted and Emergency Stop within reach, check the known distances just
+above, at and below 40 cm. Three fresh echoes at or below the threshold should request
+the route from idle at Base. A no-echo report clears the bin evidence. Repeat with
+the bin sensor unavailable and two stable load conversions at 4.00 kg. Check the reason
+in the Pi log. At the Collection area, with an unknown place, or after Emergency Stop
+and Release, a qualifying reading must leave GARBY stationary.
+
+Boot with the installed bin empty for tare. Record raw and displayed readings for the
+two bags and a reference mass at the dispatch threshold, then repeat with the combined
+load centred and off-centre. Use the recorded counts to distinguish filter lag,
+calibration error, converter saturation and mechanical loading. A field calibration
+procedure and gas references are available in the investigation. [Automatic disposal
+and load-cell investigation](docs/automatic-disposal-2026-11-23.md)
+
+## Dashboard sensor updates — 2026-11-23
+
+Deploy the entire `RasPi/` folder and upload build `SENSORS-20261123` of the whole
+`MAIN_EXECUTOR_CODE` sketch. **MCU upload requirement is Executor only.** The bridge
+relays the existing `LOAD_CELL` line, and Android reads the existing Firebase fields.
+
+For supervised acceptance, observe bin weight, bin level and the three gas readings
+on the dashboard during idle, a run, an obstacle hold and a latched emergency stop.
+Steady readings should refresh about every five seconds while sensors and links are
+live. With the stop confirmed, a change in the weight on the tared scale should
+reach the dashboard while the wheels stay stopped. Verify that an unavailable
+weight clears its live reading and that a valid zero restores it.
+
 ## Home trip tracker — 2026-11-22
 
 Install the updated Android app and deploy the entire `RasPi/` folder with `trip_progress.py`.
@@ -574,6 +974,12 @@ sensor board on GPIO14/15 first needs `dtparam=uart0=on`. Sensor UART = 9600;
 bridge-to-main UART = 115200. Set the Firebase service-account path privately;
 do not put it into the Android app or source control.
 
+For bin-distance feedback, deploy the whole `RasPi/` directory and use the updated
+[Android app](https://github.com/YAKITORIHOSHI/Garby-Mobile-App). Verify a measured
+distance, a reported no-echo event, and recovery to a measured distance on the Bin
+card. A no-echo event shows **No echo**. A silent or disconnected sensor shows
+**No data**. Use a target at a known distance to check accuracy within the bin.
+
 ```bash
 set -a
 source /etc/default/garby-bridge
@@ -697,7 +1103,7 @@ Perform these with supervision and a clear test boundary:
 - Validate the stop envelope with an independent physical stop available. The
   software thresholds and host tests do not establish an injury-prevention
   guarantee or a human-detection capability.
-- Complete several full load-trigger and gas-trigger cycles including monitored
+- Complete several full load-trigger and bin-level-trigger cycles including monitored
   obstacle clearance and operator return.
 - Verify live Firebase authorization/authentication, cached-value expiry,
   return readiness, return failure display, and phone reconnection. Confirm the

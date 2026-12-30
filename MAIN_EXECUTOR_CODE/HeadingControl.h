@@ -55,6 +55,7 @@ class HeadingControl {
   static constexpr float RATE_FILTER_MS = 80.0f;
   static constexpr uint8_t ALLOW_LEFT = 0x01;
   static constexpr uint8_t ALLOW_RIGHT = 0x02;
+  static constexpr uint32_t EDGE_MAX_AGE_MS = 500;
 
   // ---- straight heading hold (Calib values; probe measures the gain) ----
   static constexpr uint32_t DRIVE_SETTLE_MS = 1200;
@@ -68,6 +69,18 @@ class HeadingControl {
   // the 4800 steps/s^2 straight acceleration.
   static constexpr float MAX_CUT_CHANGE = 0.015f;
   static constexpr float MAX_TRIM_CUT = 0.10f;
+  // Steering back grows with the tilt (owner, 2026-12-24: "depending on tilt of garby on halway
+  // adjust its nudge intensity so that it can recover back to center"). MAX_SPEED_CUT was reached 9
+  // degrees off, and a larger tilt got no more: 12 cm sideways from 20 degrees, 42 cm from 45. From
+  // TILT_FROM_DEG off the heading it steers to the cut may now grow to TILT_SPEED_CUT at
+  // STRAIGHT_RESPIN_DEG, the slowed wheel brakes at TILT_ACCELERATION, and past TILT_SLOW_DEG GARBY
+  // drives at the caution speed. Past STRAIGHT_RESPIN_DEG off the hallway it stops and spins back in
+  // place (driveStraight).
+  static constexpr float TILT_FROM_DEG = 6.0f;
+  static constexpr float TILT_SLOW_DEG = 8.0f;
+  static constexpr float TILT_SPEED_CUT = 0.60f;
+  static constexpr float TILT_CUT_CHANGE = 0.034f;  // per 20 ms as it grows: TILT_ACCELERATION at the caution speed
+  static constexpr uint32_t TILT_ACCELERATION = 8500;  // braking only; RunStart's tested limit
   static constexpr float HEADING_GAIN_PER_S = 2.5f;
   static constexpr float LOOKAHEAD_S = 0.28f;
   static constexpr float TRIM_GAIN_PER_S2 = 0.15f;
@@ -85,9 +98,14 @@ class HeadingControl {
   // gyro carries it between scans; the beta term learns residual gyro drift.
   static constexpr float AXIS_GAIN = 0.15f;              // ~1.2 s time constant
   static constexpr float DRIFT_GAIN = 0.01f;
-  static constexpr float MAX_DRIFT_DPS = 0.2f;
+  // The S3's still-window refresh may leave its bias up to 1 deg/s from the boot value; the boot
+  // value itself read -0.56 deg/s on Dec 5 15:13 (+0.04 the rest of the day). 0.2 until then.
+  static constexpr float MAX_DRIFT_DPS = 1.0f;
   static constexpr float AXIS_GATE_DEG = 4.0f;           // larger jumps are door leaves/clutter
-  static constexpr float AXIS_MAX_FROM_ROUTE_DEG = 15.0f; // walls further off the route are not this hallway
+  // Walls further than this from the hallway direction tracked so far (the route's before the
+  // first) are not this hallway. Measured from the route's alone until 2026-12-05, a drifting gyro
+  // turned every wall away after 15 degrees of drift.
+  static constexpr float AXIS_MAX_FROM_ROUTE_DEG = 15.0f;
   static constexpr uint8_t AXIS_RESEED_REJECTS = 6;      // consecutive gated scans that replace the estimate
   // Lateral position: measured walls, carried by step travel between scans.
   static constexpr float LATERAL_GAIN = 0.5f;
@@ -103,15 +121,19 @@ class HeadingControl {
   static constexpr float CENTER_ENGAGE_CM = 5.0f;
   static constexpr float CENTER_RELEASE_CM = 2.0f;
   static constexpr float CENTER_DEADBAND_CM = 2.0f;
-  static constexpr float CENTER_LOOKAHEAD_CM = 120.0f;   // lateral time constant = lookahead / speed
+  static constexpr float CENTER_LOOKAHEAD_CM = 90.0f;    // lateral time constant = lookahead / speed; 120 until 2026-12-24
   static constexpr float MAX_CENTER_DEG = 5.0f;
-  static constexpr float CENTER_SLEW_DEG_PER_S = 4.0f;
+  // The ToF nudge, and the way back to the centre line after it (owner, 2026-12-05: "Nudge away
+  // just a little"; 2026-12-24: "improve nudging further"). 8 until Dec 5 and 4 until Dec 24, when
+  // the slew was 4 degrees/s: GARBY had moved 3 cm aside after 60 cm of travel, and stood held
+  // beside things its nudge was meant to pass.
+  static constexpr float MAX_CLEARANCE_STEER_DEG = 6.0f;
+  static constexpr float CENTER_SLEW_DEG_PER_S = 8.0f;
   // Stronger nudge the nearer the wall (owner, 2026-11-19: "Increase nudge intensity
   // when the wall was close ... depending on actual need"). Up to
   // CENTER_STRONG_FROM_CM off centre the bound stays MAX_CENTER_DEG; from there it
-  // grows linearly to MAX_CENTER_NEAR_WALL_DEG at CENTER_STRONG_FULL_CM (a 60 cm body
-  // in a 188 cm hallway then has about 29 cm to the wall), and the command may change
-  // at CENTER_STRONG_SLEW_DEG_PER_S. The angle itself is still atan(excess /
+  // grows linearly to MAX_CENTER_NEAR_WALL_DEG at CENTER_STRONG_FULL_CM (the 44 cm body
+  // in a 188 cm hallway then has about 37 cm to the wall). The angle itself is still atan(excess /
   // CENTER_LOOKAHEAD_CM), so it eases off as the robot nears the centre line. Only a
   // lateral position that CENTER_STRONG_CONFIRMATIONS consecutive wall scans agreed
   // with (not one fresh after a reseed) gets more than MAX_CENTER_DEG: a doorway
@@ -119,7 +141,6 @@ class HeadingControl {
   static constexpr float CENTER_STRONG_FROM_CM = 10.0f;
   static constexpr float CENTER_STRONG_FULL_CM = 35.0f;
   static constexpr float MAX_CENTER_NEAR_WALL_DEG = 15.0f;
-  static constexpr float CENTER_STRONG_SLEW_DEG_PER_S = 8.0f;
   static constexpr uint8_t CENTER_STRONG_CONFIRMATIONS = 3;
   // 1600 steps/rev and a 65 mm wheel (MAIN_EXECUTOR_CODE.h). Calculated, NOT measured.
   static constexpr float STEPS_PER_CM = STEPS_PER_REV / (3.14159265f * WHEEL_DIAMETER_MM * 0.1f);
@@ -169,6 +190,15 @@ class HeadingControl {
   // and the centring was skipped. 15 covers that miss; the next hallway direction
   // a turn could see is 90 degrees away, and the wall fit itself accepts at most 20.
   static constexpr float TURN_ALIGN_MAX_CORRECTION_DEG = 15.0f;
+  // A turn's gyro error grows with its angle: the floor's wall-squared 90-degree turns read
+  // 93.6-100.3 gyro degrees (2026-11-21..12-05), so the 180-degree turn-around of Reverse to
+  // start ended about 16 degrees short, beyond 15, and drove back off the hallway (owner,
+  // 2026-12-05: "it was working before but not anymore"). The walls may move a turn's stop
+  // by this share of it, never less than TURN_ALIGN_MAX_CORRECTION_DEG.
+  static constexpr float TURN_ALIGN_MAX_FRACTION = 0.14f;
+  static float turnAlignLimitDeg(float turnDeg) {
+    return fmaxf(TURN_ALIGN_MAX_CORRECTION_DEG, TURN_ALIGN_MAX_FRACTION * fabsf(turnDeg));
+  }
   static constexpr float ALIGN_AGREE_DEG = 1.5f;
   static constexpr uint8_t ALIGN_MAX_PASSES = 2;
   // LiDAR-led route turns (owner, 2026-11-19 evening: "I want to transition the turning of
@@ -252,9 +282,13 @@ class HeadingControl {
   static constexpr int32_t PARK_BACK_BLIND_STEPS = 8200;
   static constexpr float PARK_BACK_SLIP = 0.07f;
   static constexpr float PARK_BACK_EXTRA_CM = 1.0f;
-  // Half the chassis width (the owner's 60 cm, GARBY_CHASSIS_WIDTH_CM): a chassis a
-  // degree off square brings one rear corner this x sin(skew) nearer the wall.
-  static constexpr float PARK_HALF_WIDTH_CM = 30.0f;
+  // Standing short of the wall after that, it measures the wall again and backs the rest (2026-12-24).
+  static constexpr uint8_t PARK_FINISH_LOOKS = 2;
+  static constexpr float PARK_FINISH_CM = 1.0f;   // nearer than this to the guard is parked
+  // Half the chassis width (the owner's 44 cm, chassis and motors, 2026-12-05; 60 until then;
+  // GARBY_CHASSIS_WIDTH_CM): a chassis a degree off square brings one rear corner this x
+  // sin(skew) nearer the wall.
+  static constexpr float PARK_HALF_WIDTH_CM = 22.0f;
 
   // ---- leaving straight to the hallway centre (owner, 2026-11-20) ----
   // "Instead of having the step for it with 8200 let's just make the lidar work for it. Make
@@ -315,6 +349,10 @@ class HeadingControl {
   // the robot (align=HALTED on the 2026-11-21 13:23 run); this does not.
   static constexpr float HALLWAY_STRAIGHT_DEG = 1.0f;
   static constexpr uint8_t HALLWAY_STRAIGHT_MAX_SPINS = 3;
+  // A straight that starts or resumes this far off its route spins back in place first
+  // (owner, 2026-12-05: tilted 45 degrees by hand, the cruise's steering barely turned it).
+  // The hallway centring itself steers at most 15 degrees off the axis.
+  static constexpr float STRAIGHT_RESPIN_DEG = 20.0f;
 
   enum class ProbeState : uint8_t { WAITING, BASELINE, PULSE, READY, FAILED };
 
@@ -342,6 +380,10 @@ class HeadingControl {
     }
     if (line[0] == 'C' && line[1] == ',') {
       handleCentreLine(line, now);
+      return true;
+    }
+    if (line[0] == 'E' && line[1] == ',') {
+      handleEdgeLine(line, now);
       return true;
     }
     if (line[0] != 'M' || line[1] != ',') return false;
@@ -500,7 +542,7 @@ class HeadingControl {
     applied1_ = applied2_ = 0;
     // Each straight is a new hallway (a turn came before it). The learned gyro
     // drift is a property of the sensor and is kept.
-    axisKnown_ = lateralKnown_ = widthKnown_ = centerActive_ = false;
+    axisKnown_ = lateralKnown_ = widthKnown_ = centerActive_ = nudged_ = false;
     axisRejects_ = lateralRejects_ = lateralAgreed_ = 0;
     centerTargetDeg_ = 0.0f;
     lastRealignDeg_ = 0.0f;
@@ -515,6 +557,9 @@ class HeadingControl {
     driveStartedMs_ = lastControlMs_ = lastPathMs_ = now;
     applied1_ = applied2_ = 0;
   }
+
+  // A new base speed while cruising: the steering in progress carries on from it.
+  void rebaseCruise(uint32_t now) { abortProbe(now); }
 
   // The caller brakes or hands the straight to the final ramp.
   void pauseCruise(uint32_t now) {
@@ -541,14 +586,16 @@ class HeadingControl {
   // Every loop while cruising. Applies both wheel speeds; base1/base2 already
   // include the motor trim. Returns false if a motor rejected a speed.
   bool serviceCruise(uint32_t now, uint32_t base1, uint32_t base2,
-                     int32_t remainingSteps, uint32_t acceleration) {
+                     int32_t remainingSteps, uint32_t acceleration,
+                     float clearanceOffsetCm, uint8_t localAllow) {
     if (!m1_ || !m2_) return false;
     remaining_ = remainingSteps;
     base1_ = base1;
     base2_ = base2;
     servicePathEstimate(now);
-    serviceProbe(now, acceleration);
-    if (!serviceSteering(now)) {
+    if (localAllow == (ALLOW_LEFT | ALLOW_RIGHT)) serviceProbe(now, acceleration);
+    else abortProbe(now);
+    if (!serviceSteering(now, clearanceOffsetCm, allow_ & localAllow)) {
       // Without a steering command, both wheels run their plain base speed.
       if (probeState_ != ProbeState::PULSE) {
         appliedCut_ = 0.0f;
@@ -573,6 +620,13 @@ class HeadingControl {
   float yawGain() const { return yawGain_; }
   float crossTrackSteps() const { return crossTrackSteps_; }
   uint8_t allowMask() const { return allow_; }
+  uint8_t nearEdges(uint32_t now) const {
+    return haveEdgeAcquisition_ && now - edgeAtMs_ <= EDGE_MAX_AGE_MS ? edgeMask_ : 0;
+  }
+  void resetEdgeEvidence() {
+    haveEdgeAcquisition_ = false;
+    edgeMask_ = 0;
+  }
   bool motor1PositiveYaw() const { return motor1PositiveYaw_; }
 
   // ---- fusion state, for logs and tests ----
@@ -596,6 +650,14 @@ class HeadingControl {
   float steeringTarget(uint32_t now) const {
     return lidarSteering() ? axisAt(now) + centerTargetDeg_ : routeTarget_;
   }
+  // Parallel to the hallway: the walls' direction while they steer this straight, else the
+  // route's. The route's is the gyro's at the last turn; a gyro bias 0.6 deg/s off moved it 65
+  // degrees from the walls in a held minute (2026-12-05).
+  float parallelHeading(uint32_t now) const { return lidarSteering() ? axisAt(now) : routeTarget_; }
+  // GARBY's tilt in the hallway, degrees left of parallel.
+  float tiltDeg(uint32_t now) const { return wrap180(continuous_ - parallelHeading(now)); }
+  // The part of it GARBY does not want: off the heading it steers to.
+  float steeringErrorDeg(uint32_t now) const { return wrap180(continuous_ - steeringTarget(now)); }
 
   // One line of fusion telemetry. Returns false outside a straight.
   bool fusionReport(uint32_t now, char* out, size_t size) const {
@@ -852,6 +914,9 @@ class HeadingControl {
   WallSample wall_;
   bool haveWallAcquisition_ = false;
   uint32_t lastWallAcquisition_ = 0, wallLines_ = 0, wallRejected_ = 0;
+  bool haveEdgeAcquisition_ = false;
+  uint32_t lastEdgeAcquisition_ = 0, edgeAtMs_ = 0;
+  uint8_t edgeMask_ = 0;
   RearView rear_;
   bool rearValid_ = false, haveRearAcquisition_ = false;
   uint32_t lastRearAcquisition_ = 0;
@@ -862,6 +927,8 @@ class HeadingControl {
   uint32_t lastCentreAcquisition_ = 0;
   // fusion
   bool axisKnown_ = false, lateralKnown_ = false, widthKnown_ = false, centerActive_ = false;
+  float tilt_ = 0.0f;    // 0 to 1: how much of the tilt's extra steering applies
+  bool nudged_ = false;  // a nudge's offset applied, and not yet back within 10 cm of the centre line
   float axisDeg_ = 0.0f, driftDps_ = 0.0f, lateralCm_ = 0.0f, widthCm_ = 0.0f;
   float centerTargetDeg_ = 0.0f, lastRealignDeg_ = 0.0f;
   uint32_t axisAtMs_ = 0, lateralAtMs_ = 0, axisReseeds_ = 0;
@@ -1071,6 +1138,28 @@ class HeadingControl {
     centre_.offsetCm = offsetMm * 0.1f;
   }
 
+  // E,<acquisition>,<scan age ms>,<near-edge mask>*<xor>. Like W this
+  // supplies geometry only. The separate M permission still vetoes steering.
+  void handleEdgeLine(const char* line, uint32_t now) {
+    char copy[40];
+    const size_t length = strnlen(line, sizeof(copy));
+    if (length == sizeof(copy)) { edgeMask_ = 0; return; }
+    memcpy(copy, line, length + 1U);
+    char* field = checkedFields(copy);
+    unsigned long acquisition = 0, age = 0, mask = 0;
+    if (!field || !parseUnsigned(&field, ',', &acquisition) ||
+        !parseUnsigned(&field, ',', &age) || !parseUnsigned(&field, '\0', &mask) ||
+        age > EDGE_MAX_AGE_MS || mask > (ALLOW_LEFT | ALLOW_RIGHT)) {
+      edgeMask_ = 0;
+      return;
+    }
+    if (haveEdgeAcquisition_ && (int32_t)((uint32_t)acquisition - lastEdgeAcquisition_) <= 0) return;
+    haveEdgeAcquisition_ = true;
+    lastEdgeAcquisition_ = (uint32_t)acquisition;
+    edgeAtMs_ = now - (uint32_t)age;
+    edgeMask_ = (uint8_t)mask;
+  }
+
   void fuseWall(uint32_t now) {
     float headingThen = 0.0f;
     if (!headingAnchored_ || !headingAt(wall_.scanMs, &headingThen)) {
@@ -1080,7 +1169,8 @@ class HeadingControl {
     ++segmentWallScans_;
     if (wall_.flags & WALL_HEADING) {
       const float measured = headingThen - wall_.headingDeg;
-      if (fabsf(wrap180(measured - routeTarget_)) > AXIS_MAX_FROM_ROUTE_DEG) {
+      const float expected = axisKnown_ ? axisAt(wall_.scanMs) : routeTarget_;
+      if (fabsf(wrap180(measured - expected)) > AXIS_MAX_FROM_ROUTE_DEG) {
         ++wallRejected_;  // not the hallway this route is driving along
       } else if (!axisKnown_) {
         axisDeg_ = measured;
@@ -1208,25 +1298,28 @@ class HeadingControl {
   }
 
   // Centring term with deadband and hysteresis, slewed so it is never a step.
-  void serviceCentering(uint32_t now, float dt) {
+  void serviceCentering(uint32_t now, float dt, float clearanceOffsetCm) {
+    // A nudge, and the way back from it to the centre line, keep the nudge's bound (owner,
+    // 2026-12-05: "just a little"); the stronger centring is for a near wall, not for that.
+    if (clearanceOffsetCm != 0.0f) nudged_ = true;
+    else if (!lateralKnown(now) || fabsf(lateralCm_) <= CENTER_STRONG_FROM_CM) nudged_ = false;
     float desired = 0.0f;
     if (lateralKnown(now)) {
-      const float magnitude = fabsf(lateralCm_);
+      const float errorCm = lateralCm_ - clearanceOffsetCm;
+      const float magnitude = fabsf(errorCm);
       if (!centerActive_ && magnitude > CENTER_ENGAGE_CM) centerActive_ = true;
       else if (centerActive_ && magnitude < CENTER_RELEASE_CM) centerActive_ = false;
       if (centerActive_) {
-        const float excess = copysignf(fmaxf(magnitude - CENTER_DEADBAND_CM, 0.0f), lateralCm_);
-        const float bound = centerBoundDeg();
+        const float excess = copysignf(fmaxf(magnitude - CENTER_DEADBAND_CM, 0.0f), errorCm);
+        const float bound = nudged_ ? MAX_CLEARANCE_STEER_DEG : centerBoundDeg();
         desired = (float)constrain(-atanf(excess / CENTER_LOOKAHEAD_CM) * RAD_TO_DEG, -bound, bound);
       }
     } else {
       centerActive_ = false;
     }
-    // The faster slew only while the nudge is stronger than the ordinary bound, and
-    // only toward a command no larger than now (easing off is never slower).
-    const bool strong = fabsf(desired) > MAX_CENTER_DEG || fabsf(centerTargetDeg_) > MAX_CENTER_DEG;
-    const float step = (strong ? CENTER_STRONG_SLEW_DEG_PER_S : CENTER_SLEW_DEG_PER_S) * dt;
+    const float step = CENTER_SLEW_DEG_PER_S * dt;
     centerTargetDeg_ += constrain(desired - centerTargetDeg_, -step, step);
+    if (nudged_) centerTargetDeg_ = constrain(centerTargetDeg_, -MAX_CLEARANCE_STEER_DEG, MAX_CLEARANCE_STEER_DEG);
   }
 
  public:
@@ -1266,12 +1359,25 @@ class HeadingControl {
   }
 
   bool applySpeeds(uint32_t speed1, uint32_t speed2, uint32_t acceleration) {
+    const auto running = [](FastAccelStepper* motor) {
+      return (uint32_t)(fabsf((float)motor->getCurrentSpeedInMilliHz(false)) * 0.001f);
+    };
+    const uint32_t now1 = running(m1_), now2 = running(m2_), faster = max(speed1, speed2);
+    const bool gathering = now1 < speed1 && now2 < speed2 && max(now1, now2) < faster - faster / 20U;
+    const uint32_t hard = TILT_ACCELERATION;  // a copy: C++11 cannot take the constant's address
+    const auto rate = [&](uint32_t now, uint32_t speed) -> uint32_t {
+      // Tilted, a wheel slows harder. It never speeds up harder: that is where a stepper loses steps.
+      if (now > speed) return tilt_ > 0.0f && acceleration < hard ? hard : acceleration;
+      // While both gather speed, each in proportion to its own, so the steering acts from the first
+      // steps. At one rate for both, GARBY drove about 9 cm straight on after every hold.
+      return gathering ? (uint32_t)((uint64_t)acceleration * speed / faster) : acceleration;
+    };
     if (speed1 != applied1_) {
-      if (!setSpeed(m1_, speed1, acceleration)) return false;
+      if (!setSpeed(m1_, speed1, rate(now1, speed1))) return false;
       applied1_ = speed1;
     }
     if (speed2 != applied2_) {
-      if (!setSpeed(m2_, speed2, acceleration)) return false;
+      if (!setSpeed(m2_, speed2, rate(now2, speed2))) return false;
       applied2_ = speed2;
     }
     return true;
@@ -1356,7 +1462,7 @@ class HeadingControl {
   }
 
   // Computes target1_/target2_. Returns false when no steering applies.
-  bool serviceSteering(uint32_t now) {
+  bool serviceSteering(uint32_t now, float clearanceOffsetCm, uint8_t steeringAllow) {
     const bool probeReady = probeState_ == ProbeState::READY;
     if ((!probeReady && !turnSideConfirmed_) || !headingReady(now)) return false;
     if (now - lastControlMs_ < CONTROL_INTERVAL_MS) {
@@ -1373,33 +1479,49 @@ class HeadingControl {
                                   : fmaxf(0.5f * baseSpeed / stepsPerDeg_, 1.0f);
     const bool motor1Positive = probeReady ? motor1PositiveYaw_ : motor1IsLeft_;
 
+    // + cut steers RIGHT, - cut steers LEFT. Unsafe nearest-object clearance or a near edge on a
+    // side vetoes it: the heading GARBY steers to may point toward that side no further than
+    // parallel to the hallway, and with both sides vetoed it is parallel (owner, 2026-12-05
+    // evening: "Maintain the posture of garby during the whole run"). Until then a command toward
+    // a vetoed side was dropped, so GARBY kept the angle it had: on the 17:37 floor run 5 degrees
+    // toward a wall for 6 s, 34 cm across the hallway. A veto never turns it past parallel the other way.
+    const bool rightVetoed = (steeringAllow & ALLOW_RIGHT) == 0;
+    const bool leftVetoed = (steeringAllow & ALLOW_LEFT) == 0;
+    const auto permitted = [rightVetoed, leftVetoed](float offParallelDeg) {
+      return (offParallelDeg < 0.0f && rightVetoed) || (offParallelDeg > 0.0f && leftVetoed) ? 0.0f : offParallelDeg;
+    };
     float returnHeadingDeg = 0.0f;
+    bool vetoed = false;
     if (lidarSteering()) {
-      serviceCentering(now, dt);  // the walls own the lateral position
+      serviceCentering(now, dt, clearanceOffsetCm);
+      vetoed = permitted(centerTargetDeg_) != centerTargetDeg_;
+      centerTargetDeg_ = permitted(centerTargetDeg_);  // a released veto slews back like any command
     } else {
       // Lead predicts where the heading is going; the slow trim cancels steady
       // wheel mismatch without an on/off threshold that weaves on long runs.
-      returnHeadingDeg = (float)constrain(-atanf(crossTrackSteps_ / lookaheadSteps()) * RAD_TO_DEG,
-                                          -MAX_RETURN_HEADING_DEG, MAX_RETURN_HEADING_DEG);
+      const float wanted = (float)constrain(-atanf(crossTrackSteps_ / lookaheadSteps()) * RAD_TO_DEG,
+                                            -MAX_RETURN_HEADING_DEG, MAX_RETURN_HEADING_DEG);
+      returnHeadingDeg = permitted(wanted);
+      vetoed = returnHeadingDeg != wanted;
     }
     const float targetHeading = steeringTarget(now);
     const float errorDeg = constrain(continuous_ - targetHeading - returnHeadingDeg, -30.0f, 30.0f);
     const float predictedDeg = errorDeg + LOOKAHEAD_S * filteredRate_;
     const float rawCut = (HEADING_GAIN_PER_S * predictedDeg + trimDps_) / gain;
-    // + cut steers RIGHT, - cut steers LEFT. Unsafe nearest-object clearance on
-    // a side vetoes steering toward it; it never adds a turn the other way.
-    const bool rightVetoed = (allow_ & ALLOW_RIGHT) == 0;
-    const bool leftVetoed = (allow_ & ALLOW_LEFT) == 0;
-    const bool vetoed = (rawCut > 0.0f && rightVetoed) || (rawCut < 0.0f && leftVetoed);
-    if (!vetoed && (fabsf(rawCut) < MAX_SPEED_CUT || errorDeg * rawCut < 0.0f)) {
+    if (clearanceOffsetCm == 0.0f && !vetoed &&
+        (fabsf(rawCut) < MAX_SPEED_CUT || errorDeg * rawCut < 0.0f)) {
       trimDps_ += TRIM_GAIN_PER_S2 * errorDeg * dt;
       trimDps_ = constrain(trimDps_, -MAX_TRIM_CUT * gain, MAX_TRIM_CUT * gain);
     }
-    float targetCut = constrain((HEADING_GAIN_PER_S * predictedDeg + trimDps_) / gain,
-                                -MAX_SPEED_CUT, MAX_SPEED_CUT);
-    if ((targetCut > 0.0f && rightVetoed) || (targetCut < 0.0f && leftVetoed)) targetCut = 0.0f;
-    if ((appliedCut_ > 0.0f && rightVetoed) || (appliedCut_ < 0.0f && leftVetoed)) appliedCut_ = 0.0f;
-    appliedCut_ += constrain(targetCut - appliedCut_, -MAX_CUT_CHANGE, MAX_CUT_CHANGE);
+    tilt_ = (float)constrain((fabsf(errorDeg) - TILT_FROM_DEG) / (STRAIGHT_RESPIN_DEG - TILT_FROM_DEG), 0.0f, 1.0f);
+    const float maxCut = MAX_SPEED_CUT + tilt_ * (TILT_SPEED_CUT - MAX_SPEED_CUT);
+    const float targetCut = constrain((HEADING_GAIN_PER_S * predictedDeg + trimDps_) / gain, -maxCut, maxCut);
+    // A turn already under way toward a vetoed side stops at once rather than at the slew.
+    if (rightVetoed && appliedCut_ > fmaxf(targetCut, 0.0f)) appliedCut_ = fmaxf(targetCut, 0.0f);
+    if (leftVetoed && appliedCut_ < fminf(targetCut, 0.0f)) appliedCut_ = fminf(targetCut, 0.0f);
+    const bool harder = tilt_ > 0.0f && fabsf(targetCut) > fabsf(appliedCut_);
+    const float change = harder ? TILT_CUT_CHANGE : MAX_CUT_CHANGE;
+    appliedCut_ += constrain(targetCut - appliedCut_, -change, change);
     // At most one wheel slows at a time.
     const bool slowMotor1 = appliedCut_ > 0.0f ? !motor1Positive : motor1Positive;
     const float keep = 1.0f - fabsf(appliedCut_);

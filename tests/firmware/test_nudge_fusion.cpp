@@ -33,7 +33,7 @@ struct Fusion {
       char payload[80];
       std::snprintf(payload, sizeof(payload), "M,%lu,0,0,1,3", (unsigned long)++sequence);
       line(payload);
-      h.serviceCruise(fakeNow, 6160, 6160, 100000, 4800);
+      h.serviceCruise(fakeNow, 6160, 6160, 100000, 4800, 0.0f, HeadingControl::ALLOW_LEFT | HeadingControl::ALLOW_RIGHT);
     }
   }
   void wall(float left, float right, unsigned flags = 7, bool fresh = true) {

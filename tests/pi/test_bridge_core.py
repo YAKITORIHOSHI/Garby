@@ -216,6 +216,106 @@ class SensorTrackerTests(unittest.TestCase):
         self.assertNotIn("ultrasonic", tracker.collect_due(0.4))
         self.assertIn("ultrasonic", tracker.collect_due(1.2))
 
+    def test_disposal_uses_three_distinct_fresh_bin_echoes(self):
+        tracker = self.make_tracker()
+        tracker.ingest("ultrasonic", 40.01, 1.0)
+        tracker.ingest("ultrasonic", 38.0, 1.25)
+        for _ in range(4):
+            self.assertIsNone(tracker.confirmed_bin_distance(1.4))
+        tracker.ingest("ultrasonic", 39.0, 1.5)
+        self.assertEqual(tracker.confirmed_bin_distance(1.5), 40.01)
+        tracker.ingest("ultrasonic", 40.0, 1.75)
+        self.assertEqual(tracker.confirmed_bin_distance(1.75), 40.0)
+        self.assertEqual(tracker.latest_for_transport("ultrasonic", 3.3), 40.0)
+        self.assertIsNone(tracker.confirmed_bin_distance(3.3))
+
+    def test_a_missed_echo_neither_confirms_nor_restarts_the_bin_evidence(self):
+        tracker = self.make_tracker()
+        for now, value in ((1.0, 39.0), (1.1, 999.0), (1.2, 38.0), (1.3, 999.0)):
+            tracker.ingest("ultrasonic", value, now)
+        self.assertIsNone(tracker.confirmed_bin_distance(1.3))   # two echoes are not three
+        tracker.ingest("ultrasonic", 37.0, 1.4)
+        self.assertEqual(tracker.confirmed_bin_distance(1.4), 39.0)
+        tracker.ingest("ultrasonic", 999.0, 1.5)
+        self.assertEqual(tracker.confirmed_bin_distance(1.5), 39.0)
+        self.assertIsNone(tracker.confirmed_bin_distance(3.2))   # and they still age out
+
+    def test_disposal_evidence_is_reset_by_invalid_input_or_disconnect(self):
+        for invalid in (0.0, -1.0, None):
+            with self.subTest(invalid=invalid):
+                tracker = self.make_tracker()
+                for now in (1.0, 1.25, 1.5):
+                    tracker.ingest("ultrasonic", 39.0, now)
+                if invalid is None:
+                    tracker.mark_unavailable()
+                else:
+                    tracker.ingest("ultrasonic", invalid, 1.6)
+                tracker.ingest("ultrasonic", 39.0, 1.7)
+                tracker.ingest("ultrasonic", 39.0, 1.8)
+                self.assertIsNone(tracker.confirmed_bin_distance(1.8))
+
+    def test_gas_disposal_uses_three_distinct_fresh_high_readings_in_any_channel(self):
+        for name in ("mq4", "mq135", "mq137"):
+            with self.subTest(sensor=name):
+                tracker = self.make_tracker()
+                tracker.ingest(name, 700, 1.0)
+                tracker.ingest(name, 700, 1.1)
+                for _ in range(4):
+                    self.assertFalse(tracker.confirmed_gas_threshold(1.2))
+                tracker.ingest(name, 700, 1.3)
+                self.assertTrue(tracker.confirmed_gas_threshold(1.3))
+                self.assertFalse(tracker.confirmed_gas_threshold(3.1))
+                tracker.ingest(name, 699, 3.2)
+                self.assertFalse(tracker.confirmed_gas_threshold(3.2))
+
+    def test_gas_disposal_requires_all_three_elevated_channels_in_the_lower_bands(self):
+        tracker = self.make_tracker()
+        for now in (1.0, 1.1, 1.2):
+            tracker.ingest("mq4", 400, now)
+            tracker.ingest("mq135", 500, now)
+            tracker.ingest("mq137", 399, now)
+        self.assertFalse(tracker.confirmed_gas_threshold(1.2))
+        for now in (1.3, 1.4):
+            tracker.ingest("mq137", 400, now)
+        self.assertFalse(tracker.confirmed_gas_threshold(1.4))
+        tracker.ingest("mq137", 400, 1.5)
+        self.assertTrue(tracker.confirmed_gas_threshold(1.5))
+        tracker.ingest("mq135", -1, 1.6)
+        tracker.ingest("mq135", 500, 1.7)
+        self.assertFalse(tracker.confirmed_gas_threshold(1.7))
+        tracker.mark_unavailable()
+        self.assertFalse(tracker.confirmed_gas_threshold(1.8))
+
+    def test_bin_no_echo_refreshes_as_status_and_expires_on_silence(self):
+        tracker = self.make_tracker()
+        tracker.collect_due(0.0)
+        self.assertTrue(tracker.ingest("ultrasonic", 3.0, 0.1))
+        self.assertEqual(tracker.collect_due(0.1), {"ultrasonic": 3.0})
+
+        self.assertFalse(tracker.ingest("ultrasonic", 999.0, 0.2))
+        self.assertEqual(tracker.collect_due(0.2), {"ultrasonic": None})
+        self.assertIsNone(tracker.latest_for_transport("ultrasonic", 0.2))
+        tracker.ingest("ultrasonic", 999.0, 0.4)
+        self.assertEqual(tracker.collect_due(0.4), {})
+        tracker.ingest("ultrasonic", 999.0, 1.3)
+        self.assertEqual(tracker.collect_due(1.3), {"ultrasonic": None})
+
+        self.assertEqual(tracker.collect_due(3.4), {"ultrasonic": 999.0})
+        self.assertEqual(tracker.collect_due(3.5), {})
+        self.assertTrue(tracker.ingest("ultrasonic", 8.0, 3.6))
+        self.assertEqual(tracker.collect_due(3.6), {"ultrasonic": 8.0})
+
+    def test_bin_no_echo_clears_immediately_on_recovery_or_disconnect(self):
+        tracker = self.make_tracker()
+        tracker.ingest("ultrasonic", 999.0, 0.0)
+        self.assertIsNone(tracker.collect_due(0.0)["ultrasonic"])
+        tracker.ingest("ultrasonic", 5.0, 0.1)
+        self.assertEqual(tracker.collect_due(0.1), {"ultrasonic": 5.0})
+        tracker.ingest("ultrasonic", 999.0, 0.2)
+        self.assertEqual(tracker.collect_due(0.2), {"ultrasonic": None})
+        tracker.mark_unavailable()
+        self.assertEqual(tracker.collect_due(0.3), {"ultrasonic": 999.0})
+
 
 class BackoffTests(unittest.TestCase):
     def test_backoff_is_bounded_and_resettable(self):

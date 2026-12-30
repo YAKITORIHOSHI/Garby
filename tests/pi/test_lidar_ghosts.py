@@ -87,21 +87,31 @@ class GhostThroughTheBridgeTests(unittest.TestCase):
             with self.subTest(scan=k):
                 self.assertEqual(self.feed(((bearing, metres),)), "C")
 
-    def test_a_thin_rod_that_stays_holds_from_its_third_scan(self):
+    def test_a_dot_that_hangs_in_one_place_never_holds_a_standing_robot(self):
+        # 2026-12-24: the first rule let one ray count from its third scan, so a dot at about one
+        # range held GARBY (15:28:50-15:30:11: 0.62-0.76 m, +19 deg) and stayed on the map.
         for _ in range(4):
             self.feed()
-        seen = [self.feed(((19.0, 0.70 + 0.004 * (k % 2)),)) for k in range(5)]
-        self.assertEqual(seen, ["C", "C", "O", "O", "O"])
-        self.assertTrue(self.map_has_return_near(19.0, 0.70))
+        for k in range(40):
+            metres = 0.69 + 0.05 * math.sin(0.9 * k)
+            self.assertEqual(self.feed(((19.0, metres),)), "C")
+            self.assertFalse(self.map_has_return_near(19.0, metres))
 
-    def test_two_rays_hold_from_the_second_scan_and_three_at_once(self):
-        for rays, expected in ((2, ["C", "O"]), (3, ["O", "O"])):
-            with self.subTest(rays=rays):
-                self.setUp()
-                for _ in range(4):
-                    self.feed()
-                thing = tuple((19.0 + 0.52 * i, 0.70) for i in range(rays))
-                self.assertEqual([self.feed(thing) for _ in range(2)], expected)
+    def test_a_chair_leg_holds_at_once_and_stays_with_one_ray_left(self):
+        for _ in range(4):
+            self.feed()
+        leg = [(19.0 + 0.52 * i, 0.70) for i in range(3)]
+        self.assertEqual(self.feed(leg), "O")
+        for k in range(20):   # then two rays, one ray or none, as a thin leg gives
+            rays = (leg[:2], leg[1:2], (), leg[2:])[k % 4]
+            self.assertEqual(self.feed(rays), "O")
+            self.assertEqual(self.map_has_return_near(19.52, 0.70), bool(rays))
+
+    def test_scattered_returns_of_a_dark_thing_hold_at_once(self):
+        # A dark or shiny surface returns only some rays; here one in six over 15 cm.
+        for _ in range(4):
+            self.feed()
+        self.assertEqual(self.feed([(12.0 + 3.13 * i, 0.70) for i in range(5)]), "O")
 
     def test_with_no_scans_before_every_return_counts(self):
         # The first scan, or the first after a gap: nothing to compare with, so nothing is
@@ -111,8 +121,7 @@ class GhostThroughTheBridgeTests(unittest.TestCase):
     def test_a_gap_in_the_scans_starts_the_history_again(self):
         for _ in range(4):
             self.feed()
-        self.node._speckle._history[-1] = (self.node._speckle._history[-1][0] - 5.0,
-                                           *self.node._speckle._history[-1][1:])
+        self.node._speckle._last_time -= 5.0
         self.assertEqual(self.feed(((19.0, 0.70),)), "O")
 
     def test_a_filter_fault_keeps_every_return(self):
@@ -175,21 +184,56 @@ class SpeckleFilterTests(unittest.TestCase):
             kept.append(len(f.apply(ranges, frame, t, ego_now, now=t).frame))
         return kept
 
-    def test_a_still_rod_ahead_of_a_driving_robot_is_kept_from_its_third_scan(self):
-        # 42 cm/s ([DRIVE:F] as floor speed): the rod comes 7.3 cm nearer every scan.
-        rod = [[(150.0 - 42.0 * 0.174 * k, 10.0)] for k in range(6)]
-        self.assertEqual(self.run_scans(rod, EgoMotion("F", 42.0, 0.0)), [1, 1, 1, 1, 1, 1])
-        rod_seen_late = [[]] * 3 + rod
-        self.assertEqual(self.run_scans(rod_seen_late, EgoMotion("F", 42.0, 0.0))[3:], [0, 0, 1, 1, 1, 1])
+    def test_a_still_rod_ahead_of_a_driving_robot_is_kept_once_proven(self):
+        # One ray, 54 cm/s: the rod comes 9.4 cm nearer every scan. Kept from its sixth sighting,
+        # 47 cm on: seen from 2 m, it still holds at the 95 cm stop line, and on once GARBY stands.
+        step = 54.0 * 0.174
+        rod = [[(195.0 - step * k, 10.0 + 0.6 * (-1) ** k)] for k in range(12)]
+        self.assertEqual(self.run_scans([[]] * 3 + rod, EgoMotion("F", 54.0, 0.0))[3:],
+                         [0] * 5 + [1] * 7)
+
+    def test_a_proven_rod_stays_when_the_robot_stops_for_it(self):
+        f, step = SpeckleFilter(), 54.0 * 0.174
+        kept = []
+        for k in range(40):
+            t, x = 100.0 + 0.174 * k, max(195.0 - step * max(0, k - 2), 92.0)
+            driving = x > 92.0
+            ranges, frame = self.frame([(x, 10.0)] if k >= 2 and k % 7 else [])
+            ego = EgoMotion("F" if driving else "S", 54.0 if driving else 0.0, 0.0, t)
+            kept.append((len(frame), len(f.apply(ranges, frame, t, ego, now=t).frame)))
+        self.assertTrue(all(seen == left for seen, left in kept[10:]), kept)
+
+    def test_a_dot_that_rides_along_with_the_robot_never_counts(self):
+        # Dec 5 13:14:00-13:14:29: 0.72-0.76 m at +10..+11 deg while GARBY drove and stood. At
+        # 54 cm/s the first rule allowed 10.7 cm, more than the 9.4 cm GARBY moves in a scan.
+        for speed in (54.0, 34.0, 20.0, 8.0, 0.0):
+            dot = [[(72.0 + 1.5 * math.sin(k), 13.0)] for k in range(60)]
+            with self.subTest(speed=speed):
+                ego = EgoMotion("F" if speed else "S", speed, 0.0)
+                self.assertEqual(sum(self.run_scans([[]] * 2 + dot, ego)), 0)
+
+    def test_wandering_dots_hardly_ever_count(self):
+        # Four dots a second at one bearing, any range from 0.1 to 1.9 m, for ten minutes.
+        rng = np.random.default_rng(5)
+        dots = []
+        for _ in range(3450):
+            r = rng.uniform(10.0, 190.0)
+            dots.append([(r * math.cos(0.19), r * math.sin(0.19))] if rng.random() < 0.7 else [])
+        self.assertLessEqual(sum(self.run_scans([[]] + dots, EgoMotion("F", 54.0, 0.0))), 3)
 
     def test_a_rod_beside_a_spinning_robot_is_kept(self):
         # 54 deg/s ([HEADING TURN spd=54.4]): a rod 80 cm away slides 13 cm per scan.
         turn = math.radians(54.0) * 0.174
-        rod = [[(80.0 * math.cos(1.0 - turn * k), 80.0 * math.sin(1.0 - turn * k))] for k in range(6)]
+        rod = [[(80.0 * math.cos(1.0 - turn * k), 80.0 * math.sin(1.0 - turn * k))] for k in range(8)]
         self.assertEqual(self.run_scans([[]] * 2 + rod, EgoMotion("T", 0.0, 54.0))[2:],
-                         [0, 0, 1, 1, 1, 1])
-        # No [DRIVE] report: any spin up to UNKNOWN_TURN_DPS is allowed for.
-        self.assertEqual(self.run_scans([[]] * 2 + rod, None)[2:], [0, 0, 1, 1, 1, 1])
+                         [0] * 5 + [1] * 3)
+        # No [DRIVE] report: the first rule, with any spin up to UNKNOWN_TURN_DPS allowed for.
+        self.assertEqual(self.run_scans([[]] * 2 + rod, None)[2:], [0, 0] + [1] * 6)
+
+    def test_far_lone_returns_keep_the_first_rule(self):
+        # Beyond 2 m they hold nothing; a thin leg there stays on the map.
+        rod = [[(260.0, 10.0)]] * 5
+        self.assertEqual(self.run_scans([[]] * 2 + rod, EgoMotion("S", 0.0, 0.0))[2:], [0, 0, 1, 1, 1])
 
     def test_a_ghost_that_jumps_more_than_the_robot_moves_is_left_out(self):
         ghost = [[(70.0, 24.0)], [(55.0, 19.0)], [(78.0, 27.0)], [(40.0, 14.0)], [(64.0, 22.0)]]
@@ -199,6 +243,8 @@ class SpeckleFilterTests(unittest.TestCase):
     def test_the_rule_is_what_the_module_says(self):
         self.assertEqual(scan_speckle.CONFIRM_SCANS, {1: 2, 2: 1})
         self.assertEqual(scan_speckle.MATCH_CM, 6.0)
+        self.assertEqual(scan_speckle.LONE_RANGE_CM, 200.0)   # the slow zone reaches 160 cm
+        self.assertEqual((scan_speckle.PROOF_SIGHTINGS, scan_speckle.PROOF_TRAVEL_CM), (6, 25.0))
 
 
 if __name__ == "__main__":

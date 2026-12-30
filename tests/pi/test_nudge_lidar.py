@@ -103,8 +103,8 @@ class NudgeLidarTests(unittest.TestCase):
 
     def test_a_wall_beside_the_body_does_not_stop_it(self):
         # Owner, 2026-11-21: "if the person was not on its pathway make still run". Walls
-        # 20 cm beside the body are not on its path (the front box is the body width plus
-        # 10 cm each side); until then the front diagonals' 60 cm limit stopped the robot
+        # 28 cm beside the body are not on its path (the front box is the body width plus
+        # 5 cm each side); until then the front diagonals' 60 cm limit stopped the robot
         # here, and with no stand-still centring since 2026-11-19 it could not get away.
         for left, right in ((0.50, 0.50), (0.50, 1.40), (1.40, 0.50)):
             with self.subTest(left=left, right=right):
@@ -118,8 +118,8 @@ class NudgeLidarTests(unittest.TestCase):
                 self.assertLessEqual(min(float(fields["CL"]), float(fields["CR"])), near * 1.1)
 
     def test_a_front_diagonal_return_beside_the_path_only_vetoes_steering(self):
-        # 45 degrees left/right at 60 cm is 42 cm from the centreline, outside the 40 cm
-        # corridor: no stop (2026-11-21), and CL/CR still veto steering toward it.
+        # 45 degrees left/right at 60 cm is 42 cm from the centreline, outside the 27 cm
+        # lane: no stop (2026-11-21), and CL/CR still veto steering toward it.
         for index in (225, 135):  # FRONT_LEFT, FRONT_RIGHT
             for distance_cm in (60.0, 61.0, 80.0):
                 with self.subTest(index=index, distance_cm=distance_cm):
@@ -131,13 +131,29 @@ class NudgeLidarTests(unittest.TestCase):
                     self.assertEqual(float(fields[side]), distance_cm)
                     self.assertEqual(float(fields["CF"]), 200.0)
 
+    def test_an_open_door_leaf_ahead_adds_its_side_to_the_edge_bits(self):
+        import time
+        from test_motion_tracker import ANGLE_MIN, STEP, Hallway
+        world = Hallway()
+        with self.assertLogs("combined_app", level="INFO") as logs:
+            for robot_x, bit in ((600.0, 0), (700.0, 1), (900.0, 1)):
+                stamp = time.time_ns()
+                scan = fixtures.RuntimeTests.scan([float(r) for r in world.scan(robot_x)],
+                                                  stamp_ns=stamp)
+                scan.angle_min, scan.angle_increment = ANGLE_MIN, STEP
+                self.node.scan_callback(scan)
+                self.assertEqual(self.node._front_edges & 1, bit, robot_x)
+        doors = [line for line in logs.output if "Door leaf" in line]
+        self.assertEqual(len(doors), 1, doors)
+        self.assertIn("left (keeps a little right", doors[0])
+
     def test_an_unknown_diagonal_lane_holds_on_the_whole_sector_as_before(self):
         scan = fixtures.RuntimeTests.scan()
         scan.ranges[225] = 0.60   # 42 cm left: beside the lane
         for failure in (RuntimeError("lane"), None):
             with self.subTest(failure=failure):
-                with patch.object(self.runtime, "front_diagonal_lane_cm",
-                                  side_effect=failure, return_value=None):
+                with patch.object(self.runtime, "front_lane_geometry",
+                                  side_effect=failure, return_value=(None, 0)):
                     path, _ = self.status_for(scan)
                 self.assertIn("F=O", path)
 
@@ -175,6 +191,45 @@ class NudgeLidarTests(unittest.TestCase):
                 self.assertIn("F=C", path)
                 self.assertLess(float(fields["CL" if sign > 0 else "CR"]), 60.0)
 
+    def test_a_person_beside_the_44_cm_body_does_not_stop_it_on_the_long_hallway(self):
+        # Owner, 2026-12-24: "the person/obstacle was already at the side of garby". Dec 5 17:38:17
+        # and 17:40:02: held by returns 28 and 31 cm from the centre line, 17:40:07 by LEFT_BAND.
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        self.addCleanup(runtime.ble_connected.clear)
+        runtime.publish_robot_state("OUTBOUND")
+        self.addCleanup(runtime.publish_robot_state, "UNKNOWN")
+        runtime.station_mode.update_from_line("[LEG:OF:3/5:H:0]")
+        self.addCleanup(runtime.station_mode.invalidate)
+        for sign in (1, -1):
+            for lateral_cm in (28.0, 31.0):
+                for ahead_cm in (90, 75, 60, 45, 30, 15, 0):   # the leg's near side, passing by
+                    scan = self.corridor_scan(0.95, 0.95)
+                    for step in range(13):
+                        x, y = ahead_cm + step - 6.0, sign * lateral_cm
+                        index = (180 + round(math.degrees(math.atan2(y, x)))) % len(scan.ranges)
+                        scan.ranges[index] = min(scan.ranges[index], math.hypot(x, y) / 100)
+                    path, fields = self.status_for(scan)
+                    with self.subTest(lateral_cm=sign * lateral_cm, ahead_cm=ahead_cm):
+                        self.assertNotIn("F=O", path)
+                        self.assertGreater(float(fields["CF"]), 60.0)   # it may still steer away
+
+    def test_a_leg_in_front_of_the_body_still_stops_it_on_the_long_hallway(self):
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        self.addCleanup(runtime.ble_connected.clear)
+        runtime.publish_robot_state("OUTBOUND")
+        self.addCleanup(runtime.publish_robot_state, "UNKNOWN")
+        runtime.station_mode.update_from_line("[LEG:OF:3/5:H:0]")
+        self.addCleanup(runtime.station_mode.invalidate)
+        for y in (-25.0, -21.0, 0.0, 21.0, 25.0):
+            scan = self.corridor_scan(0.95, 0.95)
+            for step in range(9):
+                angle = 180 + math.degrees(math.atan2(y - 4.0 + step, 80.0))
+                scan.ranges[round(angle)] = math.hypot(80.0, y - 4.0 + step) / 100
+            with self.subTest(y=y):
+                self.assertIn("F=O", self.status_for(scan)[0])
+
     def test_straight_ahead_stop_distance_is_not_shortened(self):
         # Past the 95 cm stop, the chassis-width corridor to 160 cm is the
         # caution-speed zone (W); beyond it the path is plain clear.
@@ -210,29 +265,29 @@ class NudgeLidarTests(unittest.TestCase):
 
     def test_front_diagonal_object_beside_the_path_vetoes_only_its_side(self):
         # 45 degrees left at 80 cm is 57 cm left of the centreline, outside the
-        # 40 cm corridor the body sweeps forward (2026-11-19).
+        # lane the body sweeps forward (2026-11-19).
         _, fields = self.deliver(index=225, distance=0.80)
         self.assertEqual(fields["CF"], "200.0")
         self.assertEqual(fields["CL"], "80.0")
         self.assertEqual(fields["CR"], "200.0")
 
     def test_front_diagonal_object_in_the_swept_path_sets_front_clearance(self):
-        # About 27 degrees left at 67 cm: 30 cm left of the centreline, inside the
-        # corridor, in the FRONT_LEFT sector. Three returns make it an object.
+        # About 24 degrees left at 60 cm: 24 cm left of the centreline, inside the
+        # lane, in the FRONT_LEFT sector. Three returns make it an object.
         scan = fixtures.RuntimeTests.scan()
-        for index in (206, 207, 208):
-            scan.ranges[index] = 0.67
+        for index in (203, 204, 205):
+            scan.ranges[index] = 0.60
         self.node.scan_callback(scan)
         path, sides = self.node.build_status_packets()
         self.assertIn("F=O", path)   # on the path: the front box stops it (2026-11-21)
         fields = self.fields(sides)
-        self.assertAlmostEqual(float(fields["CF"]), 67.0, delta=0.6)
-        self.assertAlmostEqual(float(fields["CL"]), 67.0, delta=0.6)
+        self.assertAlmostEqual(float(fields["CF"]), 60.0, delta=0.6)
+        self.assertAlmostEqual(float(fields["CL"]), 60.0, delta=0.6)
         self.assertEqual(fields["CR"], "200.0")
 
     def test_lone_return_in_the_path_keeps_nearest_front_clearance(self):
         scan = fixtures.RuntimeTests.scan()
-        scan.ranges[207] = 0.67
+        scan.ranges[203] = 0.67
         self.node.scan_callback(scan)
         _, sides = self.node.build_status_packets()
         self.assertAlmostEqual(float(self.fields(sides)["CF"]), 67.0, delta=0.1)

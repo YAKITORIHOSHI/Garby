@@ -57,6 +57,7 @@ class RoutePlace:
         self._at_ms = 0          # when the point last changed
         self._arrival = None     # {"point", "name", "confirmedAt", "source"} of POINT_A/B
         self._reverse_route = ""  # "O"/"R" of the reverse run in progress
+        self._bin_to_empty = False  # back at the Base, the bin not seen emptied since
         self._dirty = False      # retry a failed disk save on repeated route evidence
         self._load()
 
@@ -65,6 +66,20 @@ class RoutePlace:
     def point(self):
         with self._lock:
             return self._point
+
+    @property
+    def bin_to_empty(self):
+        """GARBY drove back to the Base and its bin has not been seen emptied since: no threshold
+        may start the next run (owner, 2026-12-24: it "randomly runs again going to Collection").
+        Kept here because the executor's own hold ends with its power or 18 s without the Pi."""
+        with self._lock:
+            return self._bin_to_empty
+
+    def on_bin_emptied(self):
+        with self._lock:
+            if self._bin_to_empty:
+                self._bin_to_empty = False
+                self._save(self._record_locked())
 
     def snapshot(self):
         """(point, changed-at ms, last arrival dict or None)."""
@@ -115,7 +130,8 @@ class RoutePlace:
             self._reverse_route = ""
             if point != self._point:
                 self._set_locked(point, "OPERATOR")
-            elif self._dirty:
+            elif self._dirty or self._bin_to_empty:
+                self._bin_to_empty = False
                 self._save(self._record_locked())
         return True
 
@@ -156,6 +172,7 @@ class RoutePlace:
             return False
         now_ms = int(self._clock() * 1000)
         self._point, self._source, self._at_ms = point, source, now_ms
+        self._bin_to_empty = self._came_back()
         if point in (POINT_A, POINT_B):
             self._arrival = {"point": point, "name": NAMES[point], "confirmedAt": now_ms,
                              "source": source}
@@ -165,9 +182,12 @@ class RoutePlace:
         self._save(self._record_locked())
         return True
 
+    def _came_back(self):
+        return self._point == POINT_A and self._source in ("RETURN_COMPLETE", "REVERSE_COMPLETE")
+
     def _record_locked(self):
         return {"point": self._point, "source": self._source, "at": self._at_ms,
-                "arrival": self._arrival}
+                "arrival": self._arrival, "binToEmpty": self._bin_to_empty}
 
     def _load(self):
         try:
@@ -185,6 +205,7 @@ class RoutePlace:
         self._point = data["point"]
         self._source = str(data.get("source") or "")[:40]
         self._at_ms = data.get("at") if isinstance(data.get("at"), int) else 0
+        self._bin_to_empty = data.get("binToEmpty", self._came_back()) is True
         arrival = data.get("arrival")
         if (isinstance(arrival, dict) and arrival.get("point") in (POINT_A, POINT_B)
                 and isinstance(arrival.get("confirmedAt"), int)):

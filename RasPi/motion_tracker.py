@@ -139,7 +139,8 @@ MOVER_SLOW_GAP_CM = 200.0
 # not coming at it) while closing on it at least this fast, relative to GARBY, and then only
 # within the gaps above; it holds a turn only while closing that fast on the spin circle. A
 # walker at GARBY's pace (0), a slow one, one passing beside, near or not, holds nothing.
-# 100 cm/s: a person walking 1.4 m/s or faster behind GARBY at its 42 cm/s, or 1.0 m/s or faster
+# 100 cm/s: a person walking 1.5 m/s or faster behind GARBY at its 54 cm/s (1.4 at the 42 cm/s
+# cruise before 2026-12-05), or 1.0 m/s or faster
 # at it while it stands (the tracker calls anything under ~0.55 m/s still). Not while GARBY backs
 # into its parking spot: there it is the one closing in (unchanged).
 REAR_MOVER_MIN_CLOSING_CM_S = 100.0

@@ -7,19 +7,26 @@ stops for people and obstacles, and resumes on its own when the path is clear.
 
 ## What it does
 
-- **Starts a run by itself** when the bin is heavy enough (load cell at 4 kg or more, confirmed
-  twice) or the gas sensors read dangerous levels (confirmed three times), or when an operator
-  confirms **Manual disposal** on the monitor or **Go to the Collection area** in the Android app
-  (both only while GARBY is at the Base), even before the bin, weight or gas thresholds are reached.
+- **Starts an outbound run automatically from armed idle at Base.** Weight at or above
+  4.00 kg, bin echoes at 90 cm or closer, or gas readings at the configured threshold can
+  each request the route after 10 seconds of fresh readings at threshold. The Pi checks
+  the bin level at three-second intervals. A qualified threshold sounds a 4 s buzzer alarm
+  (also with the emergency stop on). GARBY then starts the route by itself, including
+  after **Release stop**. At Base it also releases an emergency stop that was on before the
+  alarm; a stop pressed during the alarm holds it. The log says
+  which threshold was reached and, when nothing starts, why. **Manual disposal** on the
+  monitor and **Go to the Collection area** in the Android app also work at Base.
+  [Automatic disposal and thresholds](SYSTEM_ARCHITECTURE.md#automatic-disposal-2026-11-25)
 - **Follows a calibrated route.** Turns are measured with an MPU6050 gyro and end where the
   hallway walls seen by the LiDAR say GARBY is square. The long hallway run steers itself onto the
   centre line while it drives; before it starts, GARBY only checks, standing still, that it is
   lined up with its hallway (if not, it stops with a route fault instead of driving).
-- **Stops for anything in its way** and waits instead of trying to steer around it: the LiDAR
-  watches its path and predicts people or objects moving toward it, and a low ultrasonic sensor
-  on a sweeping servo watches for chairs, bins and other low objects on the long hallway run.
-  Leaving a spot, turns and parking use the LiDAR without obstacle sonar. While held it beeps, drops
-  to a low-power mode, and continues automatically once the path has been clear for a moment.
+- **Checks for obstacles.** The LiDAR watches the path and tracks objects moving toward it.
+  A low VL53L1X sensor sweeps for returns near floor level while leaving a parking spot
+  and along the long hallway. GARBY waits through an in-path obstacle and resumes after
+  fresh clearance. Something that stands still beside its path does not stop it. Beside a low
+  obstacle in the hallway it can make a small steering correction when the opposite side is clear.
+  Turned off its line, it slows with the tilt and steers back to the centre.
 - **Lets people know it is coming** with a short beep while driving.
 - **Reports its state** on the Raspberry Pi monitor, to an Android app through Firebase, and by
   SMS for important events (blocked for a long time, route fault, emergency stop, outages).
@@ -32,8 +39,8 @@ stops for people and obstacles, and resumes on its own when the path is clear.
 | --- | --- | --- | --- |
 | Supervisor | Raspberry Pi 5, YDLIDAR X3, ROS 2 | `RasPi/` | Reads the LiDAR, decides whether the path is clear, fits the hallway walls, predicts moving objects, runs the monitor, talks to the bridge over Bluetooth LE, publishes to Firebase |
 | Bridge | ESP32-S3 with an MPU6050 | `BLE_Receiver-Final/` | Receives path decisions over BLE, streams the robot's heading, forwards wall measurements, relays commands to the executor over UART |
-| Executor | ESP32, two stepper drivers, sonar on a servo, buzzer, HX711 load cell, Air780E modem | `MAIN_EXECUTOR_CODE/` | Drives the routes and turns, steers, enforces every stop, starts runs, sends SMS |
-| App | Android phone | [Garby-Mobile-App](https://github.com/YAKITORIHOSHI/Garby-Mobile-App) | Dashboard, operator controls and the LiDAR map, confirmed manual disposal and return-to-base requests |
+| Executor | ESP32, two stepper drivers, VL53L1X on a servo, buzzer, HX711 load cell, Air780E modem | `MAIN_EXECUTOR_CODE/` | Drives the routes and turns, steers, enforces every stop, starts runs, sends SMS |
+| App | Android phone | [Garby-Mobile-App](https://github.com/YAKITORIHOSHI/Garby-Mobile-App) | Dashboard, operator controls, LiDAR map, Optical range sweep, confirmed manual disposal and return-to-base requests |
 
 A separate sensor board (bin fill ultrasonic, MQ4/MQ135/MQ137 gas sensors) connects to the Pi
 by serial. Wiring for every pin: [`MAIN_EXECUTOR_CODE/PINOUTS.txt`](MAIN_EXECUTOR_CODE/PINOUTS.txt).
@@ -60,7 +67,7 @@ Android APK separately from
   built in `~/ros2_ws`; Python 3 with `RasPi/requirements-firebase.txt` (or the lean
   `RasPi/requirements.txt` without cloud features); `python3-tk` for the monitor window.
 - **Firmware:** Arduino IDE or `arduino-cli` with the ESP32 core 3.3, and the libraries
-  ESP32Servo, FastAccelStepper, HX711 and NimBLE-Arduino.
+  ESP32Servo, FastAccelStepper, HX711, NimBLE-Arduino and Pololu VL53L1X.
 - **App:** Android Studio with a JDK (see the separate [app repository](https://github.com/YAKITORIHOSHI/Garby-Mobile-App)).
 - **Firebase:** a project with a Realtime Database. The Pi needs a Firebase Admin service-account
   key; never commit it.
@@ -129,10 +136,13 @@ To look at the monitor without any robot hardware: `python3 tools/preview_ui.py`
   LiDAR read-only for the front, back and sides, obstacle sonar on/off and **Restart Pi +
   bridge + executor**. Read only keeps the readings but stops that group holding the motors:
   Sides lets GARBY move with something right beside it (a spin also needs Front/Back read
-  only). Everything is back on when the monitor restarts. GARBY only starts moving when you
-  press a button: changing a read-only switch during a route, or opening the monitor while
-  a route from before is still running, stops it until you choose Continue run, Reverse to
-  start or Release stop. A greyed-out button says why it is unavailable when clicked; a hold names
+  only). Everything is back on when the monitor restarts. Changing a read-only switch during a
+  route or opening the monitor while a route is still running latches Emergency Stop until you
+  choose Continue run, Reverse to start or Release stop. After Release stop a full bin at
+  Base starts the run by itself after its alarm. After a Developer test that moved the wheels,
+  or Reverse to start, it waits for Go or for the place to be set to Base (after a reverse
+  also for the bin to be emptied). A greyed-out button explains why it is
+  unavailable when clicked. A hold names
   where the obstacle is. On the map, state/notices, scan status, range, hit count and map
   captions are in the right sidebar with the bin sensors; scroll it for more details. The
   map fills the space beside it. Other tabs keep state/notices in their header. The *Log*
@@ -175,6 +185,12 @@ To look at the monitor without any robot hardware: `python3 tools/preview_ui.py`
   saved log; `status`, `logs`, `stop` and `doctor` do what they say. The Android app is then the
   monitor and the controls: its **Controls** tab has the same actions as the monitor's, its
   **Map** tab shows the LiDAR map, and an **EMERGENCY STOP** button sits under every screen.
+  The phone’s **Developer** section has **Optical range sweep** below Bench status. Use **Start sweep**
+  from stationary IDLE to view the low front sensor’s horizontal surface profile, even without a LiDAR scan.
+  Select **50 cm** or **1 m** for a close view of a chair leg or similar object at sensor height.
+  The regular **Map** also shows low optical returns and connects nearby measurements at
+  similar depths. [Optical surface sweep](docs/optical-surface-sweep-2026-12-01.md) ·
+  [Route optical ranging](docs/route-optical-sweep-2026-12-02.md)
   Its **Danger** section reboots or shuts down the Raspberry Pi (`sudo systemctl`), or restarts
   the Pi and both controllers. Each needs the emergency stop on, confirmed by the controllers
   while they are connected, and leaves it on. Shut down, then wait about 20 s before switching
@@ -182,7 +198,7 @@ To look at the monitor without any robot hardware: `python3 tools/preview_ui.py`
   The phone's stop travels over the internet: keep a way to stop the robot at the robot.
   Setup: [`docs/phone-control-headless-2026-11-15.md`](docs/phone-control-headless-2026-11-15.md).
 - **Manual disposal after school.** With GARBY idle at base, press **Manual disposal** on
-  the monitor or app, then confirm **Start manual disposal?**. Bin level, gas and weight
+  the monitor or app, then confirm **Start manual disposal?**. Bin level and weight
   thresholds may be below their automatic trigger values or unavailable. GARBY uses the
   usual outbound route; obstacles, stale path/heading evidence and emergency stop still
   hold the motors. The app shows whether GARBY accepted the request; acceptance is not
@@ -190,9 +206,10 @@ To look at the monitor without any robot hardware: `python3 tools/preview_ui.py`
   App setup and Windows build steps: [`docs/manual-disposal-2026-11-13.md`](docs/manual-disposal-2026-11-13.md).
 - **A run.** Once started, GARBY drives the outbound route and beeps every 1.2 s. If something
   blocks it, it stops, chirps twice every 2 s, and continues by itself when the path is clear; a
-  long wait switches to low power. On the way out of a spot, in both turns and while parking only
-  moving objects (and, leaving, anything right in front) stop it; on the long hallway every check
-  applies. Leaving a spot it drives straight out and stops at the centre of the hallway, where
+  long wait switches to low power. Leaving a spot, the LiDAR checks moving objects and
+  near-front contact. The low optical sweep also checks for obstacles through the planned
+  approach to the turn. The route turns and backing keep their LiDAR checks.
+  The long hallway uses both sensors. Leaving a spot it drives straight out and stops at the centre of the hallway, where
   the LiDAR measures it midway between the wall ahead and the wall behind (it slows for the last
   few centimetres; with no walls in view it drives its usual 8200 steps). The turns end where the
   LiDAR walls say it is square; on the hallway it steers itself onto the centre line while it
@@ -243,7 +260,7 @@ python3 -B tools/run_firmware_tests.py                     # firmware logic test
 
 - The LiDAR sits on top of the bin, so it sees what crosses its plane at about chest height.
   It cannot tell a person from an object, and it does not see children, chairs or bins below
-  that plane; the low front sonar covers only the area ahead.
+  that plane. The low front VL53L1X covers the area ahead at its mounting height.
 - The wheels are driven open loop (no encoders): slip is not detected, and stopping distance
   must be measured on the real floor with the real payload.
 - Test with someone in charge of the emergency stop until the robot has been accepted on the floor.

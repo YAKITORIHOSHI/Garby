@@ -337,6 +337,59 @@ int main() {
   check(ok && wheels() == -2 * 8200 && sent("square=TURN_NO_WALL"),
         "with no wall measured the route's backing is the owner's 8200 steps");
 
+  // 13. The 2026-12-05 17:39 Collection parking: the wall measured 1.5 degrees off ([PARK
+  // rear=CORRECTING err=-1.50]), then the check after the correction did not come within the 4 s
+  // (a person behind GARBY). The measured wall was dropped and it backed the blind 8200 steps,
+  // "far from the wall again". The wall it measured still sets the travel; it is in view again
+  // while backing, so the contact guard ends the move at it.
+  fresh();
+  plant.rearWall = true;
+  plant.stepsPerCm = 147.0;
+  plant.rearEdgeCm = 22.0;
+  plant.rearWallXCm = plant.xCm - 95.4;
+  plant.minRearGapCm = 1e9;
+  plant.thetaDeg = 1.5;
+  t0 = fakeNow;
+  tickHook = [&] {
+    if (sent("[PARK rear=CORRECTING")) plant.rearValid = sent("[PARK back=START");
+    if (fakeNow - t0 > 60000) resetQueued = true;
+  };
+  ok = backIntoPlace(PARK_BACK_STEPS);
+  std::printf("INFO wall measured once, the check after the correction missed: rear stopped %.1f cm from the wall "
+              "after %ld steps\n", plant.rearGapCm(), -wheels() / 2);
+  check(ok && sent("[PARK rear=NO_WALL") && sent("square=TURN_NO_WALL") && !sent("wall=-1.0") &&
+        sent("[PARK back=WALL_GUARD") && plant.minRearGapCm > 0.0 && plant.rearGapCm() < 2.5,
+        "a wall measured before the squaring check missed still takes the backing to the wall");
+
+  // 14. Someone behind GARBY hides the wall for as long as it squares up and backs (Collection
+  // parking, 2026-12-05 17:39; owner, 2026-12-24: "The parking was far again from the wall for
+  // Collection Point"). The blind 8200 steps end about 17 cm short. Standing there, GARBY sees the
+  // wall again and backs the rest to it. The same when the wheels cover a third less than expected.
+  for (const bool hidden : {true, false}) {
+    fresh();
+    plant.rearWall = true;
+    plant.stepsPerCm = hidden ? 147.0 : 172.0;
+    plant.rearWallXCm = plant.xCm - (hidden ? 95.4 : 85.0);
+    plant.minRearGapCm = 1e9;
+    bool backed = false;
+    double firstGap = 0.0;
+    t0 = fakeNow;
+    tickHook = [&] {
+      if (!backed && count("[BACK:END]") == 1) { backed = true; firstGap = plant.rearGapCm(); }
+      // Seen while it squares up in the second case, and in both once the first move has ended.
+      plant.rearValid = backed || (!hidden && !sent("[PARK back=START"));
+      if (fakeNow - t0 > 60000) resetQueued = true;
+    };
+    ok = backIntoPlace(PARK_BACK_STEPS);
+    std::printf("INFO %s: the first move ended %.1f cm from the wall, the parking %.1f cm (nearest %.1f) after %ld steps\n",
+                hidden ? "wall hidden until GARBY stands" : "wheels covering less than expected, the wall lost on the way",
+                firstGap, plant.rearGapCm(), plant.minRearGapCm, -wheels() / 2);
+    check(ok && firstGap > 3.0 && sent("[PARK back=WALL_GUARD") && plant.minRearGapCm > 0.0 && plant.rearGapCm() < 2.5 &&
+          -wheels() / 2 <= PARK_BACK_STEPS,
+          hidden ? "a wall hidden until GARBY stands short of it: it backs the rest to the wall"
+                 : "wheels that covered less than expected: it backs the rest to the wall");
+  }
+
   if (failures) { std::fprintf(stderr, "%d rear parking check(s) failed\n", failures); return 1; }
   std::printf("Rear parking checks PASS\n");
   return 0;

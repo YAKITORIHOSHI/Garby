@@ -75,7 +75,7 @@ class MoversOnlyNoticeTests(unittest.TestCase):
         self.assertIn("step 1 of 5: straight", self.leg("[LEG:OF:0/5:S:21]").describe())
 
     def test_the_description_says_what_holds(self):
-        self.assertIn("leaving: only moving objects", self.leg(LEAVING).describe())
+        self.assertIn("leaving: LiDAR checks moving objects", self.leg(LEAVING).describe())
         self.assertIn("turn: only the spin circle and moving objects", self.leg(END_TURN).describe())
         self.assertIn("parking: only moving objects", self.leg(BACKING).describe())
         self.assertNotIn("only", self.leg(HALLWAY).describe())

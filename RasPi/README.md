@@ -63,6 +63,22 @@ changed`; `pi_health_log.py`, `docs/pi-heat-resets-2026-11-18.md`). Throttle bit
 voltage need the `video` group (the boot service has it; `install_startup.py` adds the robot
 account). Telemetry only.
 
+Start-up and power (2026-11-27, `docs/startup-safety-2026-11-27.md`):
+- At start the log names the supply and the USB limit the Pi's USB ports share (`Pi supply:
+  ...`, `power_watch.py`). After that, each USB over-current trip gives a WARNING with what to do,
+  and the LiDAR driver waits 30-120 s before it starts again.
+- A previous run that ended without its shutdown is named at the next start, as a power loss or
+  reset, or as a kill or crash (`run_record.py`).
+- `Start-up: <part> ready after N s` for the LiDAR, sensor board, controllers, S3 heading,
+  network time and cloud, then `Start-up complete`, or after 90 s what is still missing. A
+  firmware that differs from this `RasPi/`'s expectation, and a controller restart after a
+  brownout or a crash, are named (`startup_report.py`). `run_headless.sh status` shows the
+  firmware IDs.
+- The Pi has no clock battery. Phone requests other than the emergency stop wait until a time
+  server sets the clock, and the clock step is logged (`clock_state.py`).
+- Gas counts toward its threshold after a 180 s heater warm-up, and no automatic run starts in
+  the first 60 s after the Pi or the executor starts.
+
 Omit `--headless` to open the monitor in a desktop session. If `DISPLAY` is
 missing, Tk is unavailable, or the display cannot be opened, the bridge logs
 the reason and runs headlessly. Display selection happens before ROS and
@@ -238,7 +254,7 @@ user must already have permission: `sudo -n systemctl reboot` through the rule
 `systemctl --no-ask-password reboot` (the Pi's own screen, or `49-garby-reboot.rules`);
 if permission is denied, the monitor reports the failure and keeps STOP latched.
 
-**Reboot / Shut down Raspberry Pi** (the phone's Danger tab, owner 2026-11-18,
+**Reboot / Shut down Raspberry Pi** (from the phone, owner 2026-11-18,
 `pi_power.py`) restart or power off the Pi alone with `sudo -n systemctl reboot|poweroff`.
 They need the emergency stop latched, confirmed by the controllers while they are connected;
 without a controller link the request latches the stop itself (nothing reaches the wheels
@@ -270,10 +286,26 @@ to restore its thresholds:
   LiDAR distance thresholds only. Both groups return to checks on when the Pi
   process restarts.
 
-**Manual disposal** asks **Start manual disposal?** before starting the normal outbound route from
-IDLE. It bypasses the weight and bin/gas trigger thresholds; it does not need a
-valid scale reading, sensor-board data, or Firebase. Automatic triggering still
-works as before. The route continues to use its normal motion and obstacle gates.
+**Manual disposal** asks **Start manual disposal?** before starting the normal outbound route
+from idle at Base. It works with or without the bin sensors, load cell or Firebase.
+Automatic disposal can run from armed idle at Base after any one source qualifies.
+The executor checks 10 s of fresh conversions at or above 4.00 kg. The Pi checks bin
+echoes at 40 cm or closer at three-second intervals and requires fresh evidence across
+at least 10 s, with at least three confirmations. Exactly three-second reports first
+span 10 s at the 12 s check. Gas needs 10 s at its configured threshold after heater
+warm-up. A lower, invalid or stale reading breaks the corresponding streak.
+The Pi sends both qualifications in its `SENSOR` frame about once a second in every
+state. The executor's buzzer sounds for 4 s when a source qualifies, including while
+the emergency stop is on. At Base, with the stop released and evidence still fresh,
+the executor starts the normal gated route after the warning. The app and monitor
+can both be closed.
+
+`bin_alerts.py` logs the executor's threshold lines in plain words: "Buzzer alarm:
+weight threshold reached (4.31 kg)", "Automatic run waits: …" with the reason,
+"Scale: …" with the HX711 raw counts, zero and state. A sensor-board line that
+cannot be used, or a sensor whose line stops while the others arrive, is logged too,
+and the sensor board on the phone's Status tab names it.
+[Automatic disposal and thresholds](../SYSTEM_ARCHITECTURE.md#automatic-disposal-2026-11-25)
 
 The button enables only after the Pi's BLE readiness write, the bridge/executor
 handshake, and fresh executor readiness plus IDLE reports have completed. A BLE
@@ -346,7 +378,7 @@ sketches and the complete Pi directory together.
 - `GARBY_BLE_ADDRESS` — optional fixed BLE MAC/address
 - `GARBY_BLE_DEVICE_NAME` — default `GarbyESP32`
 - `GARBY_LIDAR_YAW_OFFSET_DEG` — physical LiDAR yaw correction; default `0`, must be hardware-verified
-- `GARBY_CHASSIS_WIDTH_CM` (60), `GARBY_CHASSIS_FRONT_CM` (30), `GARBY_CHASSIS_REAR_CM` (30), `GARBY_LIDAR_Y_OFFSET_CM` (0), `GARBY_ROTATION_X_CM` (0) — chassis outline relative to the LiDAR for the chassis zones and wall fits (`hallway_geometry.py`); unmeasured defaults except the width, see `docs/navigation-2026-11-11.md`
+- `GARBY_CHASSIS_WIDTH_CM` (44, measured), `GARBY_CHASSIS_FRONT_CM` (30), `GARBY_CHASSIS_REAR_CM` (22), `GARBY_LIDAR_Y_OFFSET_CM` (0), `GARBY_ROTATION_X_CM` (0) — chassis outline relative to the LiDAR for the chassis zones and wall fits (`hallway_geometry.py`); unmeasured defaults except the width, see `docs/navigation-2026-11-11.md`
 - `GARBY_LEAVING_CONTACT_CM` — default `25`. Leaving a parking spot only moving objects and
   anything this close ahead of the front edge hold GARBY (2026-11-19 evening); `0` = moving objects only
 - `GARBY_LIDAR_DTR` — YDLIDAR motor-DTR support; default `false` for the X3
@@ -357,6 +389,9 @@ sketches and the complete Pi directory together.
 - `GARBY_FIREBASE_CREDENTIALS` — optional Firebase service-account JSON path;
   otherwise discover the key in `RasPi/Firebase/`
 - `GARBY_FIREBASE_DATABASE_URL` — override RTDB URL
+- `GARBY_SCALE_ZERO_FILE` — default `~/.local/state/garby/scale-zero.json`: the last ten
+  power-on zeros of the scale, used only to warn that GARBY was switched on with weight in
+  the bin (2026-11-25)
 
 Do not change UUIDs, path packet format, stale timeout, or LiDAR orientation without updating `../SYSTEM_ARCHITECTURE.md` and re-running the coordinated audit.
 

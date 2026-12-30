@@ -135,11 +135,12 @@ class LidarOrientationTests(unittest.TestCase):
         mirror = {"FRONT": "FRONT", "BACK": "BACK", "LEFT": "RIGHT", "RIGHT": "LEFT",
                   "FRONT_LEFT": "FRONT_RIGHT", "FRONT_RIGHT": "FRONT_LEFT",
                   "BACK_LEFT": "BACK_RIGHT", "BACK_RIGHT": "BACK_LEFT"}
-        scan = fixtures.RuntimeTests.scan([1 + index / 360 for index in range(360)])
         for yaw in (0, 30, -90):
             with self.subTest(yaw=yaw):
-                original = self.produce(self.runtime(yaw=yaw, reflect="0"), scan)[0]
-                reflected = self.produce(self.runtime(yaw=yaw, reflect="1"), scan)[0]
+                # Each scan is made after its runtime: loading several outlasts a scan's 0.8 s.
+                original, reflected = (
+                    self.produce(self.runtime(yaw=yaw, reflect=reflect), fixtures.RuntimeTests.scan(
+                        [1 + index / 360 for index in range(360)]))[0] for reflect in ("0", "1"))
                 for side, opposite in mirror.items():
                     self.assertEqual(reflected.history[side][-1], original.history[opposite][-1])
 

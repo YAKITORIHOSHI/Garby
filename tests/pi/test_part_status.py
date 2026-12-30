@@ -1,7 +1,10 @@
 """The phone's general status (owner, 2026-11-19): RasPi and MCU parts, display only."""
 import raspi_path  # noqa: F401  (puts the deployable RasPi/ folder on sys.path)
+import queue
 import unittest
+from unittest.mock import patch
 
+import test_runtime as fixtures
 from bridge_core import SENSOR_SPECS
 from part_status import (CAUTION, FAULT, OK, REPORT_MAX_AGE_S, UNKNOWN, PartTracker,
                          lidar_part, sensor_board_part)
@@ -40,6 +43,49 @@ class PiPartTests(unittest.TestCase):
         self.assertEqual(sensor_board_part(True, readings, SENSOR_SPECS)["state"], OK)
         readings["ultrasonic"] = 999.0   # the board's own "no echo" sentinel
         self.assertIn("level", sensor_board_part(True, readings, SENSOR_SPECS)["detail"])
+
+
+class BlindDirectionTests(unittest.TestCase):
+    """Owner, 2026-12-24: the Activity tab warned about the LiDAR while the Map read fine. A flat
+    thing 9 cm behind it, nearer than its 10 cm minimum, left the back without returns for hours."""
+
+    def setUp(self):
+        self.runtime = fixtures.load_runtime()
+        self.node = self.runtime.LidarDistanceReader(None, queue.Queue())
+        self.runtime._lidar_node_ref = self.node
+        self.runtime.lidar_driver_status.set("running", "LiDAR driver running")
+        self.now = 1000.0
+
+    def scan(self, blind=()):
+        scan = fixtures.RuntimeTests.scan()
+        for degrees in blind:
+            scan.ranges[degrees % 360] = 0.0
+        with patch.object(self.runtime.time, "monotonic", return_value=self.now):
+            self.node.scan_callback(scan)
+            return self.runtime.current_parts()["pi"]["lidar"]
+
+    def test_a_blind_direction_is_named_and_is_not_a_starting_or_dead_lidar(self):
+        back = range(-30, 31)  # index 0 is straight behind
+        self.assertEqual(self.scan()["state"], OK)
+        self.now += 0.2
+        self.assertEqual(self.scan(back)["state"], OK, "one empty scan is no warning")
+        self.now += 4.0
+        part = self.scan(back)
+        self.assertEqual(part["state"], CAUTION)
+        self.assertIn("Scanning", part["detail"])
+        self.assertIn("blind at the back:", part["detail"])
+        self.assertNotIn("Starting", part["detail"])
+        self.assertTrue(self.runtime.collect_notice_health()["lidar"], "no 'LiDAR down' SMS for it")
+        self.assertTrue(self.runtime.collect_health_status()["lidarHealthy"])
+        self.assertIn("B=S", self.node.build_status_packets()[0], "motion still waits for that direction")
+        self.now += 0.2
+        self.assertEqual(self.scan(), {"state": OK, "detail": "Scanning"})
+
+    def test_scans_that_stop_are_not_called_starting(self):
+        self.scan()
+        self.runtime.lidar_streaming.clear()
+        self.assertIn("stopped arriving", self.runtime.current_parts()["pi"]["lidar"]["detail"])
+        self.assertIn("waiting for its first scan", lidar_part(False, {"phase": "running"})["detail"])
 
 
 class McuPartTests(unittest.TestCase):

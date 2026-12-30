@@ -115,9 +115,20 @@ int main() {
 
 #ifndef LEAVING_CENTRE_BEFORE_CHANGE
   check(sent("[HEADING CENTRE end=LIDAR"), "and says the LiDAR ended it");
-  check(watch.maxSpeed >= MAX_SPEED * 9 / 10 && watch.speedNearCentre > 0 &&
+  check(watch.speedNearCentre > 0 &&
         watch.speedNearCentre <= HeadingControl::LEAVING_CENTRE_SPEED_HZ * 21 / 20,
-        "it sets off at the route speed and covers its last centimetres slowly");
+        "it covers its last centimetres slowly");
+  // These wheels take a new speed at once (no ramp): the route speed shows only where its brake
+  // to the slow speed fits before the last 10 cm. On the floor the ramp reaches about 4700
+  // steps/s in 40 cm, whatever MAX_SPEED is (2026-12-05: 8000).
+  fresh();
+  leave(55.0);
+  std::printf("INFO centre 55 cm out: top %u, within 5 cm of the centre %u steps/s\n",
+              (unsigned)watch.maxSpeed, (unsigned)watch.speedNearCentre);
+  check(watch.maxSpeed >= MAX_SPEED * 9 / 10 && watch.speedNearCentre > 0 &&
+        watch.speedNearCentre <= HeadingControl::LEAVING_CENTRE_SPEED_HZ * 21 / 20 &&
+        std::fabs(offCentre()) <= 1.5,
+        "with room to brake (the centre 55 cm out) it sets off at the route speed and ends slowly");
 
   // 2. Wheels covering more or less than the assumed 147 steps per cm.
   const double rates[] = {140.0, 156.7, 78.4};

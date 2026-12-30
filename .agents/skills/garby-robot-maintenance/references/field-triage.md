@@ -92,6 +92,22 @@ supply and caps USB current, which matters because the LiDAR motor runs from USB
   also feeds the `[HEALTH]` thermal state and SMS power alarm.
 - Do not read `soc:firmware/get_throttled`: it logs a kernel WARN. `journalctl -k | grep -i voltage` shows history.
 
+## Power cuts, USB trips and start-up (since 2026-11-27)
+
+| Line | Meaning | Next step |
+| --- | --- | --- |
+| `Pi supply: a 3000 mA supply ... 0.6 A` | No 5 V/5 A USB-PD: all USB ports share 600 mA | LiDAR + sensor board heaters trip it. Give them their own 5 V, or use the 5 A supply |
+| `USB power limit tripped (over-current on usb2-port1, ...)` | Every USB device lost power for a moment | As above. The LiDAR then waits 30-120 s before restarting |
+| `The Pi lost power or reset while GARBY was running` | The previous run left no shutdown: power cut, cable or supply dip | Read its `Last seen:` voltage and throttling. Check the Pi's supply and cable |
+| `... ended without its normal shutdown in this same Pi session` | The process was killed or crashed | The journal (`journalctl -u garby-bridge`) has the exit |
+| `The S3 bridge restarted after a brownout` / `The executor restarted after a brownout` | That board's supply dipped | Measure its 5 V while the motors start |
+| `The executor has not reported its firmware` | Usually a build older than `STARTUP-20261127` | Upload the whole `MAIN_EXECUTOR_CODE` sketch |
+| `The <board> runs firmware X; this RasPi/ expects Y` | Sketch and board differ | Upload the named sketch, whole |
+| `Phone requests wait: the Pi's clock is not set yet` | No time server yet (no clock battery) | Normal for seconds after boot. Past 120 s: network or UDP 123 blocked |
+| `Start-up after 90 s: still waiting for ...` | Parts not ready 90 s after start | Each part's own lines above say why |
+
+`bash RasPi/run_headless.sh status` shows the firmware each board reported.
+
 ## Robot stopped and will not resume
 
 Check the GUI motion hold, the `[MOTION:...]` log line, or the SMS reason:

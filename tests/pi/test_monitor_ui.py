@@ -320,7 +320,8 @@ class CircularCanvasTests(unittest.TestCase):
             points_m=((1, 0),), acquired_at=100, yaw_offset_deg=0,
             markers=((2.0, 0.5, "person", -1.2, 0.0), (1.0, -1.0, "moving", 0.0, 0.6),
                      (3.0, 0.0, "object", 0.0, 0.0), (1.0, 1.0, "ghost", 0.0, 0.0),
-                     (math.nan, 0.0, "person", 0.0, 0.0), (9.0, 0.0, "person", 0.0, 0.0)))
+                     (math.nan, 0.0, "person", 0.0, 0.0), (9.0, 0.0, "person", 0.0, 0.0),
+                     (2.5, 0.6, "door", 0.0, 0.0)))
         with patch.object(monitor_ui.time, "monotonic", return_value=100.1):
             gui._render_scan()
             dot, line = canvas.items[gui._map_marker_dots[0]], canvas.items[gui._map_marker_lines[0]]
@@ -331,12 +332,14 @@ class CircularCanvasTests(unittest.TestCase):
             self.assertGreater(line["coords"][3], line["coords"][1])
             self.assertEqual(canvas.items[gui._map_marker_dots[1]]["fill"], monitor_ui.RADAR["moving"])
             self.assertEqual(canvas.items[gui._map_marker_squares[2]]["state"], "normal")
+            self.assertEqual(canvas.items[gui._map_marker_squares[2]]["fill"], monitor_ui.RADAR["object"])
             self.assertEqual(canvas.items[gui._map_marker_dots[2]]["state"], "hidden")
+            self.assertEqual(canvas.items[gui._map_marker_squares[3]]["fill"], monitor_ui.RADAR["door"])
             # Unknown kinds and invalid numbers are dropped; one beyond the 4 m
             # view is counted but not drawn.
             self.assertEqual(sum(canvas.items[item]["state"] == "normal"
                                  for item in gui._map_marker_dots), 2)
-            self.assertIn("2 likely people · 1 moving object · 1 object", gui.map_info_lbl.text)
+            self.assertIn("2 likely people · 1 moving object · 1 object · 1 open door", gui.map_info_lbl.text)
         with patch.object(monitor_ui.time, "monotonic", return_value=100.81):
             gui._render_scan()
         for pool in (gui._map_marker_dots, gui._map_marker_lines, gui._map_marker_squares):
@@ -1148,7 +1151,7 @@ class DashboardTests(unittest.TestCase):
         gui = self.dashboard(request_ultrasonic=lambda enabled: None,
                              request_release_stop=lambda: None, request_system_reset=lambda: None,
                              request_continue_run=lambda: None, request_reverse_run=lambda: None)
-        self.assertEqual(gui.ultrasonic_btn.cget("text"), "Ultrasonic: unknown")
+        self.assertEqual(gui.ultrasonic_btn.cget("text"), "ToF + servo: unknown")
         self.assertIn("unconfirmed", gui.stop_status_lbl.cget("text"))
         for button in (gui.ultrasonic_btn, gui.release_btn, gui.reset_btn, gui.continue_btn,
                        gui.reverse_btn):
@@ -1162,7 +1165,7 @@ class DashboardTests(unittest.TestCase):
             status.update(pending=True, message="Awaiting sonar acknowledgement")
             return dict(status)
         gui = self.dashboard(request_ultrasonic=toggle)
-        self.assertEqual(gui.ultrasonic_btn.cget("text"), "Disable ultrasonic")
+        self.assertEqual(gui.ultrasonic_btn.cget("text"), "Disable ToF + servo")
         status["can_configure"] = False
         gui.ultrasonic_btn.invoke()
         self.assertEqual(calls, [])
@@ -1175,7 +1178,7 @@ class DashboardTests(unittest.TestCase):
         status.update(pending=False, ultrasonic_enabled=False)
         self.poll(gui)
         self.assertIn("default view", gui.ultrasonic_status_lbl.cget("text"))
-        self.assertEqual(gui.ultrasonic_btn.cget("text"), "Enable ultrasonic")
+        self.assertEqual(gui.ultrasonic_btn.cget("text"), "Enable ToF + servo")
 
     def test_emergency_stop_needs_no_connection_or_confirmation(self):
         calls = []
@@ -1329,7 +1332,7 @@ class DashboardTests(unittest.TestCase):
     def test_developer_banner_explains_greyed_out_buttons_and_running_tests(self):
         # Owner, 2026-11-15: greyed-out buttons with no reason were the hardest part.
         self.health["developer_tests"] = {"enabled": False, "pending": False,
-            "blocked": "Emergency stop is on. Release it on the Controls tab first.",
+            "blocked": "Emergency stop is on. Release it first.",
             "message": "\u201cForward\u201d finished. Normal safety checks are back on."}
         gui = self.dashboard(request_developer_test=lambda *args: None)
         self.poll(gui)
@@ -1596,7 +1599,7 @@ class DashboardTests(unittest.TestCase):
         self.health.update(robot_state="IDLE", operator_controls={"emergency_stopped": True},
                            operator_pause="LiDAR read-only changed (Sides read only) while a route "
                                           "was running. Choose Continue run, Reverse to start, or "
-                                          "Release stop (Controls tab).")
+                                          "Release stop.")
         self.poll(gui)
         text = gui.motion_hold_lbl.cget("text")
         self.assertTrue(text.startswith("Stopped for you to decide:"))
@@ -1642,7 +1645,7 @@ class DashboardTests(unittest.TestCase):
         with patch.object(monitor_ui.messagebox, "askyesno", return_value=True) as confirm:
             gui.run_start_btn.invoke()
         self.assertEqual(calls, [("run", [("F", 10000), ("L", 980)], 3000, 6000)])
-        self.assertIn("No LiDAR, sonar or gyro checks", confirm.call_args.args[1])
+        self.assertIn("No LiDAR, ToF or gyro checks", confirm.call_args.args[1])
         self.assertIs(confirm.call_args.kwargs["parent"], gui.developer_window)
         gui._run_rows[1]["steps"].set("x")
         with patch.object(monitor_ui.messagebox, "askyesno") as confirm:

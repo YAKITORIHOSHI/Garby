@@ -1,0 +1,4 @@
+Executor source snapshot: /tmp/garby-bin-sensor-feedback.YVI8bI/arduino/MAIN_EXECUTOR_CODE
+Build directory: /tmp/garby-bin-sensor-feedback.YVI8bI/arduino/build
+Output directory: /tmp/garby-bin-sensor-feedback.YVI8bI/arduino/binaries
+Arduino CLI configuration: /tmp/garby-bin-sensor-feedback.YVI8bI/arduino/config.yaml

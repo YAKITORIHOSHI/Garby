@@ -9,6 +9,7 @@ import importlib.util
 import math
 from pathlib import Path
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -17,7 +18,7 @@ import logging
 import types
 import unittest
 import weakref
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 class FakeNode:
     def __init__(self, name): pass
@@ -62,11 +63,25 @@ def load_runtime(*, lidar_reflection="0"):
             str(Path(runtime._test_operator_state.name) / "wall-heading-offset.json"),
         # Nor read or write the robot's remembered route place (2026-11-19).
         "GARBY_ROUTE_PLACE_FILE":
-            str(Path(runtime._test_operator_state.name) / "route-place.json")}
+            str(Path(runtime._test_operator_state.name) / "route-place.json"),
+        # Nor its scale's power-on zeros (2026-11-25).
+        "GARBY_SCALE_ZERO_FILE":
+            str(Path(runtime._test_operator_state.name) / "scale-zero.json"),
+        # Nor the running GARBY's run record, which tells a power cut at the next start
+        # (2026-11-27).
+        "GARBY_RUN_RECORD_FILE":
+            str(Path(runtime._test_operator_state.name) / "run-record.json"),
+        # Phone requests do not wait for this host's network time (a test of that gate
+        # sets runtime.network_time itself, test_startup_safety.py).
+        "GARBY_REQUIRE_NETWORK_TIME": "0"}
     if lidar_reflection is not None:
         environment["GARBY_LIDAR_REFLECT_LEFT_RIGHT"] = lidar_reflection
     with patch.dict(sys.modules, replacements), patch.dict("os.environ", environment):
         spec.loader.exec_module(runtime)
+    # Fixtures run on their own fake monotonic clocks: their GARBY started long ago, so the
+    # start-up hold on automatic runs (2026-11-27) is over unless a test starts one itself
+    # (test_startup_safety.py).
+    runtime._auto_start_hold_from = float("-inf")
     return runtime
 
 class RuntimeTests(unittest.TestCase):
@@ -430,6 +445,31 @@ class RuntimeTests(unittest.TestCase):
             self.assertFalse(runtime.back_disabled.is_set())
             self.assertEqual((manager.command["status"], manager.command["reason"]),
                              ("failed", "not_permitted"))
+            # Home uses this permission to offer Continue. It appears only when
+            # the stopped executor reports a resumable route.
+            self.ready_controller(runtime, stopped=True)
+            self.assertFalse(runtime.build_operator_mirror()["canContinue"])
+            manager = fresh("CONTINUE", "6" * 32)
+            relay.poll(manager, "garby", manager.command, now_ms)
+            self.assertEqual(manager.command["status"], "failed")
+            self.assertTrue(runtime.operator_control.blocks_motion())
+            self.ready_controller(runtime, stopped=True, resume=True, reverse=True)
+            mirror = runtime.build_operator_mirror()
+            self.assertTrue(mirror["emergencyStopped"] and mirror["canContinue"])
+            manager = fresh("CONTINUE", "7" * 32)
+            relay.poll(manager, "garby", manager.command, now_ms)
+            packet = runtime.operator_control.next_packet(True)
+            self.assertTrue(packet.endswith(":CONTINUE]"))
+            self.assertTrue(runtime.operator_control.can_send(packet, True))
+            runtime.operator_control.mark_sent(packet)
+            relay.poll(manager, "garby", manager.command, now_ms + 1000)
+            self.assertEqual(manager.command["status"], "claimed")
+            self.assertTrue(runtime.operator_control.blocks_motion())
+            request_id = packet[4:-1].split(":")[0]
+            runtime.ble_notify_handler(f"[OP ACK:{request_id}:CONTINUE]")
+            relay.poll(manager, "garby", manager.command, now_ms + 2000)
+            self.assertEqual(manager.command["status"], "accepted")
+            self.assertFalse(runtime.operator_control.blocks_motion())
         finally:
             runtime.front_disabled.clear()
             runtime.ble_connected.clear()
@@ -575,11 +615,31 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((mirror["people"], mirror["objects"], mirror["supported"]), (0, 1, False))
         self.assertIsNone(mirror["emergencyStopped"])
         self.assertEqual(mirror["launcher"]["software"], runtime.PI_SOFTWARE_ID)
+        self.assertEqual(mirror["launcher"]["boards"], runtime.startup.firmware())
         # A scan the path logic calls stale is not published as a map either.
         node._last_scan_time -= 2.0
         self.assertIsNone(node.cloud_map_frame(10))
         with patch.object(runtime, "_lidar_node_ref", node):
             self.assertEqual(runtime.build_operator_mirror()["objects"], 0)
+
+    def test_the_phone_gets_the_real_length_of_every_route_step(self):
+        sketch = Path(__file__).resolve().parents[2] / "MAIN_EXECUTOR_CODE"
+        route = (sketch / "pointsRun.ino").read_text(encoding="utf-8")
+        limits = {"LEAVING_MAX_STEPS": route, "PARK_BACK_STEPS": (sketch / "HeadingControl.h").read_text(encoding="utf-8")}
+        for name in ("OUTBOUND_ROUTE", "RETURN_ROUTE"):
+            rows = re.findall(r"\{RouteOp::(\w+), (\w+)", route.split(name + "[] = {")[1].split("};")[0])
+            lengths = []
+            for op, amount in rows:
+                if not amount.isdigit():
+                    name = amount.replace("PARK_BACK_STEPS", "PARK_BACK_MAX_STEPS")
+                    amount = re.search(name + r" = (\d+)", limits[amount]).group(1)
+                lengths.append(0 if op.startswith("TURN") else round(int(amount) / 147))
+            self.assertEqual(lengths, self.runtime.trip_progress.STEPS_CM)
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        runtime.ble_notify_handler("[RUNNING]")
+        runtime.ble_notify_handler("[LEG:OF:2/5:H:0]")
+        self.assertEqual(runtime.build_operator_mirror()["trip"]["stepsCm"], [56, 0, 4184, 0, 82])
 
     def test_trip_position_is_bound_to_the_current_route_and_leg(self):
         runtime = self.runtime
@@ -587,7 +647,8 @@ class RuntimeTests(unittest.TestCase):
         runtime.ble_notify_handler("[RUNNING]")
         runtime.ble_notify_handler("[LEG:OF:2/5:H:0]")
         self.assertEqual(runtime.build_operator_mirror()["trip"],
-                         {"direction": "OF", "step": 2, "count": 5, "op": "H", "current": True})
+                         {"direction": "OF", "step": 2, "count": 5, "op": "H", "current": True,
+                          "stepsCm": runtime.trip_progress.STEPS_CM})
         runtime.ble_notify_handler("[TRIP:OF:2:465]")
         sample = runtime.build_operator_mirror()["trip"]
         self.assertEqual(sample["position"], 465)
@@ -709,6 +770,147 @@ class RuntimeTests(unittest.TestCase):
                           "loadCell": "fault"})
         runtime.ble_connected.clear()
         self.assertEqual(runtime.build_operator_mirror()["parts"]["mcu"]["sim"]["state"], "unknown")
+
+    def test_front_range_reports_reach_the_phone_and_expire_independently_of_lidar(self):
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        node = runtime.LidarDistanceReader(None, None)
+        with patch.object(runtime.time, "monotonic", return_value=100.0):
+            self.assertNotIn("frontRangeState", runtime.build_operator_mirror())
+            runtime.ble_notify_handler("[TOF:1:R:L:-1,0,500,725,600,0,-1]")
+            mirror = runtime.build_operator_mirror()
+            self.assertEqual(mirror["frontRangeState"], "ready")
+            self.assertFalse(mirror["canContinue"])
+            self.assertIsNone(mirror["emergencyStopped"])
+            self.assertIsNone(node.cloud_map_frame(1))
+            node.scan_callback(self.scan())
+            self.assertEqual(node.cloud_map_frame(2)["frontRange"],
+                             {"state": "ready", "nudge": "left", "ageMs": 0,
+                              "frontCm": runtime.CHASSIS.front_cm, "mm": [-1, 0, 500, 725, 600, 0, -1]})
+            runtime.ble_notify_handler("[TOF:1:F:-:0,0,0,0,0,0,0]")
+            self.assertEqual(runtime.build_operator_mirror()["frontRangeState"], "ready")
+            runtime.ble_notify_handler("[TOF:2:R:L:----001A--1E1F201J1O--0000----]")
+            profile = [-1, -1, 0, 460, -1, 500, 510, 720, 550, 600, -1, 0, 0, -1, -1]
+            self.assertEqual(node.cloud_map_frame(3)["frontRange"],
+                             {"state": "ready", "nudge": "left", "ageMs": 0,
+                              "frontCm": runtime.CHASSIS.front_cm, "p": profile,
+                              "mm": [-1, 0, 500, 720, 600, 0, -1]})
+            valid_report = runtime.current_front_range()
+            for fields in ("B5" + "--" * 14, "-0" + "--" * 14, "00" * 16, "a0" + "--" * 14):
+                runtime.ble_notify_handler(f"[TOF:2:R:-:{fields}]")
+            runtime.ble_notify_handler(f"[TOF:2:F:-:{'00' * 15}]")
+            self.assertEqual(runtime.current_front_range(), valid_report)
+        with patch.object(runtime.time, "monotonic", return_value=102.0):
+            self.assertNotIn("frontRangeState", runtime.build_operator_mirror())
+            for code, state in (("F", "fault"), ("O", "off")):
+                runtime.ble_notify_handler(f"[TOF:1:{code}:-:-1,-1,-1,-1,-1,-1,-1]")
+                self.assertEqual(runtime.build_operator_mirror()["frontRangeState"], state)
+            runtime.ble_connected.clear()
+            self.assertNotIn("frontRangeState", runtime.build_operator_mirror())
+
+    def test_the_look_map_reaches_the_phone_map_while_fresh(self):
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        node = runtime.LidarDistanceReader(None, None)
+        report = "[TOF:2:R:-:" + "--" * 15 + "]"
+        mapped = [[49, 44, 1], [60, -48, 0]]
+        with patch.object(runtime.time, "monotonic", return_value=100.0):
+            with self.assertNoLogs("combined_app", level="INFO"):
+                runtime.ble_notify_handler(report)
+                runtime.ble_notify_handler("[TOFM:1:49,44p;60,-48]")
+                runtime.ble_notify_handler("[TOFM:1:49;44]")  # damaged: the last map stays
+            self.assertEqual(runtime.current_front_range()["o"], mapped)
+            node.scan_callback(self.scan())
+            self.assertEqual(node.cloud_map_frame(1)["frontRange"]["o"], mapped)
+            runtime.ble_notify_handler("[TOFM:1:]")
+            self.assertNotIn("o", runtime.current_front_range())
+            runtime.ble_notify_handler("[TOFM:1:49,44p]")
+        with patch.object(runtime.time, "monotonic", return_value=101.7):
+            runtime.ble_notify_handler(report)
+            self.assertNotIn("o", runtime.current_front_range())  # the map is 1.7 s old
+            runtime.ble_notify_handler("[TOFM:1:49,44p]")
+            runtime.ble_notify_handler("[MCU READY]")
+            runtime.ble_notify_handler(report)
+            self.assertNotIn("o", runtime.current_front_range())
+
+    def test_the_phone_shows_a_motion_hold_once_it_has_lasted(self):
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        runtime._robot_state = "OUTBOUND"
+        with patch.object(runtime.time, "monotonic", return_value=200.0):
+            runtime.ble_notify_handler("[MOTION:LOCAL_LOOK]")
+            self.assertEqual(runtime.build_operator_mirror()["motionHold"], "")
+        with patch.object(runtime.time, "monotonic", return_value=201.0):
+            self.assertEqual(runtime.build_operator_mirror()["motionHold"],
+                             "Looking closely at a low object ahead (front distance)")
+            runtime.ble_notify_handler("[MOTION:LOCAL_MOVING]")
+            self.assertIn("Looking closely", runtime.build_operator_mirror()["motionHold"])
+        with patch.object(runtime.time, "monotonic", return_value=202.0):
+            self.assertEqual(runtime.build_operator_mirror()["motionHold"],
+                             "Something low is moving near the path (front distance)")
+
+    def test_optical_session_and_dropout_logs_are_distinguishable(self):
+        with self.assertLogs("combined_app", level="INFO") as logs:
+            for line in ("[TOF MAP:START]", "[TOF MAP:EXPIRED]", "[TOF LOST:TIMEOUT]", "[TOF READY]"):
+                self.runtime.ble_notify_handler(line)
+        self.assertEqual(logs.output, [
+            "INFO:combined_app:[TOF MAP:START]",
+            "INFO:combined_app:[TOF MAP:EXPIRED]",
+            "WARNING:combined_app:[TOF LOST:TIMEOUT]",
+            "INFO:combined_app:[TOF READY]",
+        ])
+
+    def test_developer_sweep_runs_only_while_the_confirmed_stop_holds_garby_idle(self):
+        # Owner, 2026-12-03: "Release stop means garby were ready to run".
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        runtime.ble_notify_handler("[IDLE]")
+        self.assertFalse(runtime._front_range_map_allowed())
+        runtime.ble_notify_handler("[OP STATUS:1:ESTOP=1:SONAR=0]")
+        self.assertFalse(runtime._front_range_map_allowed())                     # ToF + servo off
+        runtime.ble_notify_handler("[OP STATUS:1:ESTOP=1:SONAR=1]")
+        self.assertTrue(runtime._front_range_map_allowed())
+        runtime.ble_notify_handler("[OP STATUS:1:ESTOP=0:SONAR=1]")
+        self.assertFalse(runtime._front_range_map_allowed())                     # released: ready to run
+        runtime.ble_notify_handler("[OP STATUS:1:ESTOP=1:SONAR=1]")
+        runtime.ble_notify_handler("[RUNNING]")
+        self.assertFalse(runtime._front_range_map_allowed())
+
+    def test_developer_sweep_runs_through_the_cloud_loop_without_a_lidar_node(self):
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        runtime.ble_notify_handler("[IDLE]")
+        runtime.ble_notify_handler("[OP STATUS:1:ESTOP=1:SONAR=1]")
+        lease = {"id": "0123abcd", "by": "operator", "expiresAt": int(time.time() * 1000) + 3500}
+        manager = Mock()
+        manager.get_commands.return_value = {"frontRangeMap": lease}
+        manager.cloud_health.return_value = {"state": "Online", "online": True}
+
+        class TwoPasses:
+            count = 0
+            def is_set(self):
+                return self.count >= 2
+            def wait(self, _):
+                self.count += 1
+                if self.count == 1:
+                    runtime.ble_notify_handler("[TR:0123abcd:8:725]")
+                    runtime.ble_notify_handler("[TR:0123abcd:p:510]")
+
+        with patch.object(runtime, "firebase", manager), patch.object(runtime, "_lidar_node_ref", None), \
+                patch.object(runtime.network_time, "held", return_value=False):
+            runtime.firebase_control_loop(TwoPasses())
+
+        command, deadline = runtime.ble_send_queue.get_entry_nowait()
+        self.assertEqual(command, "[TM:0123abcd]")
+        self.assertIsNotNone(deadline)
+        manager.update_front_range_map.assert_called_once()
+        device, frame = manager.update_front_range_map.call_args.args
+        self.assertEqual(device, runtime.RESET_DEVICE_ID)
+        self.assertEqual((frame["id"], frame["bin"], frame["p"]), ("0123abcd", 8, [[8, 725, 0]]))
+        self.assertEqual(frame["profile"]["bin"], 17)
+        self.assertEqual([row[:2] for row in frame["profile"]["p"]], [[16, 725], [17, 510]])
+        manager.update_map_frame.assert_not_called()
+        self.assertNotIn("frontRangeState", runtime.build_operator_mirror())
 
     def test_the_log_reaches_the_phone_only_while_its_logs_tab_holds_a_lease(self):
         runtime = self.runtime
@@ -1004,6 +1206,7 @@ class RuntimeTests(unittest.TestCase):
                 self.options = options
 
         runtime = self.runtime
+        runtime._mirror_motion_hold = runtime.cloud_control.SettledText(0)  # the words, not the wait
         node = runtime.LidarDistanceReader(None, None)
         runtime._lidar_node_ref = node
         runtime.ble_connected.set()
@@ -1014,7 +1217,7 @@ class RuntimeTests(unittest.TestCase):
         # The nearest side return is in the chassis band. The broad LEFT
         # median can still read clear; front/back read-only never bypasses it.
         ranges = [2.0] * 360
-        ranges[270] = .31
+        ranges[270] = .23
         node.scan_callback(self.scan(ranges))
         runtime.ble_notify_handler("[MOTION:STOP]")
         path_before = node.build_status_packets()[0].split("|", 1)[1]
@@ -1037,6 +1240,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_a_bypassed_front_zone_is_not_reported_as_a_motion_hold(self):
         runtime = self.runtime
+        runtime._mirror_motion_hold = runtime.cloud_control.SettledText(0)  # the words, not the wait
         node = runtime.LidarDistanceReader(None, None)
         runtime._lidar_node_ref = node
         runtime.ble_notify_handler("[RUNNING]")
@@ -1525,7 +1729,7 @@ class RuntimeTests(unittest.TestCase):
         class FakeSerial:
             def __init__(inner,**kwargs): opened.append(kwargs["port"])
             def reset_input_buffer(inner): pass
-            def readline(inner):
+            def readline(inner, _size=None):
                 stop.count+=1
                 return b"MQ4:123\n"
             def close(inner): pass
@@ -1997,6 +2201,33 @@ class DriverOwnershipTests(unittest.TestCase):
 class BleWriteTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self): self.runtime=load_runtime()
 
+    async def test_sweep_renewal_expires_inside_the_ble_writer_lock(self):
+        runtime = self.runtime
+        runtime.ble_connected.set()
+        runtime.ble_notify_handler("[IDLE]")
+        runtime.ble_notify_handler("[OP STATUS:1:ESTOP=1:SONAR=1]")  # the sweep needs the stop on
+        writes = []
+
+        async def write(characteristic, payload, **kwargs):
+            writes.append(payload.decode())
+
+        service = runtime.BleService(lambda *args: None, None)
+        service._client = types.SimpleNamespace(is_connected=True, write_gatt_char=write)
+        service._write_char = object()
+        service._write_lock = asyncio.Lock()
+        tick = types.SimpleNamespace(monotonic=lambda: 100.0)
+        lease = {"id": "0123abcd", "by": "operator", "expiresAt": 103500}
+        keep, _ = runtime._front_range_map.poll(lease, now=100, now_ms=100000, enabled=True)
+        with patch.object(runtime, "time", tick):
+            await service._write_message(keep[0], expires_at=keep[1])
+            await service._write_lock.acquire()
+            pending = asyncio.create_task(service._write_message(keep[0], expires_at=keep[1]))
+            await asyncio.sleep(0)
+            tick.monotonic = lambda: 100.3
+            service._write_lock.release()
+            await pending
+        self.assertEqual(writes, ["[TM:0123abcd]"])
+
     async def test_developer_test_writes_once_and_checks_expiry_inside_the_writer(self):
         runtime = self.runtime
         now = [100.0]
@@ -2120,6 +2351,90 @@ class BleWriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn((packet.encode(), True), writes)
         self.assertTrue(all(response for _,response in writes))
         with self.assertRaises(ValueError): await service._write_message("SENSOR:US=2\nGO\nGO")
+
+    async def test_automatic_disposal_rechecks_base_and_echo_age_at_the_gatt_write(self):
+        runtime = self.runtime
+        clock = [100.0]
+        writes = []
+
+        async def write(characteristic, payload, response):
+            self.assertTrue(response)
+            writes.append(payload.decode("ascii"))
+
+        service = runtime.BleService(lambda *args: None, None)
+        service._client = types.SimpleNamespace(is_connected=True, write_gatt_char=write)
+        service._write_char = object()
+        service._write_lock = asyncio.Lock()
+        runtime.ble_connected.set()
+        with patch.object(runtime.time, "monotonic", side_effect=lambda: clock[0]):
+            runtime.ble_notify_handler("[SYSTEM READY]")
+            runtime.ble_notify_handler("[IDLE]")
+            runtime.ble_notify_handler("[DISPOSAL READY:1]")
+            for when, distance in ((88, 40), (91, 39), (94, 39), (97, 39), (100, 38)):
+                runtime.sensor_tracker.ingest("ultrasonic", distance, when)
+            await service._write_message("SENSOR:")
+            runtime.place_record.set_by_operator("POINT_B")
+            await service._write_message("SENSOR:")
+            runtime.place_record.set_by_operator("POINT_A")
+            await service._write_message("SENSOR:")
+            async with service._write_lock:
+                delayed = asyncio.create_task(service._write_message("SENSOR:"))
+                await asyncio.sleep(0)
+                clock[0] = 100.2
+                runtime.sensor_tracker.ingest("ultrasonic", 999, clock[0])
+            await delayed
+            runtime.request_operator_action("ESTOP")
+            await service._write_message("SENSOR:")
+        # AUTO is independent of qualification. A no-echo report while the write waited
+        # withdraws qualification even though the full-bin indication is still held.
+        self.assertEqual(writes, [
+            "SENSOR:US=39.00|AUTO=0|Q=10", "SENSOR:US=39.00|AUTO=0|Q=10", "SENSOR:US=39.00|AUTO=1|Q=10",
+            "SENSOR:US=39.00|AUTO=1|Q=00", "SENSOR:US=39.00|AUTO=0|Q=00",
+        ])
+
+    async def test_automatic_gas_disposal_rechecks_samples_and_stop_at_the_gatt_write(self):
+        runtime = self.runtime
+        clock = [99.5]
+        writes = []
+
+        async def write(characteristic, payload, response):
+            self.assertTrue(response)
+            writes.append(payload.decode("ascii"))
+
+        service = runtime.BleService(lambda *args: None, None)
+        service._client = types.SimpleNamespace(is_connected=True, write_gatt_char=write)
+        service._write_char = object()
+        service._write_lock = asyncio.Lock()
+        runtime.ble_connected.set()
+        runtime.place_record.set_by_operator("POINT_A")
+        with patch.object(runtime.time, "monotonic", side_effect=lambda: clock[0]):
+            runtime.ble_notify_handler("[SYSTEM READY]")
+            runtime.ble_notify_handler("[IDLE]")
+            runtime.ble_notify_handler("[DISPOSAL READY:1]")
+            for when in (90, 92, 95, 98, 99.5):
+                runtime.sensor_tracker.ingest("mq137", 700, when)
+            await service._write_message("SENSOR:")
+            clock[0] = 100.0
+            runtime.sensor_tracker.ingest("mq137", 700, clock[0])
+            await service._write_message("SENSOR:")
+            runtime.place_record.set_by_operator("POINT_B")
+            await service._write_message("SENSOR:")
+            runtime.place_record.set_by_operator("POINT_A")
+            async with service._write_lock:
+                delayed = asyncio.create_task(service._write_message("SENSOR:"))
+                await asyncio.sleep(0)
+                clock[0] = 100.2
+                runtime.sensor_tracker.ingest("mq137", 640, clock[0])
+            await delayed
+            clock[0] = 100.3
+            runtime.sensor_tracker.ingest("mq137", 700, clock[0])
+            runtime.request_operator_action("ESTOP")
+            await service._write_message("SENSOR:")
+        self.assertEqual(writes, [
+            "SENSOR:US=999|AUTO=1|GAS=1|Q=00", "SENSOR:US=999|AUTO=1|GAS=1|Q=01",
+            "SENSOR:US=999|AUTO=0|GAS=1|Q=01", "SENSOR:US=999|AUTO=1|GAS=1|Q=00",
+            "SENSOR:US=999|AUTO=0|GAS=1|Q=00",
+        ])
 
     async def test_start_expiring_behind_another_write_is_never_delivered(self):
         runtime = self.runtime

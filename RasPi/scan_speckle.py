@@ -1,32 +1,36 @@
-"""Lone LiDAR returns that are not there: window glare and other speckle (2026-11-21).
+"""Lone LiDAR returns that are not there: window glare and other speckle (2026-11-21, 2026-12-24).
 
 Owner, 2026-11-21: "There was a 'Green Dot' in front of garby, there was nothing actually
-there ... it was a window reflection" (phone map, 15:45). The floor log of that afternoon
-(artifacts/ghost-rear-bumps-2026-11-21) held the long hallway run for minutes on FRONT stops
-made of ONE ray: 0.62-0.76 m at +19 deg while it stood (15:28:50-15:30:11), then 0.13-0.85 m at
-+4..+14 deg while it drove (15:30:35-15:32:31), some inside the robot's own outline, and it
-tracked them as "moving objects 0.0 m from the robot". The map showed one at 0.8 m, +21 deg.
-The X3 measures range by triangulation; bright light reaching its camera (a sunlit window)
-gives a return at a false range in that direction. Such a return stands alone (no neighbouring
-ray agrees with it) and does not stay where it was from one scan to the next. A real thing
-does: a still robot sees a still return within 1-4 cm of where it was one scan before (p99,
-today's live scans), and a driving robot sees it moved by its own travel.
+there ... it was a window reflection". Owner, 2026-12-24: "it was just a random dot floating and
+when we look for it there was nothing". The X3 measures range by triangulation; bright light
+reaching its camera gives a return at a false range in that direction. The floor logs of
+2026-11-21 to 2026-12-05 show them as FRONT stops of ONE or two rays, 0.1-0.95 m away, at one
+bearing for minutes (+19 deg, +8..+13 deg) with a range that wanders. They stay with GARBY:
+Dec 5 13:14:00-13:14:29, driving and standing, 0.76, 0.72, 0.73 and 0.59 m at +10..+13 deg.
 
-The rule, for every consumer of a scan (sector limits, chassis zones, prediction, hallway
-objects, walls, the map): the scan is cut into segments of neighbouring returns that join up
-(``motion_tracker.segment_scan``, the tracker's own adaptive breakpoints). A segment of ONE
-return counts once each of the two scans before it had a return where it is, after the robot's
-own motion since then; a segment of TWO returns once the scan before did; three or more count
-at once. A return that does not count is taken out: its ray reads NaN, as a ray with no return
-does, and it is not drawn. With no history to compare (the first scan, a gap in the scans)
-everything counts. Taking out a return only ever removes stop evidence the scan history does
-not support; missing or stale scans hold exactly as before.
+The first rule (2026-11-21) let one ray count once the two scans before it had a return at its
+place, give or take 6 cm and half of GARBY's own travel. At 54 cm/s that is 10.7 cm, more than
+GARBY moves in a scan, so a dot travelling along with GARBY passed; so did one that hung in one
+place while GARBY stood, and held it there.
 
-Cost (stated to the owner): a thin thing that returns only one ray (narrower than ~1.4 cm at
-1 m, ~0.7 cm at 0.5 m) holds two scans (~0.35 s, ~15 cm at 42 cm/s) later than before, then
-stays held while it is seen; two rays, one scan later. A thing that returns one ray only now and
-then (a thin edge near the X3's 0.2 m limit) holds on the scans where it returns more, or one
-ray three scans running. A ghost that stays put for three scans is not told from a thin rod.
+The rule now. The scan is cut into segments of neighbouring returns that join up
+(``motion_tracker.segment_scan``). Three returns or more count at once. One or two returns
+nearer than LONE_RANGE_CM (under 2 cm wide at 0.7 m) count only as a real thing:
+
+* SOLID: three or more returns within SOLID_CM at its place on one of the last SOLID_SCANS scans,
+  joined up or not, as a chair leg (2.2 cm: two to four rays at 0.7 m) or a dark thing gives; or
+* PROVEN: seen on PROOF_SIGHTINGS scans, each where GARBY's travel since the one before puts a
+  thing standing on the floor, over PROOF_TRAVEL_CM of that travel. A dot that goes with GARBY,
+  or wanders, never does that.
+
+Once real it stays real while it keeps being seen, GARBY standing or not. Farther returns, which
+hold nothing, and every return while GARBY's own motion is unknown keep the first rule. With no
+scan to compare (the first, a gap in the scans) everything counts. A return that does not count is
+taken out for every consumer: its ray reads NaN, as a ray with no return does, and it is not drawn.
+Missing or stale scans hold exactly as before.
+
+Cost: a thing narrower than about 2 cm that GARBY has not driven toward (a bare rod or wire put
+down in front of it) holds only once GARBY has driven about 30-50 cm toward it.
 """
 from collections import deque
 from dataclasses import dataclass
@@ -41,14 +45,22 @@ except ImportError:  # pragma: no cover - stripped install: nothing is taken out
 from motion_tracker import ROBOT_MAX_SPEED_CM_S, segment_scan
 from scan_frame import ScanFrame
 
-# Scans before a segment of this many returns counts (index: returns in the segment).
+# The first rule: scans before a segment of this many returns counts (index: its returns).
 CONFIRM_SCANS = {1: 2, 2: 1}
-MATCH_CM = 6.0                  # still: p99 1.3-3.6 cm, p99.9 5.4-8 cm on today's live scans
+MATCH_CM = 6.0                  # still: p99 1.3-3.6 cm, p99.9 5.4-8 cm on live scans
 EGO_SLACK = 0.5                 # share of the robot's own motion allowed as error ([DRIVE] is wheel speed)
 MAX_SCAN_GAP_S = 0.6            # the X3 scans every ~0.17 s; a longer gap starts the history again
 UNKNOWN_SPEED_CM_S = ROBOT_MAX_SPEED_CM_S
 UNKNOWN_TURN_DPS = 120.0        # no [DRIVE] report: any spin the executor could be making
 LOG_RANGE_CM = 200.0            # taken-out returns nearer than this are counted for the log
+# Lone returns nearer than this need proof; the farthest limit they could trip is 160 cm ahead.
+LONE_RANGE_CM = 200.0
+SOLID_CM = 8.0                  # a dark or shiny thing returns only some of its rays
+SOLID_SCANS = 6                 # about 1 s
+PROOF_SIGHTINGS = 6
+PROOF_TRAVEL_CM = 25.0
+PROOF_MATCH_CM = 4.0            # range noise and the [DRIVE] report's 4 cm/s steps over one scan
+PROOF_EGO_ERROR = 0.2           # share of the travel: wheel speed against the floor
 
 
 @dataclass(frozen=True)
@@ -60,16 +72,46 @@ class SpeckleResult:
     near: int = 0               # of them, nearer than LOG_RANGE_CM (for the log)
 
 
+class _Past:
+    """An earlier scan's returns, kept where they would be now had they stood still."""
+
+    def __init__(self, x, y, solid):
+        self.x, self.y, self.solid = x, y, solid
+        self.travel = self.turn = 0.0   # GARBY's since then: cm, rad (magnitudes)
+
+    def has_return_near(self, qx, qy, tolerance, solid_only=False):
+        if not len(self.x):
+            return False
+        near = np.hypot(self.x - qx, self.y - qy) <= tolerance
+        return bool(np.any(near & self.solid if solid_only else near))
+
+
+class _Lone:
+    """One or two returns followed from scan to scan."""
+
+    def __init__(self, x, y, real):
+        self.x, self.y = x, y           # where it was last seen, carried with GARBY's motion
+        self.start = (x, y)             # where its first sighting would be now had it stood still
+        self.travel = self.step = 0.0   # cm GARBY's motion has carried it: since then, since last seen
+        self.error = 0.0                # cm GARBY's changing speed leaves open since it was last seen
+        self.sightings, self.missed = 1, 0
+        self.real = real
+
+
 class SpeckleFilter:
-    """Remembers the last two scans' returns; ``apply`` takes this scan's speckle out."""
+    """Remembers about a second of scans; ``apply`` takes this scan's speckle out."""
 
     def __init__(self, rotation_x_cm=0.0, lidar_y_cm=0.0):
         self.rotation_x_cm = float(rotation_x_cm)
         self.lidar_y_cm = float(lidar_y_cm)
-        self._history = deque(maxlen=max(CONFIRM_SCANS.values()))
+        self._history = deque(maxlen=SOLID_SCANS)   # _Past, oldest first
+        self._last_time = self._last_motion = None
+        self._lone = []
 
     def reset(self):
         self._history.clear()
+        self._last_time = self._last_motion = None
+        self._lone = []
 
     def apply(self, ranges, frame, scan_time, ego=None, now=None):
         """SpeckleResult for one scan acquired at ``scan_time`` (monotonic s).
@@ -80,23 +122,26 @@ class SpeckleFilter:
             self.reset()
             return SpeckleResult(ranges, frame)
         scan_time = float(scan_time)
-        if self._history and not (0.0 < scan_time - self._history[-1][0] <= MAX_SCAN_GAP_S):
-            self._history.clear()   # a gap, or time going backwards: nothing to compare with
-        history = list(self._history)
-        self._history.append((scan_time, np.asarray(frame.xs, dtype=float).copy(),
-                              np.asarray(frame.ys, dtype=float).copy()))
-        if not history or not len(frame):
-            return SpeckleResult(ranges, frame)
+        if self._last_time is not None and not 0.0 < scan_time - self._last_time <= MAX_SCAN_GAP_S:
+            self.reset()   # a gap, or time going backwards: nothing to compare with
+        speed, turn, known = self._motion(ego, scan_time if now is None else now)
+        if self._last_time is not None:
+            self._carry(scan_time - self._last_time, speed, turn, known)
+        self._last_time, self._last_motion = scan_time, (speed, turn) if known else None
+        segments = segment_scan(frame.index, frame.xs, frame.ys, frame.rs, frame.angle_increment)
+        solid = np.ones(len(frame), dtype=bool)
+        lone = [segment for segment in segments if len(segment) in CONFIRM_SCANS]
+        for segment in lone:
+            k = segment[0]
+            solid[segment] = np.count_nonzero(np.hypot(frame.xs - frame.xs[k], frame.ys - frame.ys[k])
+                                              <= SOLID_CM) > max(CONFIRM_SCANS)
         keep = np.ones(len(frame), dtype=bool)
-        motion = self._motion(ego, scan_time if now is None else now)
-        for segment in segment_scan(frame.index, frame.xs, frame.ys, frame.rs,
-                                    frame.angle_increment):
-            needed = CONFIRM_SCANS.get(len(segment), 0)
-            if not needed or len(history) < needed:
-                continue
-            if not all(self._seen_before(frame, segment, past, scan_time, motion)
-                       for past in history[-needed:]):
-                keep[segment] = False
+        if self._history:
+            for segment in lone:
+                keep[segment] = self._real(frame, segment, bool(solid[segment[0]]), known)
+        self._lone = [lone for lone in self._lone if lone.missed <= (SOLID_SCANS if lone.real else 1)]
+        self._history.append(_Past(np.asarray(frame.xs, dtype=float).copy(),
+                                   np.asarray(frame.ys, dtype=float).copy(), solid))
         dropped = int(np.count_nonzero(~keep))
         if not dropped:
             return SpeckleResult(ranges, frame)
@@ -124,27 +169,79 @@ class SpeckleFilter:
             return 0.0, 0.0, True
         return 0.0, 0.0, False
 
-    def _seen_before(self, frame, segment, past, scan_time, motion):
+    def _carry(self, dt, speed, turn, known):
+        """Move everything remembered to where it would be now had it stood still."""
+        # Speeding up or braking: the middle of the two reports, the rest as error.
+        last_speed, last_turn = self._last_motion or (speed, turn)
+        open_speed, open_turn = 0.5 * abs(speed - last_speed), 0.5 * abs(turn - last_turn)
+        speed, turn = 0.5 * (speed + last_speed), 0.5 * (turn + last_turn)
+        c, s = math.cos(-turn * dt), math.sin(-turn * dt)
+
+        def moved(x, y):
+            cx = x - speed * dt - self.rotation_x_cm
+            return self.rotation_x_cm + cx * c - y * s, cx * s + y * c
+
+        for past in self._history:
+            past.x, past.y = moved(past.x, past.y)
+            past.travel += abs(speed) * dt if known else UNKNOWN_SPEED_CM_S * dt
+            past.turn += abs(turn) * dt if known else math.radians(UNKNOWN_TURN_DPS) * dt
+        if not known:
+            self._lone = []   # nothing can be proven against an unknown motion
+        for lone in self._lone:
+            x, y = moved(lone.x, lone.y)
+            carried = math.hypot(x - lone.x, y - lone.y)
+            lone.travel += carried
+            lone.step += carried
+            lone.error += (open_speed + open_turn * math.hypot(x - self.rotation_x_cm, y)) * dt
+            lone.x, lone.y = x, y
+            lone.start = moved(*lone.start)
+            lone.missed += 1
+
+    def _real(self, frame, segment, solid, known):
+        """These one or two returns are a thing on the floor."""
+        near = float(np.min(frame.rs[segment])) < LONE_RANGE_CM
+        if not near or not known:
+            needed = CONFIRM_SCANS[len(segment)]
+            if len(self._history) < needed:
+                return True
+            slack = EGO_SLACK if known else 1.0
+            return all(self._seen(frame, segment, past, slack)
+                       for past in list(self._history)[-needed:])
+        x, y = float(np.mean(frame.xs[segment])), float(np.mean(frame.ys[segment]))
+        solid = solid or any(self._seen(frame, segment, past, PROOF_EGO_ERROR, solid_only=True)
+                             for past in self._history)
+        lone = self._follow(x, y)
+        if lone is None:
+            lone = _Lone(x, y, solid)
+            self._lone.append(lone)
+        lone.real = lone.real or solid
+        if not lone.real and lone.sightings >= PROOF_SIGHTINGS and lone.travel >= PROOF_TRAVEL_CM:
+            off = math.hypot(lone.start[0] - x, lone.start[1] - y)
+            if off <= PROOF_MATCH_CM + PROOF_EGO_ERROR * lone.travel:
+                lone.real = True
+            else:   # it went along with GARBY: start again from here
+                lone.start, lone.travel, lone.sightings = (x, y), 0.0, 1
+        return lone.real
+
+    def _follow(self, x, y):
+        """The lone return seen before that this one continues, moved here; None for a new one."""
+        best, best_cm = None, math.inf
+        for lone in self._lone:
+            if lone.missed == 0:
+                continue   # already continued in this scan
+            off = math.hypot(lone.x - x, lone.y - y)
+            if off <= PROOF_MATCH_CM + PROOF_EGO_ERROR * lone.step + lone.error and off < best_cm:
+                best, best_cm = lone, off
+        if best is not None:
+            best.x, best.y, best.step, best.error = x, y, 0.0, 0.0
+            best.sightings, best.missed = best.sightings + 1, 0
+        return best
+
+    def _seen(self, frame, segment, past, slack, solid_only=False):
         """A return of an earlier scan lies where one of this segment's returns is."""
-        past_time, px, py = past
-        if not len(px):
-            return False
-        dt = scan_time - past_time
-        speed, turn, known = motion
-        # Where the earlier returns would be now, had they stood still while the robot moved.
-        x = px - speed * dt
-        cx, cy = x - self.rotation_x_cm, py
-        angle = -turn * dt
-        c, s = math.cos(angle), math.sin(angle)
-        x, y = self.rotation_x_cm + cx * c - cy * s, cx * s + cy * c
         for i in segment.tolist():
             qx, qy = float(frame.xs[i]), float(frame.ys[i])
             arm = math.hypot(qx - self.rotation_x_cm, qy)
-            if known:
-                tolerance = MATCH_CM + EGO_SLACK * (abs(speed) * dt + abs(turn) * dt * arm)
-            else:
-                tolerance = (MATCH_CM + UNKNOWN_SPEED_CM_S * dt
-                             + math.radians(UNKNOWN_TURN_DPS) * dt * arm)
-            if bool(np.any(np.hypot(x - qx, y - qy) <= tolerance)):
+            if past.has_return_near(qx, qy, MATCH_CM + slack * (past.travel + past.turn * arm), solid_only):
                 return True
         return False

@@ -11,6 +11,7 @@
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.cpp"
 #include "../../MAIN_EXECUTOR_CODE/pointsRun.ino"
 #include "../../MAIN_EXECUTOR_CODE/MAIN_EXECUTOR_CODE.ino"
+#include "tof_fixture.h"
 #include "hallway_sim.h"
 
 static FastAccelStepper wheelA, wheelB;
@@ -39,7 +40,7 @@ static void freshRobot() {
   uartRxBuffer = ""; ESP_Serial.rx.clear(); ESP_Serial.tx.clear();
   uartDiscardUntilNewline = uartCarriageReturnSeen = false;
   frontObstacleLatched = frontEmergencyActive = false;
-  sonarSweep.reset(); ultrasonicPingInFlight = false;
+  resetTofFixture();
   plant = hallway_sim::Plant();
   plant.attach(&wheelA, &wheelB, &ESP_Serial.rx);
   plant.backing = &backingActive;
@@ -420,28 +421,204 @@ static void checkStraightLifecycle() {
   tickHook = nullptr;
 }
 
+// Turned by a push or a slipping wheel while it drives (owner, 2026-12-24: "This is vital, depending on
+// tilt of garby on halway adjust its nudge intensity so that it can recover back to center"). The
+// steering grew only up to 9 degrees off, so a 35-degree push took GARBY 28 cm toward the wall and a
+// 45-degree one 43. Now it grows with the tilt, and past 20 degrees GARBY stops and turns back in
+// place. The wheels follow their commands at their set acceleration, on the floor's 147 steps/cm.
+struct Push { bool ok = false, respun = false; double side = 0.0, cut = 0.0; int swings = 0; };
+static Push pushedWhileDriving(double degrees, uint32_t seed) {
+  freshRobot();
+  plant.stepsPerCm = 147.0;
+  plant.seed(seed);
+  wheelA.ramp = wheelB.ramp = true;
+  heading.confirmTurnSides(); settle(400); beginRouteHeading();
+  Push push;
+  double given = 0.0;
+  uint32_t last = fakeNow, steadySince = 0;
+  int lastSign = 0;
+  tickHook = [&]() {
+    const double ms = fakeNow - last; last = fakeNow;
+    if (plant.xCm < 200.0) return;
+    if (std::fabs(given) < std::fabs(degrees)) {  // 200 ms, which the gyro sees
+      const double step = std::copysign(std::min(std::fabs(degrees) - std::fabs(given), std::fabs(degrees) * ms / 200.0), degrees);
+      given += step; plant.thetaDeg += step; plant.gyroDeg += step;
+      return;
+    }
+    const double h = plant.headingVsHallway();
+    push.side = std::max(push.side, std::fabs(plant.yCm));
+    push.cut = std::max(push.cut, (double)std::fabs(heading.appliedCut()));
+    const int sign = h > 1.5 ? 1 : h < -1.5 ? -1 : 0;
+    if (sign && sign != lastSign) { push.swings += lastSign != 0; lastSign = sign; }
+    if (std::fabs(h) >= 2.0 || std::fabs(plant.yCm) >= 5.0) steadySince = 0;
+    else if (!steadySince) steadySince = fakeNow;
+  };
+  push.ok = safeMoveDistance(10 * 14700, false, true) && steadySince && fakeNow - steadySince > 1000;
+  tickHook = nullptr;
+  push.respun = sent("[HEADING STRAIGHT respin");
+  return push;
+}
+static void checkPushedWhileDriving() {
+  struct Case { double degrees, side; bool respun; };
+  double cut5 = 0.0, cut15 = 0.0;
+  for (const Case& c : {Case{5.0, 5.0, false}, Case{15.0, 8.5, false}, Case{25.0, 6.0, true}, Case{35.0, 8.0, true}, Case{45.0, 10.0, true}}) {
+    double side = 0.0;
+    bool ok = true;
+    int swings = 0;
+    for (uint32_t seed : {12345u, 777u, 4242u}) for (double way : {1.0, -1.0}) {
+      const Push push = pushedWhileDriving(way * c.degrees, seed);
+      ok = ok && push.ok && push.respun == c.respun;
+      side = std::max(side, push.side);
+      swings = std::max(swings, push.swings);
+      if (c.degrees == 5.0) cut5 = std::max(cut5, push.cut);
+      if (c.degrees == 15.0) cut15 = std::max(cut15, push.cut);
+    }
+    char label[200];
+    std::snprintf(label, sizeof(label), "pushed %.0f degrees round at full speed, GARBY recovers to the centre line%s, "
+                  "%.1f cm off it at most (%d swing(s))", c.degrees, c.respun ? " after turning back in place" : "", side, swings);
+    check(ok && side <= c.side && swings <= 2, label);
+  }
+  char label[160];
+  std::snprintf(label, sizeof(label), "the steering back grows with the tilt: a %.2f cut from 5 degrees, %.2f from 15", cut5, cut15);
+  check(cut5 <= HeadingControl::MAX_SPEED_CUT + 0.01 && cut15 >= 0.4, label);
+}
+
+// The steering gives each wheel its own acceleration. The ramp that ends the straight must brake both
+// alike: pushed round just before it, one wheel kept 8500 steps/s2 and GARBY swerved while stopping.
+static void checkFinalRampBrakesBothAlike() {
+  bool ok = true, seen = false, alike = true;
+  for (double way : {1.0, -1.0}) {
+    freshRobot();
+    plant.stepsPerCm = 147.0;
+    wheelA.ramp = wheelB.ramp = true;
+    heading.confirmTurnSides(); settle(400); beginRouteHeading();
+    const long goal = wheelA.position + wheelB.position + 2L * 3 * 14700;
+    double given = 0.0;
+    uint32_t last = fakeNow;
+    tickHook = [&]() {
+      const double ms = fakeNow - last; last = fakeNow;
+      if ((goal - wheelA.position - wheelB.position) / 2 < FINISH_STEPS + 1600 && given < 15.0) {
+        const double step = std::min(15.0 - given, 15.0 * ms / 100.0);
+        given += step; plant.thetaDeg += way * step; plant.gyroDeg += way * step;
+      }
+      if (wheelA.running && wheelB.running && wheelA.target < 1000000000 && wheelB.target < 1000000000) {
+        seen = true;
+        alike = alike && wheelA.acceleration == ACCELERATION && wheelB.acceleration == ACCELERATION;
+      }
+    };
+    ok = safeMoveDistance(3 * 14700, false, true) && ok;
+    tickHook = nullptr;
+  }
+  check(ok && seen && alike, "pushed round just before the end, the last ramp still brakes both wheels alike");
+}
+
+// Setting off while tilted, as after every hold: both wheels gathered speed at one rate, so the slowed
+// one kept pace with the other and GARBY drove about 9 cm on before it began to turn (2026-12-24).
+static void checkSteersFromTheFirstSteps() {
+  freshRobot();
+  plant.stepsPerCm = 147.0;
+  wheelA.ramp = wheelB.ramp = true;
+  heading.confirmTurnSides(); settle(400); beginRouteHeading();
+  plant.thetaDeg += 12.0; plant.gyroDeg += 12.0;  // left: the left wheel is to run faster
+  double after = NAN, worst = 0.0;
+  tickHook = [&]() {
+    worst = std::max(worst, plant.headingVsHallway());
+    if (std::isnan(after) && plant.xCm >= 10.0) after = plant.headingVsHallway();
+  };
+  const bool ok = safeMoveDistance(3 * 14700, false, true);
+  tickHook = nullptr;
+  char label[200];
+  std::snprintf(label, sizeof(label), "setting off 12 degrees left of the hallway, GARBY has turned back to %.1f after 10 cm, "
+                "never more than %.1f off", after, worst);
+  check(ok && after < 9.5 && worst < 12.5, label);
+}
+
+// Turned 45 degrees right by hand while held (owner, 2026-12-05: "we tried to intentionally
+// tilt garby at 45-degrees right to test its nudge but it does not actually nudging"). The
+// gyro sees the turn. GARBY turns back in place before driving on, instead of crossing the
+// hallway on the cruise's gentle steering.
+static void checkTiltedWhileHeld() {
+  freshRobot(); plant.walls = false; heading.confirmTurnSides(); settle(400); beginRouteHeading();
+  bool stopped = false, released = false;
+  uint32_t stopAt = 0;
+  double yAtRelease = 0.0, maxSideways = 0.0, tilted = 0.0;
+  tickHook = [&]() {
+    if (!stopped && plant.xCm > 100.0) {
+      stopped = true; stopAt = fakeNow; plant.sendGo = false; ESP_Serial.rx += "STOP\n";
+    }
+    if (stopped && fakeNow - stopAt > 1000) {  // 45 degrees in 1 s
+      const double want = -45.0 * std::min(1.0, (fakeNow - stopAt - 1000) / 1000.0);
+      plant.thetaDeg += want - tilted; plant.gyroDeg += (want - tilted) * plant.gyroScale;
+      tilted = want;
+    }
+    if (stopped && !released && fakeNow - stopAt >= 3000) {
+      released = true; plant.sendGo = true; yAtRelease = plant.yCm;
+    }
+    if (released) maxSideways = std::max(maxSideways, std::fabs(plant.yCm - yAtRelease));
+  };
+  const bool ok = safeMoveDistance(40000, false, true);
+  tickHook = nullptr;
+  std::printf("INFO tilted 45 degrees while held: %.1f cm sideways after the release, heading %+.2f deg at the end\n",
+              maxSideways, plant.headingVsHallway());
+  check(ok && released && sent("[HEADING STRAIGHT respin") && maxSideways < 5.0 &&
+        std::fabs(plant.headingVsHallway()) < 3.0,
+        "tilted 45 degrees while held, GARBY turns back in place and drives on less than 5 cm off its line");
+}
+
+// Reverse to start turns around on the spot (owner, 2026-12-05: "return on start ... was
+// working before but not anymore"; that run's turn-around logged align=INCONSISTENT and drove
+// back 10-15 degrees off the hallway). The floor's gyro reads about 10 % more turn than the
+// walls (100.3 gyro degrees for a 91.5-degree turn that day): the walls square the turn-around.
+static void checkTurnAroundSquaredByWalls() {
+  freshRobot(); plant.gyroScale = 1.096; heading.confirmTurnSides(); settle(400); beginRouteHeading();
+  settle(1500);  // wall scans
+  const bool ok = spinToRouteHeading(heading.routeTarget() + 180.0f, true);
+  const size_t turn = ESP_Serial.tx.rfind("[HEADING TURN cmd=");
+  const std::string line = turn == std::string::npos ? "" : ESP_Serial.tx.substr(turn, ESP_Serial.tx.find(']', turn) - turn + 1);
+  std::printf("INFO turn-around, the gyro 9.6 %% high: %s; chassis %+.1f deg (square: 180)\n", line.c_str(),
+              plant.thetaDeg);
+  check(ok && std::fabs(hallway_sim::Plant::wrap(plant.thetaDeg - 180.0)) < 2.0 &&
+        line.find("align=INCONSISTENT") == std::string::npos,
+        "the walls square a 180-degree turn-around although the gyro reads 9.6 % high");
+  // A 90-degree turn still accepts at most 15 degrees from the walls.
+  check(HeadingControl::turnAlignLimitDeg(90.0f) == HeadingControl::TURN_ALIGN_MAX_CORRECTION_DEG &&
+        HeadingControl::turnAlignLimitDeg(-180.0f) > 25.0f,
+        "the walls may move a 90-degree turn 15 degrees, a turn-around 25");
+}
+
 static void checkVetoAndSlow() {
-  // Robot right of centre must steer LEFT; the bridge permits only RIGHT.
+  // Robot right of centre must steer LEFT; the bridge permits only RIGHT. A vetoed side stops
+  // steering toward it past parallel to the hallway (2026-12-05; until then any cut toward it).
   freshRobot(); plant.yCm = -20.0; plant.allow = HeadingControl::ALLOW_RIGHT;
-  float minCut = 0.0f;
-  tickHook = [&]() { minCut = std::min(minCut, heading.appliedCut()); };
+  double leftmost = 0.0;
+  tickHook = [&]() { leftmost = std::max(leftmost, plant.headingVsHallway()); };
   StraightResult vetoed = drive(40000, true);
   tickHook = nullptr;
-  check(vetoed.ok && minCut >= 0.0f && vetoed.endY < -15.0,
-        "nearest-object clearance on the left vetoes every steering command toward it");
+  check(vetoed.ok && leftmost < 0.5 && vetoed.endY < -15.0,
+        "nearest-object clearance on the left vetoes steering toward it past parallel");
+  // Permitted, it steers back to the centre line. Turning back to parallel there is allowed
+  // although the right is vetoed: until 2026-12-05 it could not, and drove on across the
+  // hallway (y +20.7 cm and 5.8 degrees toward the left wall at the end).
   freshRobot(); plant.yCm = -20.0; plant.allow = HeadingControl::ALLOW_LEFT;
-  float maxCut = 0.0f;
-  tickHook = [&]() { maxCut = std::max(maxCut, heading.appliedCut()); };
+  double rightmost = 0.0;
+  tickHook = [&]() { rightmost = std::min(rightmost, plant.headingVsHallway()); };
   StraightResult allowed = drive(40000, true);
   tickHook = nullptr;
-  check(allowed.ok && maxCut <= 0.0f && allowed.endY > -10.0,
-        "the same correction runs when that side is permitted, and never steers to the vetoed side");
-  freshRobot(); plant.yCm = -20.0; plant.allow = 0;
-  float anyCut = 0.0f;
-  tickHook = [&]() { anyCut = std::max(anyCut, std::fabs(heading.appliedCut())); };
+  check(allowed.ok && allowed.endY > -10.0 && allowed.endY < 10.0 && std::fabs(allowed.endHeading) < 2.0 &&
+        rightmost > -0.5,
+        "the same correction runs when that side is permitted, straightens at the centre line and never "
+        "steers past parallel toward the vetoed side");
+  // No permission bits: GARBY holds parallel to the hallway and the centring does not move it
+  // (owner, 2026-12-05 evening: "Maintain the posture of garby during the whole run"). Until then
+  // the wheels were never steered, and the heading drifted with whatever turned it.
+  freshRobot(); plant.yCm = -20.0; plant.allow = 0; plant.leftWheelScale = 1.004;
+  double steepest = 0.0;
+  tickHook = [&]() { steepest = std::max(steepest, std::fabs(plant.headingVsHallway())); };
   StraightResult none = drive(40000, true);
   tickHook = nullptr;
-  check(none.ok && anyCut == 0.0f, "with no permission bits the wheels are never steered");
+  std::printf("INFO no permission bits, wheels 0.4 %% unequal: steepest %.2f deg, end y %+.1f cm\n", steepest, none.endY);
+  check(none.ok && steepest < 1.0 && none.endY < -17.0 && none.endY > -23.0,
+        "with no permission bits GARBY runs parallel to the hallway and moves toward neither side");
 
   // LiDAR caution zone.
   freshRobot();
@@ -457,6 +634,35 @@ static void checkVetoAndSlow() {
   tickHook = nullptr;
   check(slow.ok && sawFullFirst && sawCaution && sawFullAgain,
         "GO:SLOW drops the straight to caution speed and plain GO restores full speed");
+}
+
+// Pointed at the far wall with the near side vetoed (owner, 2026-12-05: "the turn was too
+// aggressive to the point that it actual turn going to the wall"). At 15:16:43 GARBY turned 20
+// degrees toward the left wall beside a person on the right; the veto on the right then kept it
+// from turning back (y +7 -> +22 cm in 3 s). A vetoed side now stops steering toward it only past
+// parallel to the hallway: turning back to parallel is allowed. Both vetoed: back to parallel and no
+// further (2026-12-05 evening: until then no steering at all, and at 17:37:43-17:37:55 GARBY ran 5
+// degrees toward a wall for 12 s with a door leaf on one side and a bin on the other).
+static void checkVetoedSideStraightens() {
+  freshRobot(); plant.thetaDeg = 10.0; plant.gyroDeg = 0.0; plant.allow = HeadingControl::ALLOW_LEFT;
+  double rightmost = 0.0;
+  tickHook = [&]() { rightmost = std::min(rightmost, plant.headingVsHallway()); };
+  StraightResult r = drive(40000, true);
+  tickHook = nullptr;
+  std::printf("INFO 10 degrees toward the left wall, right vetoed: heading %+.2f deg at the end, max y %.1f cm, "
+              "rightmost %+.2f deg\n", r.endHeading, r.maxY, rightmost);
+  check(r.ok && std::fabs(r.endHeading) < 1.0 && r.maxY < 15.0,
+        "aimed 10 degrees at the far wall with the near side vetoed, GARBY turns back to parallel");
+  check(rightmost > -1.0, "and never turns past parallel toward the vetoed side");
+  freshRobot(); plant.thetaDeg = 10.0; plant.gyroDeg = 0.0; plant.allow = 0;
+  double rightmostBoth = 0.0;
+  tickHook = [&]() { rightmostBoth = std::min(rightmostBoth, plant.headingVsHallway()); };
+  StraightResult both = drive(40000, true);
+  tickHook = nullptr;
+  std::printf("INFO 10 degrees toward the left wall, both sides vetoed: heading %+.2f deg at the end, max y %.1f cm, "
+              "rightmost %+.2f deg\n", both.endHeading, both.maxY, rightmostBoth);
+  check(both.ok && std::fabs(both.endHeading) < 1.0 && both.maxY < 15.0 && rightmostBoth > -1.0,
+        "both sides vetoed: GARBY turns back to parallel and no further");
 }
 
 // The start of a long hallway run (owner, 2026-11-19 evening: "let's use the nudge to make it
@@ -528,7 +734,9 @@ static void checkHallwayStart() {
     tickHook = nullptr;
     std::printf("INFO nudge from y %+.0f cm: y %+.1f cm after 160000 steps, nearest the body came to a "
                 "wall %.1f cm\n", start, plant.yCm, nearestWallCm);
-    check(ok && std::fabs(plant.yCm) < 4.0 && nearestWallCm > 0.0,
+    // Within CENTER_ENGAGE_CM the centring rests by design; at 8000 steps/s (2026-12-05) the
+    // -22 cm start crosses the line once and settles 3.4-4.4 cm past it.
+    check(ok && std::fabs(plant.yCm) < HeadingControl::CENTER_ENGAGE_CM && nearestWallCm > 0.0,
           "starting " + std::to_string((int)start) + " cm off centre, the nudge brings it to the centre "
           "line while driving and never brings the body to a wall");
   }
@@ -683,11 +891,8 @@ static void checkSpinFloorCheck() {
   freshRobot(); operatorSonarEnabled = true; heading.confirmTurnSides(); settle(400); beginRouteHeading();
   bool held = false;
   tickHook = [&]() {
-    if (ultrasonicPingInFlight) {
-      ultrasonicEchoReady = true;
-      // A box beside the right front corner: 25 cm from the sonar at -70 degrees.
-      ultrasonicEchoWidthUs = 580;  // an echo inside the old spin circle, every bearing
-    }
+    // A box beside the right front corner: 10 cm from the sensor at every bearing.
+    tofReads(10.0f);
     held = held || haltWaitingForClearance;
   };
   const bool ok = turnLeft(90);
@@ -699,7 +904,7 @@ static void checkSpinFloorCheck() {
   freshRobot(); operatorSonarEnabled = true; heading.confirmTurnSides(); settle(400); beginRouteHeading();
   held = false;
   tickHook = [&]() {
-    if (ultrasonicPingInFlight) { ultrasonicEchoReady = true; ultrasonicEchoWidthUs = 2332; }  // 40 cm everywhere
+    tofReads(40.0f);  // 40 cm everywhere
     held = held || haltWaitingForClearance;
   };
   check(turnLeft(90) && !held, "objects outside the spin circle (40 cm from the sonar) do not hold a turn");
@@ -708,7 +913,7 @@ static void checkSpinFloorCheck() {
   freshRobot(); operatorSonarEnabled = true; plant.yCm = 22;
   heading.confirmTurnSides(); settle(400); beginRouteHeading();
   tickHook = [&]() {
-    if (ultrasonicPingInFlight) { ultrasonicEchoReady = true; ultrasonicEchoWidthUs = 580; }
+    tofReads(10.0f);
   };
   check(checkHallwayBeforeLongRun() && wheelA.getCurrentPosition() == 0 && !haltWaitingForClearance,
         "the hallway start check stands still and leaves the sonar out");
@@ -716,14 +921,11 @@ static void checkSpinFloorCheck() {
 
   freshRobot(); operatorSonarEnabled = true;
   heading.confirmTurnSides(); settle(400); beginRouteHeading();
-  recordFrontSample(10);
+  frontCm(10);
   bool objectThere = true, movedWhileThere = false;
   uint32_t heldAt = 0;
   tickHook = [&]() {
-    if (ultrasonicPingInFlight) {
-      ultrasonicEchoReady = true;
-      ultrasonicEchoWidthUs = objectThere ? 580 : 7000;
-    }
+    tofReads(objectThere ? 10.0f : 0.0f);
     if (objectThere && (wheelA.getCurrentPosition() != 0 || wheelB.getCurrentPosition() != 0))
       movedWhileThere = true;
     if (haltWaitingForClearance && heldAt == 0) heldAt = fakeNow;
@@ -733,7 +935,7 @@ static void checkSpinFloorCheck() {
         "the long hallway still waits for sonar clearance and unwinds its sonar scope afterwards");
   tickHook = nullptr;
 
-  freshRobot(); operatorSonarEnabled = true; recordFrontSample(10);
+  freshRobot(); operatorSonarEnabled = true; frontCm(10);
   garbyState = GarbyState::TESTING; developerExecuting = true; developerSensors = TEST_SONAR;
   check(frontObstacleDetected(), "a developer test that selects sonar keeps its local obstacle gate");
   developerSensors = 0;
@@ -783,6 +985,12 @@ int main() {
   checkCentering();
   checkStraightLifecycle();
   checkVetoAndSlow();
+  checkVetoedSideStraightens();
+  checkTiltedWhileHeld();
+  checkPushedWhileDriving();
+  checkSteersFromTheFirstSteps();
+  checkFinalRampBrakesBothAlike();
+  checkTurnAroundSquaredByWalls();
   checkHallwayStart();
   checkSpinFloorCheck();
   checkLongOutageMidTurn();

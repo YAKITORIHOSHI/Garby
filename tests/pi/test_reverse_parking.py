@@ -40,19 +40,19 @@ class RearZoneGeometryTests(unittest.TestCase):
 
     def test_the_rear_box_reaches_backing_stop_cm_behind_the_rear_edge(self):
         self.assertTrue(self.points((-(REAR + 10.0), 0.0)).rear_stop)    # 10 cm behind the edge
-        self.assertTrue(self.points((-(REAR + 32.0), 35.0)).rear_stop)   # corridor corner
+        self.assertTrue(self.points((-(REAR + 32.0), 31.0)).rear_stop)   # corridor corner
         self.assertFalse(self.points((-(REAR + 40.0), 0.0)).rear_stop)   # 40 cm behind: beyond it
-        self.assertFalse(self.points((-(REAR + 10.0), 45.0)).rear_stop)  # outside the corridor
+        self.assertFalse(self.points((-(REAR + 10.0), 34.0)).rear_stop)  # outside the corridor
 
     def test_returns_inside_the_body_outline_are_the_robot_itself(self):
         self.assertFalse(self.points((-20.0, 0.0)).rear_stop)
 
     def test_the_rear_bands_cover_the_rear_half_only(self):
-        self.assertTrue(self.points((-20.0, 30.5)).rear_side_left)
-        self.assertTrue(self.points((-(REAR - 4.0), -31.5)).rear_side_right)
-        self.assertFalse(self.points((15.0, 31.0)).rear_side_left)   # the forward band's
+        self.assertTrue(self.points((-20.0, 22.5)).rear_side_left)
+        self.assertTrue(self.points((-(REAR - 4.0), -23.5)).rear_side_right)
+        self.assertFalse(self.points((15.0, 23.0)).rear_side_left)   # the forward band's
         # ... and the forward rule is unchanged: the rear band never holds a forward move.
-        self.assertFalse(self.points((-20.0, 30.5)).side_left)
+        self.assertFalse(self.points((-20.0, 22.5)).side_left)
 
     def test_the_box_depth_is_a_chassis_setting(self):
         self.assertEqual(ChassisGeometry().backing_stop_cm, 35.0)
@@ -80,7 +80,7 @@ class RuntimeRearTravelTests(unittest.TestCase):
         self.assertTrue(path.endswith("|R=C"), path)
 
     def test_beside_the_rear_half_holds_backing_only(self):
-        _, path = self.path(at(fixtures.RuntimeTests.scan(), -20.0, 30.9))
+        _, path = self.path(at(fixtures.RuntimeTests.scan(), -20.0, 22.9))
         self.assertTrue(path.startswith("F=C|B=C|"), path)
         self.assertTrue(path.endswith("|R=O"), path)
 
@@ -89,7 +89,7 @@ class RuntimeRearTravelTests(unittest.TestCase):
         try:
             _, path = self.path(at(fixtures.RuntimeTests.scan(), -40.0, 0.0))
             self.assertTrue(path.endswith("|R=C"), path)
-            _, path = self.path(at(fixtures.RuntimeTests.scan(), -20.0, 30.9))
+            _, path = self.path(at(fixtures.RuntimeTests.scan(), -20.0, 22.9))
             self.assertTrue(path.endswith("|R=O"), path)
         finally:
             self.runtime.back_disabled.clear()
@@ -305,7 +305,7 @@ class ParkingWallTests(unittest.TestCase):
         self.assertEqual(self.rear_code([(-50, -20, -50, 20)])[1], "O")
 
     def test_the_bands_beside_the_rear_half_still_hold(self):
-        beside = [(-25, 30.8, -5, 30.8)]
+        beside = [(-21, 22.8, -5, 22.8)]
         self.assertEqual(self.rear_code(self.WALL_20_CM_BEHIND + beside)[1], "O")
 
     # Owner, 2026-11-19: park "ALMOST touching the wall" (the executor parks 1.5 cm off
@@ -314,7 +314,7 @@ class ParkingWallTests(unittest.TestCase):
     WALL_1_5_CM_BEHIND = [(-(REAR + 1.5), -220, -(REAR + 1.5), 220)]
 
     def test_the_parking_wall_at_a_rear_corner_does_not_hold_the_last_cm(self):
-        for angle in (-3.0, 3.0):
+        for angle in (-5.0, 5.0):
             with self.subTest(angle=angle):
                 node, code = self.rear_code(self.WALL_1_5_CM_BEHIND, angle=angle)
                 self.assertTrue(node._zone("rear_side_left") or node._zone("rear_side_right"),
@@ -329,10 +329,10 @@ class ParkingWallTests(unittest.TestCase):
     def test_without_a_backing_step_the_wall_in_a_rear_band_holds_as_before(self):
         for notice in (None, "[LEG:OF:4/7:H:0]"):
             with self.subTest(notice=notice):
-                self.assertEqual(self.rear_code(self.WALL_1_5_CM_BEHIND, notice, angle=3.0)[1], "O")
+                self.assertEqual(self.rear_code(self.WALL_1_5_CM_BEHIND, notice, angle=5.0)[1], "O")
 
     def test_something_beside_the_rear_half_still_holds_with_the_wall_close(self):
-        beside = [(-25, 30.8, -5, 30.8)]
+        beside = [(-21, 22.8, -5, 22.8)]
         node, code = self.rear_code(self.WALL_1_5_CM_BEHIND + beside, angle=0.0)
         self.assertEqual(code, "O")
         self.assertIn("LEFT_BAND_REAR", node.obstacle_hold_reason())

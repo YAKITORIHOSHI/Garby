@@ -90,6 +90,8 @@ struct Plant {
     lastMs = lastM = lastScan = lastGo = fakeNow;
   }
 
+  void seed(uint32_t value) { random = value; }  // another run of the same noise
+
   // The robot now stands in a hallway whose direction is the nearest right angle
   // to its heading (after a turn), at the given lateral offset.
   void enterHallway(double lateralCm) {
